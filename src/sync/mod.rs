@@ -14,7 +14,6 @@ pub mod status;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
-use std::fs::OpenOptions;
 use std::path::Path;
 
 use apply::{ApplyStats, Embedder, Outcome, apply_op, op_key};
@@ -68,11 +67,10 @@ pub fn set_machine_id_override(conn: &Connection, id: &str) -> Result<()> {
 ///
 /// `embed` is only called for memories that are actually inserted.
 pub fn run_sync(conn: &mut Connection, dir: &Path, embed: Embedder<'_>) -> Result<SyncSummary> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create sync dir {}", dir.display()))?;
+    files::create_private_dir(dir)?;
 
     // Advisory lock so two syncs on this machine never interleave. Released on drop.
-    let lock = OpenOptions::new()
+    let lock = files::private_options()
         .create(true)
         .truncate(false)
         .write(true)

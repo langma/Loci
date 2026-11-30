@@ -623,3 +623,55 @@ fn first_sync_publishes_data_that_predates_replication_exactly_once() {
     // B's own backfill found only remote data, which already has ops/records: nothing local.
     assert_eq!(count(&b, "SELECT COUNT(*) FROM op_log"), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn sync_files_are_owner_only_even_under_a_permissive_umask_or_old_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("new").join("sync");
+    let mut a = test_db();
+    put(
+        &mut a,
+        "synthetic private note",
+        MemoryType::Semantic,
+        7,
+        None,
+    );
+    sync(&mut a, &dir);
+
+    let file = dir.join(format!("{}.jsonl", machine(&a)));
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(mode(&dir.join(".loci-sync.lock")), 0o600);
+    // Directories we create are owner-only too.
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(dir.parent().unwrap()), 0o700);
+
+    // A file left permissive by an older version is tightened on the next write.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    put(
+        &mut a,
+        "synthetic second note",
+        MemoryType::Semantic,
+        8,
+        None,
+    );
+    sync(&mut a, &dir);
+    assert_eq!(mode(&file), 0o600);
+
+    // ... and when only the in-place scrub touches it.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let id = put(
+        &mut a,
+        "synthetic doomed note",
+        MemoryType::Semantic,
+        9,
+        None,
+    );
+    sync(&mut a, &dir);
+    forget_memory(&mut a, &id, None, true).unwrap();
+    sync(&mut a, &dir);
+    assert_eq!(mode(&file), 0o600);
+}

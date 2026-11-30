@@ -146,6 +146,14 @@ An in-place scrub keeps the file length but changes its mtime, so rsync and unis
 it up as an ordinary change. Run the whole sequence from a systemd user timer on Linux or
 launchd on macOS.
 
+## File permissions
+
+Sync files contain memory content, so Loci writes them owner-only: `<machine_id>.jsonl`
+and `.loci-sync.lock` are mode 0600, and directories Loci creates are 0700 (Unix). Files
+left more permissive by an older version are tightened on the next sync. An existing
+sync directory is not changed. `rsync -a` preserves modes; if you use another tool, make
+sure it does not widen them on the other machine.
+
 ## Upgrading from 0.2.3
 
 The first run of a new binary migrates an existing database in place (schema v2 to v4).

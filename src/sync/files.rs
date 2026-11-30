@@ -22,6 +22,48 @@ pub fn valid_machine_id(id: &str) -> bool {
         && !id.starts_with('.')
 }
 
+/// `OpenOptions` that create files readable and writable by the owner only (0600).
+/// Sync files hold memory content, so they must never be group/world readable.
+pub fn private_options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Restrict an existing file to the owner (0600); fixes files created by older
+/// versions or with a permissive umask. No-op on non-Unix platforms.
+pub fn ensure_private(file: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata()?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// Create the sync directory (and parents) if missing; new directories are 0700.
+/// An existing directory is left as is, since it may be deliberately shared.
+pub fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+        .with_context(|| format!("failed to create sync dir {}", dir.display()))
+}
+
 /// Path of a machine's sync file.
 pub fn machine_file(dir: &Path, machine_id: &str) -> PathBuf {
     dir.join(format!("{machine_id}.jsonl"))
@@ -48,6 +90,7 @@ pub fn scrub_own_file(conn: &Connection, dir: &Path, machine_id: &str) -> Result
     let mut scrubbed = 0;
     if path.exists() {
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        ensure_private(&file)?;
         for (seq, body, offset, len) in &rows {
             let (offset, len) = (*offset as u64, *len as usize);
             if len < 2 || body.len() + 1 > len {
@@ -93,12 +136,13 @@ pub fn export_pending(conn: &mut Connection, dir: &Path, machine_id: &str) -> Re
     }
 
     let path = machine_file(dir, machine_id);
-    let mut file = OpenOptions::new()
+    let mut file = private_options()
         .create(true)
         .read(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
+    ensure_private(&file)?;
     let mut pos = file.metadata()?.len();
 
     // Terminate a line left unfinished by a crash so new ops start on their own line.
