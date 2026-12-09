@@ -46,13 +46,13 @@ export default function (pi: any) {
     if (user) {
       // One call: the session-start block (until it succeeds once), memories relevant
       // to the prompt, and the guide.
-      r = await hook("prompt", { session_id: session, prompt: event.prompt, session_start: first }, [
+      r = await hook("prompt", { session_id: session, prompt: event.prompt, session_start: first, cwd: ctx?.cwd }, [
         "--guide",
       ]);
       if (r) started.add(session);
     } else if (!guide) {
       // A run started by a custom message: only the guide; nothing is pushed or recorded.
-      r = await hook("prompt", { session_id: session }, ["--guide"]);
+      r = await hook("prompt", { session_id: session, cwd: ctx?.cwd }, ["--guide"]);
     }
     if (r?.guide) guide = r.guide;
     // A stable section on every run: pi patches only changed sections, so the prompt
@@ -75,7 +75,7 @@ export default function (pi: any) {
   pi.on("agent_before_settle", async (event: any, ctx: any) => {
     const session = sessionOf(ctx);
     if (!pending.has(session) || event.outcome === "aborted") return;
-    const r = await hook("stop", { session_id: session, failures: failures.get(session) ?? 0 });
+    const r = await hook("stop", { session_id: session, failures: failures.get(session) ?? 0, cwd: ctx?.cwd });
     if (!r?.block) return;
     // Returned entries replace the proposal so far, so keep earlier handlers' entries.
     return {

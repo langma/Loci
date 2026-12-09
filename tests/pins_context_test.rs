@@ -74,7 +74,7 @@ fn a_pin_resolves_through_two_supersessions_and_context_shows_the_current_versio
         pins(&conn).unwrap()[0].resolution,
         Resolution::Ok { id: c.clone() }
     );
-    let block = context_at(&conn, "g", 10_000, HalfLives::default(), now()).unwrap();
+    let block = context_at(&conn, "g", 10_000, None, HalfLives::default(), now()).unwrap();
     assert_eq!(block.pinned.len(), 1);
     assert_eq!(block.pinned[0].id, c);
     assert_eq!(block.pinned[0].pinned_as.as_deref(), Some(a.as_str()));
@@ -150,7 +150,7 @@ fn broken_pins_are_reported_never_shown() {
     assert!(res.contains(&Resolution::Forgotten { at: f.clone() }));
     assert!(res.contains(&Resolution::Missing { at: m.clone() }));
     assert!(res.contains(&Resolution::Cycle));
-    let block = context_at(&conn, "g", 10_000, HalfLives::default(), now()).unwrap();
+    let block = context_at(&conn, "g", 10_000, None, HalfLives::default(), now()).unwrap();
     assert!(block.pinned.is_empty());
     assert_eq!(block.broken_pins.len(), 3);
     let json = serde_json::to_string(&block).unwrap();
@@ -197,7 +197,7 @@ fn context_is_bounded_ordered_group_isolated_and_no_touch() {
     pin(&conn, &secret).unwrap();
     let before = dump(&conn);
     for budget in [0usize, 50, 300, 1_000] {
-        let block = context_at(&conn, "g", budget, HalfLives::default(), now()).unwrap();
+        let block = context_at(&conn, "g", budget, None, HalfLives::default(), now()).unwrap();
         assert!(
             block.token_estimate <= budget,
             "{} > {budget}",
@@ -381,7 +381,7 @@ fn duplicate_pins_oversized_entries_and_hidden_broken_pins() {
     );
     pin(&conn, &theirs).unwrap();
     forget_memory(&mut conn, &theirs, None, false).unwrap();
-    let block = context_at(&conn, "g", 300, HalfLives::default(), now()).unwrap();
+    let block = context_at(&conn, "g", 300, None, HalfLives::default(), now()).unwrap();
     assert_eq!(block.pinned.len(), 1, "two pins, one memory");
     assert_eq!(block.pinned[0].id, b);
     assert!(
@@ -498,4 +498,70 @@ fn reset_clears_pins() {
     assert!(child.wait().unwrap().success());
     let conn = loci::db::open_database(&db).unwrap();
     assert!(pins(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn the_groups_own_memories_rank_first_and_previews_are_budgeted_at_their_size() {
+    let mut conn = test_db();
+    let long = "synthetic padding words ".repeat(40);
+    let foreign = put(
+        &mut conn,
+        &format!("synthetic foreign global {long}"),
+        MemoryType::Semantic,
+        Scope::Global,
+        "elsewhere",
+        1.0,
+        1,
+    );
+    let mut own = Vec::new();
+    for i in 0..6u8 {
+        own.push(put(
+            &mut conn,
+            &format!("synthetic own fact {i} {long}"),
+            MemoryType::Procedural,
+            Scope::Global,
+            "g",
+            0.5,
+            10 + i,
+        ));
+    }
+    let a = put(
+        &mut conn,
+        &format!("synthetic copy {long}"),
+        MemoryType::Semantic,
+        Scope::Group,
+        "g",
+        0.4,
+        30,
+    );
+    let b = put(
+        &mut conn,
+        &format!("synthetic copy {long} tail"),
+        MemoryType::Semantic,
+        Scope::Group,
+        "g",
+        0.4,
+        31,
+    );
+
+    let full = context_at(&conn, "g", 10_000, None, HalfLives::default(), now()).unwrap();
+    let ids: Vec<&str> = full.top.iter().map(|e| e.id.as_str()).collect();
+    let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
+    assert!(
+        own.iter().all(|o| pos(o) < pos(&foreign)),
+        "own group first, despite lower confidence"
+    );
+    assert!(
+        ids.contains(&a.as_str()) && ids.contains(&b.as_str()),
+        "no dedup without previews"
+    );
+
+    let budget = 600;
+    let whole = context_at(&conn, "g", budget, None, HalfLives::default(), now()).unwrap();
+    let cut = context_at(&conn, "g", budget, Some(60), HalfLives::default(), now()).unwrap();
+    assert!(cut.token_estimate <= budget);
+    assert!(cut.top.len() > whole.top.len(), "previews fit more entries");
+    assert!(cut.top.iter().all(|e| e.content.len() <= 63));
+    let copies = cut.top.iter().filter(|e| e.id == a || e.id == b).count();
+    assert_eq!(copies, 1, "identical previews are shown once");
 }

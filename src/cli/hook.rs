@@ -75,6 +75,9 @@ pub struct HookInput {
     /// session's first message instead of two).
     #[serde(default)]
     pub session_start: bool,
+    /// The client's working directory (default: the hook's own); picks the group via
+    /// `storage.group_paths` and `storage.group_from_git` unless `--group` is given.
+    pub cwd: Option<String>,
 }
 
 impl HookInput {
@@ -124,6 +127,13 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
     let group = args
         .group
         .clone()
+        .or_else(|| {
+            let cwd = match &input.cwd {
+                Some(c) => std::path::PathBuf::from(c),
+                None => std::env::current_dir().ok()?,
+            };
+            config.group_for_dir(&cwd)
+        })
         .unwrap_or_else(|| config.storage.default_group.clone());
     let session = input.session_key();
     let cfg = config.push.config();

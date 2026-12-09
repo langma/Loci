@@ -328,6 +328,9 @@ log_level = "info"
 [storage]
 db_path = "~/.loci/memory.db"
 default_group = "default"      # Your project; LOCI_GROUP overrides it
+group_from_git = false         # Group = the cwd's git repository name (worktrees count as their main repo)
+# [storage.group_paths]        # cwd prefix -> group; longest match wins, beats group_from_git
+# "~/work/acme" = "acme"
 
 [retrieval]
 default_max_results = 5        # Results per recall

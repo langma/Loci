@@ -122,6 +122,15 @@ pub struct StorageConfig {
     pub db_path: String,
     /// Default `source_group` for new memories (default `"default"`).
     pub default_group: String,
+    /// Working-directory prefixes (`~` expanded) mapped to groups; the longest match
+    /// wins and beats `group_from_git`.
+    pub group_paths: std::collections::BTreeMap<String, String>,
+    /// Name the group after the working directory's git repository (a linked worktree
+    /// counts as its main repository) when no `group_paths` prefix matches.
+    pub group_from_git: bool,
+    /// `LOCI_GROUP` was set: an explicit group that the working directory never overrides.
+    #[serde(skip)]
+    pub group_from_env: bool,
 }
 
 /// Embedding model configuration.
@@ -218,6 +227,9 @@ impl Default for StorageConfig {
         Self {
             db_path,
             default_group: "default".into(),
+            group_paths: Default::default(),
+            group_from_git: false,
+            group_from_env: false,
         }
     }
 }
@@ -341,6 +353,14 @@ impl LociConfig {
                 "invalid config: retrieval.min_similarity must be a number in [0, 1] (got {m})"
             );
         }
+        for (prefix, group) in &self.storage.group_paths {
+            if prefix.trim().is_empty() || group.trim().is_empty() {
+                anyhow::bail!(
+                    "invalid config: storage.group_paths needs a non-empty path and group \
+                     (got {prefix:?} = {group:?})"
+                );
+            }
+        }
         let p = self.push.min_similarity;
         if !(p.is_finite() && (0.0..=1.0).contains(&p)) {
             anyhow::bail!("invalid config: push.min_similarity must be in [0, 1] (got {p})");
@@ -435,16 +455,206 @@ impl LociConfig {
         }
         if let Ok(val) = env("LOCI_GROUP") {
             self.storage.default_group = val;
+            self.storage.group_from_env = true;
         }
         if let Ok(val) = env("LOCI_LOG_LEVEL") {
             self.server.log_level = val;
         }
     }
 
+    /// The group for work in `dir`, or `None` when `LOCI_GROUP` is set or no rule
+    /// applies (the caller keeps `default_group`). Paths compare after resolving.
+    pub fn group_for_dir(&self, dir: &Path) -> Option<String> {
+        if self.storage.group_from_env {
+            return None;
+        }
+        let dir = resolve_path(dir);
+        let mapped = self
+            .storage
+            .group_paths
+            .iter()
+            .map(|(prefix, group)| (resolve_path(&expand_tilde(prefix)), group))
+            .filter(|(prefix, _)| dir.starts_with(prefix))
+            .max_by_key(|(prefix, _)| prefix.components().count())
+            .map(|(_, group)| group.clone());
+        mapped.or_else(|| {
+            self.storage
+                .group_from_git
+                .then(|| git_repo_name(&dir))
+                .flatten()
+        })
+    }
+
     /// Resolve the database path, expanding `~` if needed.
     pub fn resolved_db_path(&self) -> PathBuf {
         expand_tilde(&self.storage.db_path)
     }
+}
+
+/// The physical path when it exists, else `.` and `..` resolved lexically, so a
+/// symlinked spelling and its target select the same group.
+fn resolve_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Name of the git repository containing `dir`: a checkout's directory, a linked
+/// worktree's main repository, or a bare repository. Invalid gitfiles name nothing.
+pub fn git_repo_name(dir: &Path) -> Option<String> {
+    for d in dir.ancestors() {
+        let dot_git = d.join(".git");
+        if dot_git.is_dir() {
+            return name_of(d);
+        }
+        if dot_git.is_file() {
+            return gitfile_repo_name(d, &dot_git);
+        }
+        if is_git_dir(d) {
+            return repo_of_git_dir(d);
+        }
+    }
+    None
+}
+
+fn name_of(p: &Path) -> Option<String> {
+    p.file_name()?.to_str().map(str::to_string)
+}
+
+fn is_git_dir(d: &Path) -> bool {
+    d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir()
+}
+
+/// A `.git` file: a linked worktree (its gitdir has `commondir`) names the shared
+/// repository; a submodule or separate git dir names the checkout itself.
+fn gitfile_repo_name(top: &Path, dot_git: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let gitdir = resolve_path(&top.join(target));
+    if !gitdir.join("HEAD").is_file() {
+        return None;
+    }
+    match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(common) => {
+            let common = resolve_path(&gitdir.join(common.trim()));
+            is_git_dir(&common)
+                .then(|| repo_of_git_dir(&common))
+                .flatten()
+        }
+        Err(_) => is_git_dir(&gitdir).then(|| name_of(top)).flatten(),
+    }
+}
+
+/// The repository a git directory belongs to: `<repo>/.git` names `<repo>`; one with
+/// `core.worktree` (a submodule's) names that checkout; a bare `<name>[.git]` names `<name>`.
+fn repo_of_git_dir(g: &Path) -> Option<String> {
+    let name = name_of(g)?;
+    if name == ".git" {
+        return name_of(g.parent()?);
+    }
+    if let Some(wt) = core_worktree(g) {
+        return name_of(&resolve_path(&g.join(wt)));
+    }
+    Some(match name.strip_suffix(".git") {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => name,
+    })
+}
+
+/// `core.worktree` from a git directory's config: the last assignment wins, as in git.
+/// Includes are not followed.
+fn core_worktree(g: &Path) -> Option<String> {
+    let config = std::fs::read_to_string(g.join("config")).ok()?;
+    let mut in_core = false;
+    let mut found = None;
+    let mut text = config.as_str();
+    while !text.is_empty() {
+        let (line, next) = text.split_once('\n').unwrap_or((text, ""));
+        let mut rest = line.trim_start();
+        if let Some(header) = rest.strip_prefix('[') {
+            if let Some((name, after)) = header.split_once(']') {
+                in_core = name.trim().eq_ignore_ascii_case("core");
+                rest = after.trim_start();
+            } else {
+                rest = "";
+            }
+        }
+        if in_core
+            && let Some((k, v)) = rest.split_once('=')
+            && k.trim().eq_ignore_ascii_case("worktree")
+        {
+            // The value may continue past this line, so it parses from the whole text.
+            let (value, after) =
+                git_config_value(&text[v.as_ptr() as usize - text.as_ptr() as usize..]);
+            found = Some(value);
+            text = after;
+            continue;
+        }
+        text = next;
+    }
+    found.filter(|v| !v.is_empty())
+}
+
+/// A git config value up to its unescaped newline, and the text after it: quotes
+/// removed, escapes and backslash-newline continuations decoded, unquoted `#` or `;`
+/// starts a comment, unquoted trailing whitespace dropped.
+fn git_config_value(raw: &str) -> (String, &str) {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut comment = false;
+    let mut space = String::new();
+    let raw = raw.trim_start_matches([' ', '\t']);
+    let mut chars = raw.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\n' {
+            return (out, &raw[i + 1..]);
+        }
+        if comment {
+            continue;
+        }
+        match c {
+            '"' => {
+                out.push_str(&std::mem::take(&mut space));
+                quoted = !quoted;
+            }
+            '\\' => {
+                out.push_str(&std::mem::take(&mut space));
+                match chars.next().map(|(_, e)| e) {
+                    Some('\n') => {}
+                    Some('\r') if raw[i + 1..].starts_with("\r\n") => {
+                        chars.next();
+                    }
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\u{8}'),
+                    Some(e) => out.push(e),
+                    None => {}
+                }
+            }
+            '#' | ';' if !quoted => comment = true,
+            '\r' if !quoted => {}
+            c if c.is_whitespace() && !quoted => space.push(c),
+            c => {
+                out.push_str(&std::mem::take(&mut space));
+                out.push(c);
+            }
+        }
+    }
+    (out, "")
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
@@ -460,6 +670,148 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_paths(paths: &[(&str, &str)], from_git: bool) -> LociConfig {
+        let mut c = LociConfig::default();
+        c.storage.group_paths = paths
+            .iter()
+            .map(|(p, g)| (p.to_string(), g.to_string()))
+            .collect();
+        c.storage.group_from_git = from_git;
+        c
+    }
+
+    #[test]
+    fn group_paths_match_resolved_whole_components_and_never_override_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let alpha = root.join("work/alpha");
+        std::fs::create_dir_all(alpha.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("work/alphabet")).unwrap();
+        std::fs::create_dir_all(root.join("work/invalid")).unwrap();
+        let work = root.join("work").display().to_string();
+        let a = alpha.display().to_string();
+        let mapped = with_paths(&[(&work, "ws"), (&a, "a")], false);
+        assert_eq!(
+            mapped.group_for_dir(&alpha.join("src")).as_deref(),
+            Some("a")
+        );
+        let bet = root.join("work/alphabet");
+        assert_eq!(
+            mapped.group_for_dir(&bet).as_deref(),
+            Some("ws"),
+            "components"
+        );
+        let sib = alpha.join("../invalid");
+        assert_eq!(
+            mapped.group_for_dir(&sib).as_deref(),
+            Some("ws"),
+            "`..` resolved"
+        );
+        let gone = alpha.join("missing/../src");
+        assert_eq!(
+            mapped.group_for_dir(&gone).as_deref(),
+            Some("a"),
+            "lexical fallback"
+        );
+        let dotted = format!("{}/../work/alpha/", root.join("work").display());
+        let via_dots = with_paths(&[(&dotted, "d")], false);
+        assert_eq!(
+            via_dots.group_for_dir(&alpha).as_deref(),
+            Some("d"),
+            "prefix resolved"
+        );
+        assert_eq!(
+            with_paths(&[], false).group_for_dir(&alpha),
+            None,
+            "git is opt-in"
+        );
+
+        let mut env = mapped.clone();
+        env.apply_env_overrides_with(|k| {
+            if k == "LOCI_GROUP" {
+                Ok("pinned".into())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        });
+        assert_eq!(env.group_for_dir(&alpha), None);
+        assert_eq!(env.storage.default_group, "pinned");
+    }
+
+    #[test]
+    fn core_worktree_follows_git_value_rules_and_the_last_assignment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cases = [
+            ("[core]\nworktree = ../plain\n", Some("../plain")),
+            (
+                "[core]\n\tworktree = \"../real\" # where\n",
+                Some("../real"),
+            ),
+            (
+                "[core]\nworktree = ../wrong\nworktree = ../real\n",
+                Some("../real"),
+            ),
+            (
+                "[core]\nworktree = ../a\n[core]\nworktree = ../b ; old\n",
+                Some("../b"),
+            ),
+            (
+                "[Core] worktree = \"../sp ace\\\"q\"  \n",
+                Some("../sp ace\"q"),
+            ),
+            (
+                "[core \"x\"]\nworktree = ../sub\n[remote]\nworktree = ../no\n",
+                None,
+            ),
+            ("[core]\nbare = true\n", None),
+            (
+                "[core]\nworktree = ../check\\\nout-real\n",
+                Some("../checkout-real"),
+            ),
+            (
+                "[core]\nworktree = \"../ch eck\\\nout\"\nbare = x\n",
+                Some("../ch eckout"),
+            ),
+            (
+                "[core]\nworktree = \"../checkX\\bout\"\n",
+                Some("../checkX\u{8}out"),
+            ),
+            ("[core]\nworktree=../keep   \"\"\n", Some("../keep   ")),
+            (
+                "# note \\\n[core]\nworktree = ../after-comment\n",
+                Some("../after-comment"),
+            ),
+            (
+                "[core]\nworktree = ../a ; c \\\nworktree = ../b\n",
+                Some("../b"),
+            ),
+        ];
+        for (config, want) in cases {
+            let file = tmp.path().join("config");
+            std::fs::write(&file, config).unwrap();
+            assert_eq!(core_worktree(tmp.path()).as_deref(), want, "{config:?}");
+            // Where git is installed, it must read the same value.
+            let Ok(out) = std::process::Command::new("git")
+                .args(["config", "--file"])
+                .arg(&file)
+                .args(["--get", "core.worktree"])
+                .output()
+            else {
+                continue;
+            };
+            let git = String::from_utf8(out.stdout).unwrap();
+            let git = git.strip_suffix('\n').filter(|v| !v.is_empty());
+            assert_eq!(git, want, "git disagrees on {config:?}");
+        }
+    }
+
+    #[test]
+    fn empty_group_paths_entries_are_rejected() {
+        assert!(with_paths(&[("/x", " ")], false).validate().is_err());
+        assert!(with_paths(&[("", "g")], false).validate().is_err());
+        assert!(with_paths(&[("/x", "g")], false).validate().is_ok());
+    }
 
     #[test]
     fn default_config_is_valid() {

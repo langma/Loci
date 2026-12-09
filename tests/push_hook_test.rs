@@ -452,3 +452,79 @@ fn session_start_pushes_the_context_block_and_the_guide_on_request() {
         ""
     );
 }
+
+#[test]
+fn the_hook_input_cwd_picks_the_group_and_its_group_scoped_memories() {
+    let env = Env::new();
+    let proj = env.home.path().join("code/proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(env.home.path().join(".loci")).unwrap();
+    std::fs::write(
+        env.home.path().join(".loci/config.toml"),
+        "[storage]\ngroup_from_git = true\n",
+    )
+    .unwrap();
+    let mut conn = env.conn();
+    let new = NewMemory::new(
+        "synthetic proj procedure for wombats",
+        MemoryType::Procedural,
+        Scope::Group,
+        Some("proj"),
+        1.0,
+        None,
+    );
+    let mine = store_new_memory(&mut conn, &new, &test_embedding(7), None)
+        .unwrap()
+        .id;
+    drop(conn);
+    let cwd = proj.join("src").display().to_string();
+    let v = env.json(
+        &["session-start", "--format", "json"],
+        &json!({"session_id": "in-proj", "cwd": cwd}),
+    );
+    assert_eq!(
+        v["ids"],
+        json!([mine]),
+        "group from the git repository name"
+    );
+    let v = env.json(
+        &["session-start", "--format", "json"],
+        &json!({"session_id": "elsewhere", "cwd": env.home.path().display().to_string()}),
+    );
+    assert!(
+        !v.to_string().contains(&mine),
+        "outside the repository: default group"
+    );
+    let v = env.json(
+        &["session-start", "--format", "json", "--group", "default"],
+        &json!({"session_id": "flag", "cwd": cwd}),
+    );
+    assert!(!v.to_string().contains(&mine), "--group beats the cwd");
+
+    // A symlinked spelling selects the same group for the hook (input cwd) and for a
+    // command started there (process cwd, which the OS reports resolved).
+    #[cfg(unix)]
+    {
+        let alias = env.home.path().join("alias");
+        std::os::unix::fs::symlink(&proj, &alias).unwrap();
+        let v = env.json(
+            &["session-start", "--format", "json"],
+            &json!({"session_id": "alias", "cwd": alias.display().to_string()}),
+        );
+        assert_eq!(v["ids"], json!([mine]), "hook through the alias");
+        let out = Command::new(env!("CARGO_BIN_EXE_loci"))
+            .current_dir(&alias)
+            .env("HOME", env.home.path())
+            .env("LOCI_DB", &env.db)
+            .env("LOCI_LOG_LEVEL", "error")
+            .env_remove("LOCI_GROUP")
+            .args(["context", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            stdout(&out).contains(&mine),
+            "process cwd through the alias"
+        );
+    }
+}

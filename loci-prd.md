@@ -503,7 +503,7 @@ A bounded working-set block for session start. A read that changes nothing and n
 
 **Pins** are a local list of memory IDs (`loci pin add <id>`, `loci pin rm <id>`, `loci pin ls`; never replicated). A pin *resolves* by following `superseded_by` to the current active memory, so a pin keeps pointing at the latest version after supersessions; it is *broken* if the chain reaches a missing or forgotten memory, loops, or exceeds 64 links, and broken pins are listed, never shown as content.
 
-**Block:** first the resolved pins visible to the caller's group (a pin never shows another group's group-scoped memory), in pin order, each with `pinned_as` when it resolved through a chain; then the top active semantic and procedural memories visible to the group, by effective confidence (ties to the higher, newer ID), excluding the pinned ones. An entry that would exceed the budget is skipped and counted in `omitted` (pinned ones too), and smaller later entries may still fit; once less than the smallest possible entry is left, the remaining candidates are counted without being serialized. Broken pins on memories hidden from the caller's group are counted in `hidden_broken_pins`, not named. Response: `{ pinned: [{ id, type, content, effective_confidence, pinned_as? }], top: [...], broken_pins?: [...], token_estimate, omitted }`. `loci context [--group G] [--budget N] [--json]` prints the same.
+**Block:** first the resolved pins visible to the caller's group (a pin never shows another group's group-scoped memory), in pin order, each with `pinned_as` when it resolved through a chain; then the top active semantic and procedural memories visible to the group, those whose `source_group` is the caller's group first (since 0.9.0; recent global memories of other projects otherwise fill every block), then by effective confidence (ties to the higher, newer ID), excluding the pinned ones. An entry that would exceed the budget is skipped and counted in `omitted` (pinned ones too), and smaller later entries may still fit; once less than the smallest possible entry is left, the remaining candidates are counted without being serialized. Broken pins on memories hidden from the caller's group are counted in `hidden_broken_pins`, not named. Response: `{ pinned: [{ id, type, content, effective_confidence, pinned_as? }], top: [...], broken_pins?: [...], token_estimate, omitted }`. `loci context [--group G] [--budget N] [--json]` prints the same.
 
 **Cleanup exemption:** `loci cleanup` never deletes a pinned memory or the active memory a pin resolves to (a pin to A that resolves to C exempts C too), because a no-touch context read never refreshes them.
 
@@ -772,6 +772,10 @@ port = 8080                                     # SSE port
 [storage]
 db_path = "~/.loci/memory.db"
 default_group = "default"
+group_from_git = false                          # Group = the cwd's git repository name (a linked worktree counts as its main repository)
+
+[storage.group_paths]                           # cwd prefix -> group; the longest match wins and beats group_from_git
+# "~/work/acme" = "acme"
 
 [embedding]
 provider = "local"                              # Only "local" is supported
@@ -821,12 +825,14 @@ max_segments = 8                                # Sentence segments embedded per
 
 Every key is optional; a missing file means all defaults. The config file is always `~/.loci/config.toml`.
 
+**Group from the working directory (since 0.9.0).** Unless `LOCI_GROUP` is set, the group comes from the working directory. Both it and each `storage.group_paths` prefix (`~` expanded) are resolved first: symlinks and `..` through the filesystem when the path exists, `.` and `..` lexically when it doesn't, so a symlinked spelling and its target select the same group. Then the longest prefix that contains it (whole path components) wins; else, with `storage.group_from_git`, the git repository's name: the directory holding a `.git` directory; for a `.git` file, a linked worktree (its gitdir has a `commondir`) names the shared repository — `<repo>` for `<repo>/.git`, the checkout named by `core.worktree` for a submodule's git directory, `<name>` for a bare `<name>.git` or `<name>` — while a submodule or separate git dir without `commondir` names its own checkout; inside a bare repository, its name. A gitfile whose target isn't a git directory names nothing. Else `default_group`. Every command applies it to its own working directory, except `serve --transport sse` (one server for many directories) and `loci hook`, which uses the `cwd` field of the hook input (Claude Code sends it; the opencode and pi adapters send the project directory), falling back to its own working directory. An explicit `group` parameter or `--group` still wins. The stdio MCP server, which Claude Code, opencode and pi start in the project directory, therefore stores and reads in the same group the hooks push from. Empty `group_paths` keys or values are rejected at load.
+
 ### Environment Variables
 
 | Variable | Purpose | Overrides |
 |----------|---------|-----------|
 | `LOCI_DB` | Database path | `storage.db_path` |
-| `LOCI_GROUP` | Current group/project context | `storage.default_group` |
+| `LOCI_GROUP` | Current group/project context; when set, the working directory never picks the group | `storage.default_group` |
 | `LOCI_LOG_LEVEL` | Log verbosity | `server.log_level` |
 
 ---
@@ -861,7 +867,7 @@ Loci reaches agents two ways, and supports both for Claude Code, opencode and pi
 
 | Event | Injects |
 |---|---|
-| `session-start` | The working-set block within `push.session_budget`: pinned memories in full, then the top semantic and procedural memories as pointers, leaving out any already pushed in the session. |
+| `session-start` | The working-set block within `push.session_budget`: pinned memories in full, then the top semantic and procedural memories as pointers, leaving out any already pushed in the session. Since 0.9.0 the pointers are budgeted at their preview size (160 bytes), not their full content, so about 20 fit instead of a handful, and copies with the same preview appear once. The group comes from the input's `cwd` (see Configuration). |
 | `prompt` | Up to `push.max_results` memories relevant to the prompt, within `push.token_budget`, as pointers: `[type, date] 160-character preview (id)`, under a header telling the agent to hydrate before relying on one, since they can be stale. |
 | `subagent-start` | The session block, plus memories relevant to the subagent's task when the input carries one (Claude Code's SubagentStart doesn't, so there task lookups are pulls). A subagent has its own novelty (`session_id/agent_id`), since it doesn't see what its parent was given. |
 | (any, `--guide`) | Also the server instructions (a separate `guide` field in JSON, nothing recorded), for clients that don't show them (pi). Adapters send `session_start: true` with a session's first `prompt` to get the session block in the same call. |
@@ -1241,4 +1247,4 @@ brew install loci
 
 1. **Compaction without LLM:** Resolved. `loci compact` still concatenates and truncates, and the agent can write a real summary itself and commit it with `consolidate_memories` (option a). An LLM call inside Loci (option b) stays out: it conflicts with the no-LLM principle.
 
-2. **Group identity in non-Claude-Code contexts:** Claude Code can pass `${workspaceFolder}` as the group. For Cowork, Agent SDK, or other clients, the group needs to be set explicitly. Define conventions for group naming to avoid fragmentation.
+2. **Group identity in non-Claude-Code contexts:** Partly resolved in 0.9.0: the group follows the working directory (`storage.group_paths`, `storage.group_from_git`), for hooks through their input's `cwd`. A shared SSE server and clients that start Loci outside the project still need the group set explicitly. A memory still belongs to exactly one group, so knowledge shared by several repositories needs a common `group_paths` prefix or global scope.

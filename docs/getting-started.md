@@ -53,7 +53,7 @@ claude mcp add --scope user loci -- loci serve
 
 and merge [`examples/claude-code/settings.json`](../examples/claude-code/settings.json) into `~/.claude/settings.json`. For opencode and pi, see [examples/README.md](../examples/README.md).
 
-> `LOCI_GROUP` (or `[storage] default_group`) is the group (project) memories are stored in and read from. Episodic memories default to group scope; other types default to global unless stored with `scope: "group"`.
+> `LOCI_GROUP` (or `[storage] default_group`, or the working directory through `[storage] group_paths` and `group_from_git`) is the group (project) memories are stored in and read from. Episodic memories default to group scope; other types default to global unless stored with `scope: "group"`.
 
 ## 4. Check Push Follow-ups
 

@@ -212,6 +212,23 @@ async fn main() -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // One SSE server serves clients in many directories, so its own cwd means nothing;
+    // a hook resolves from the cwd in its input.
+    let skip_cwd = match &cli.command {
+        Command::Serve { transport } => {
+            transport.as_deref().unwrap_or(&config.server.transport) == "sse"
+        }
+        Command::Hook { .. } => true,
+        _ => false,
+    };
+    let mut config = config;
+    if !skip_cwd
+        && let Some(group) = std::env::current_dir()
+            .ok()
+            .and_then(|d| config.group_for_dir(&d))
+    {
+        config.storage.default_group = group;
+    }
 
     // Initialize tracing with the configured log level.
     // Log to stderr so stdout stays clean for MCP JSON-RPC.
@@ -279,6 +296,7 @@ async fn main() -> Result<()> {
                 &conn,
                 &group,
                 budget,
+                None,
                 config.half_lives(),
                 chrono::Utc::now(),
             )?;

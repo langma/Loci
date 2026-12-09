@@ -774,6 +774,7 @@ pub fn session_push(
         conn,
         group,
         cfg.session_budget,
+        Some(PREVIEW_CHARS),
         half_lives,
         crate::clock::now(),
     )?;
@@ -796,9 +797,10 @@ pub fn session_push(
         push.context.push_str(
             "## Loci memory: top facts and procedures (previews; hydrate with recall_memory ids)\n",
         );
+        // Already cut to previews by context_at, so budgeted at the size shown.
         for e in &top {
             push.context
-                .push_str(&line(&e.memory_type, None, &e.content, &e.id));
+                .push_str(&format!("- [{}] {} ({})\n", e.memory_type, e.content, e.id));
         }
     }
     push.ids = pinned.iter().chain(&top).map(|e| e.id.clone()).collect();

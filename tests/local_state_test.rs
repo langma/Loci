@@ -228,7 +228,7 @@ fn reads_decay_warnings_expansion_and_context_emit_no_ops() {
     );
     assert_eq!(op_count(&conn), before + 1);
     let before = op_count(&conn);
-    loci::memory::context::context_at(&conn, "g", 1000, Default::default(), now).unwrap();
+    loci::memory::context::context_at(&conn, "g", 1000, None, Default::default(), now).unwrap();
     loci::memory::list::list_memories(
         &conn,
         &loci::memory::list::ListFilter {

@@ -103,3 +103,67 @@ fn the_opencode_plugin_gives_up_on_a_hung_loci_at_its_deadline() {
         &[("LOCI_HOOK_TIMEOUT_MS", "500")],
     );
 }
+
+/// The adapters pass the client's project directory as the hook's `cwd`, so the
+/// project's group-scoped memories reach a client started elsewhere.
+fn run_in_project(script: &str) {
+    if !node_available() || (script.ends_with(".ts") && !node_runs_typescript()) {
+        eprintln!("skipping {script}: node can't run it");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("proj");
+    std::fs::create_dir_all(home.path().join(".loci")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        home.path().join(".loci/config.toml"),
+        format!(
+            "[storage.group_paths]\n{:?} = \"proj\"\n",
+            project.display().to_string()
+        ),
+    )
+    .unwrap();
+    let db = home.path().join("memory.db");
+    let id = {
+        let mut conn = loci::db::open_database(&db).unwrap();
+        let new = NewMemory::new(
+            "synthetic proj-only procedure",
+            MemoryType::Procedural,
+            Scope::Group,
+            Some("proj"),
+            1.0,
+            None,
+        );
+        store_new_memory(&mut conn, &new, &test_embedding(2), None)
+            .unwrap()
+            .id
+    };
+    let out = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adapters/").to_string() + script)
+        .arg(&id)
+        .current_dir(home.path())
+        .env("LOCI_BIN", env!("CARGO_BIN_EXE_loci"))
+        .env("HOME", home.path())
+        .env("LOCI_DB", &db)
+        .env("LOCI_LOG_LEVEL", "error")
+        .env("PROJECT_DIR", &project)
+        .env_remove("LOCI_GROUP")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{script}:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_opencode_plugin_pushes_from_its_project_directory() {
+    run_in_project("opencode_cwd_check.mjs");
+}
+
+#[test]
+fn the_pi_extension_pushes_from_its_session_cwd() {
+    run_in_project("pi_cwd_check.ts");
+}

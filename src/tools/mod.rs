@@ -425,6 +425,7 @@ impl LociTools {
                 &conn,
                 &group,
                 budget,
+                None,
                 half_lives,
                 crate::clock::now(),
             )

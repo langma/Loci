@@ -11,6 +11,9 @@ log_level = "info"                        # "error" | "warn" | "info" | "debug" 
 [storage]
 db_path = "~/.loci/memory.db"             # Path to SQLite database
 default_group = "default"                 # Default memory group
+# group_from_git = true                   # Group = the cwd's git repository name (worktrees count as their main repo)
+# [storage.group_paths]                   # cwd prefix -> group; longest match wins, beats group_from_git
+# "~/work/acme" = "acme"                  # LOCI_GROUP, when set, beats both
 
 [embedding]
 provider = "local"                        # Only "local" (ONNX on this machine) is supported

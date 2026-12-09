@@ -4,8 +4,8 @@
 //! a memory; it *resolves* by following `superseded_by` to the active successor, and is
 //! broken if that chain reaches a missing or forgotten memory or loops. The context
 //! block is pinned memories first (resolved), then the top active semantic and
-//! procedural memories visible to the group, by effective confidence, packed into a
-//! token budget. Building it is a no-touch read. Cleanup never deletes a pinned memory
+//! procedural memories visible to the group, the group's own before the rest, by
+//! effective confidence, packed into a token budget. Building it is a no-touch read. Cleanup never deletes a pinned memory
 //! or the memory a pin resolves to (no-touch context never refreshes it).
 
 use anyhow::{Result, bail};
@@ -230,12 +230,14 @@ impl Budget {
     }
 }
 
-/// Build the context block for `group` within `budget` tokens, as of `now`. Reads
-/// only: no access stats change.
+/// Build the context block for `group` within `budget` tokens, as of `now`. With
+/// `preview`, top entries are cut to that many bytes before they are budgeted; pins
+/// stay whole. Reads only: no access stats change.
 pub fn context_at(
     conn: &Connection,
     group: &str,
     budget: usize,
+    preview: Option<usize>,
     half_lives: super::decay::HalfLives,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ContextBlock> {
@@ -302,17 +304,27 @@ pub fn context_at(
         .prepare(&sql)?
         .query_map(params![1, group], row_from)?
         .collect::<Result<_, _>>()?;
-    let mut ranked: Vec<ContextEntry> = candidates
+    let mut ranked: Vec<(bool, ContextEntry)> = candidates
         .into_iter()
         .filter(|r| !seen.contains(&r.id))
-        .map(|r| entry(r, None))
+        .map(|mut r| {
+            let own = r.source_group.as_deref() == Some(group);
+            if let Some(n) = preview {
+                r.content = super::search::truncate_preview(&one_line(&r.content), n);
+            }
+            (own, entry(r, None))
+        })
         .collect();
-    // Higher effective confidence first; ties go to the higher (newer, for UUID v7) ID.
-    ranked.sort_by(|a, b| {
-        b.effective_confidence
-            .total_cmp(&a.effective_confidence)
+    // The group's own memories first, then higher effective confidence; ties go to the
+    // higher (newer, for UUID v7) ID. Without this, recent global memories of other
+    // projects fill every session's block.
+    ranked.sort_by(|(own_a, a), (own_b, b)| {
+        own_b
+            .cmp(own_a)
+            .then_with(|| b.effective_confidence.total_cmp(&a.effective_confidence))
             .then_with(|| b.id.cmp(&a.id))
     });
+    let ranked: Vec<ContextEntry> = ranked.into_iter().map(|(_, e)| e).collect();
     // No entry is smaller than its fixed fields: once less than that is left, stop
     // serializing candidates and count the rest as omitted.
     let floor = super::search::estimate_tokens(&ContextEntry {
@@ -324,10 +336,15 @@ pub fn context_at(
     });
     let total = ranked.len();
     let mut top = Vec::new();
+    let mut previews = HashSet::new();
     for (i, e) in ranked.into_iter().enumerate() {
         if pack.budget.saturating_sub(pack.used) < floor {
             pack.omitted += total - i;
             break;
+        }
+        // Copies that preview identically are shown once.
+        if preview.is_some() && !previews.insert(e.content.clone()) {
+            continue;
         }
         if pack.fits(&e) {
             top.push(e);

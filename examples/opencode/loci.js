@@ -74,7 +74,7 @@ function partId() {
   return "prt_" + time.toString("hex") + rand;
 }
 
-export const LociPlugin = async () => {
+export const LociPlugin = async ({ directory } = {}) => {
   const started = new Set();
   return {
     "chat.message": async (input, output) => {
@@ -86,7 +86,13 @@ export const LociPlugin = async () => {
       // One call: the session-start block on the session's first message (until it
       // succeeds), plus memories relevant to this one.
       const first = !started.has(sessionID);
-      const r = await hook("prompt", { session_id: sessionID, prompt, session_start: first });
+      // The project, not opencode's own cwd: a server can serve other directories.
+      const r = await hook("prompt", {
+        session_id: sessionID,
+        prompt,
+        session_start: first,
+        cwd: directory,
+      });
       if (r && first) started.add(sessionID);
       if (!r?.context || !output.message?.id) return;
       output.parts.push({
