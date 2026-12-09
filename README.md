@@ -16,230 +16,80 @@
 <p align="center">
   <a href="https://crates.io/crates/loci-mcp"><img src="https://img.shields.io/crates/v/loci-mcp?style=flat-square&color=7c3aed" alt="crates.io" /></a>
   <a href="https://crates.io/crates/loci-mcp"><img src="https://img.shields.io/crates/l/loci-mcp?style=flat-square&color=7c3aed" alt="license" /></a>
-  <img src="https://img.shields.io/badge/rust-1.75+-7c3aed?style=flat-square&logo=rust&logoColor=white" alt="rust" />
+  <img src="https://img.shields.io/badge/rust-1.94+-7c3aed?style=flat-square&logo=rust&logoColor=white" alt="rust" />
   <img src="https://img.shields.io/badge/MCP-compatible-7c3aed?style=flat-square" alt="MCP" />
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> · <a href="#quickstart">Quickstart</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/cheatsheet.md">Cheatsheet</a> · <a href="docs/why.md">Why Loci?</a>
+  <a href="docs/getting-started.md">Get started</a> · <a href="docs/cheatsheet.md">Cheatsheet</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/why.md">Why Loci?</a>
 </p>
 
 ---
 
-## The Problem
+AI agents forget everything between sessions. Loci gives them a memory that lasts: they
+remember your preferences, how your systems work, what was decided last week, and the fix
+for the problem they hit yesterday. It all lives in one SQLite file on your machine.
 
-AI agents forget everything between sessions. Common workarounds — growing markdown files, flat vector stores, conversation logs — treat memories as a uniform blob of text. They lose the structure that matters for retrieval, aging, and relevance.
+Memories come in four kinds, as in human memory: **episodic** (what happened),
+**semantic** (what's true), **procedural** (how to do things) and **entity** (who and
+what exists, and how they relate). Each ages and behaves in its own way.
 
-## The Solution
+## What it does
 
-Loci implements a **four-type memory taxonomy** inspired by cognitive science:
+- **Finds the right memory.** Meaning-based and keyword search together, with local
+  embeddings: no API key, no network. A question unrelated to anything stored returns
+  nothing, rather than its nearest guess.
+- **Brings memory to the agent, not just on request.** Hooks put relevant memories in
+  front of the agent at the start of a session and with each prompt, alongside the tools
+  it can call itself. ([Client setup](examples/README.md))
+- **Stays current.** Near-duplicates merge, outdated facts are superseded rather than
+  contradicted, and unused memories fade over time.
+- **Stays small.** Short summaries first and full detail on request, within a token budget.
+- **Keeps a working set.** Pin the memories that matter most; they lead every session.
+- **Connects things.** Entities form a small graph that search can follow.
+- **Lets the agent tidy up.** It can summarize old notes into lessons, and maintenance
+  compacts, promotes and cleans up when you run it.
+- **Syncs between machines.** Each machine keeps its own database and exchanges small op
+  files through any shared folder; deletions stay deleted. ([Sync](docs/sync.md))
+- **Explains itself.** See why a result ranked where it did, and measure retrieval
+  quality on your own fixtures.
 
-| Type | Stores | Example |
-|------|--------|---------|
-| **Episodic** | Events, decisions, sessions | *"We deployed v2.3 on Friday"* |
-| **Semantic** | Facts, preferences, knowledge | *"User prefers Rust over Go"* |
-| **Procedural** | Workflows, patterns, sequences | *"How to run the deploy pipeline"* |
-| **Entity** | People, projects, systems | *"Who John Smith is"* |
+## Works with
 
-Each type has different scoping, decay rates, and lifecycle behaviors — episodic memories fade and compact into summaries, semantic knowledge persists and strengthens with use, procedural memories version via supersession, and entities form a relationship graph.
+**Claude Code**, **opencode** and **pi** have tested setups, covering both the tools and the
+hooks. Any other MCP client gets the tools, plus a built-in guide on how to use them;
+no prompt snippet or skill file needed.
 
-> For a deeper look at the design philosophy, see [Why Loci?](docs/why.md)
-
----
-
-## Features
-
-- **Hybrid search** — vector similarity (KNN) + keyword (BM25), merged with Reciprocal Rank Fusion
-- **Local embeddings** — all-MiniLM-L6-v2 via ONNX Runtime, ~5ms per query, no API key needed
-- **Deduplication gate** — near-duplicate memories (cosine > 0.92) are merged, not accumulated
-- **Confidence decay** — wall-clock half-lives per type: unused memories fade, and each recall restarts a memory's clock
-- **Automatic compaction** — old episodic memories summarize into weekly digests
-- **Progressive disclosure** — summary-first retrieval respects token budgets
-- **Entity graph** — lightweight triple store for relationships between entities
-- **Single file storage** — SQLite + FTS5 + sqlite-vec, all in `~/.loci/memory.db`
-- **Dual transport** — stdio for local clients, Streamable HTTP (SSE) for remote deployment
-- **MCP protocol** — works with Claude Code, Cowork, Agent SDK, and any MCP-compatible client
-
----
-
-## Install
+## Get started
 
 ```bash
-cargo install loci-mcp
+cargo install loci-mcp      # the `loci` binary
+loci model download         # the local embedding model, once (~90MB)
+claude mcp add --scope user loci -- loci serve
 ```
 
-Or from source:
+Then add the hooks for your client from [examples/](examples/README.md). The
+[getting-started guide](docs/getting-started.md) walks through everything, including
+opencode and pi.
 
-```bash
-cargo install --path .
-```
+## Learn more
 
-Building needs Rust 1.94 or newer. Inside the repo, `rust-toolchain.toml` pins the toolchain Loci is tested with (1.100); rustup installs it on the first build.
+| | |
+|---|---|
+| [Getting Started](docs/getting-started.md) | Install, connect your agent, check it works |
+| [Client setup](examples/README.md) | Claude Code, opencode and pi: tools and hooks |
+| [Cheatsheet](docs/cheatsheet.md) | Every tool, command, hook and setting |
+| [Architecture](docs/architecture.md) | How search, storage and maintenance work |
+| [Sync](docs/sync.md) | Sharing memories between machines |
+| [Why Loci?](docs/why.md) | The design ideas, and what Loci deliberately isn't |
+| [Product spec](loci-prd.md) | The full specification |
 
-Download the embedding model (~30MB, one-time):
+## The name
 
-```bash
-loci model download
-```
-
----
-
-## Quickstart
-
-Loci supports **Claude Code**, **opencode** and **pi**. Each gets memory two ways, and both are recommended:
-
-- **Pull:** the MCP tools, plus a workflow guide in the server instructions (no CLAUDE.md snippet or skill needed).
-- **Push:** client hooks call `loci hook`, which injects relevant memories (short pointers, above a relevance floor, never twice in a session) so the model sees what it didn't think to ask for.
-
-Claude Code, in two steps:
-
-```bash
-claude mcp add --scope user loci -- loci serve      # pull, in every project
-```
-
-Then merge [`examples/claude-code/settings.json`](examples/claude-code/settings.json) into `~/.claude/settings.json` (push: session start, each prompt, subagents, and a lesson nudge after tool failures).
-
-For opencode and pi (an MCP entry plus a plugin or extension), see [examples/README.md](examples/README.md). Then verify:
-
-```bash
-loci stats
-loci search "deployment workflow"
-loci hook stats      # after a few sessions: how many pushed memories the agent opened
-```
-
-> For the full setup guide, see [Getting Started](docs/getting-started.md).
-
----
-
-## MCP Tools
-
-| Tool | Description |
-|------|-------------|
-| `store_memory` | Store a new memory (with automatic deduplication) |
-| `recall_memory` | Hybrid search by query or hydrate by ID |
-| `forget_memory` | Soft-delete or hard-delete a memory |
-| `memory_stats` | Counts by type, scope, DB size, timestamps |
-| `memory_inspect` | Full details: content, metadata, relations, audit log |
-| `store_relation` | Link two entity memories with a predicate |
-| `list_memories` | Browse newest first with filters and pagination (no model needed) |
-| `consolidate_memories` | Commit a summary the agent wrote from existing memories |
-| `delete_relation` | Delete an entity relation (replicates; stays deleted) |
-| `memory_context` | Bounded working-set block: pins, then top facts and procedures |
-
-> For full parameter references, see the [Cheatsheet](docs/cheatsheet.md).
-
----
-
-## CLI
-
-```
-loci serve [--transport stdio|sse] Start MCP server
-loci model download               Pre-download embedding model
-loci model status                 Check model download & config status
-loci search <query>               Hybrid search from terminal (--explain, --no-track-access, --mode lexical, --min-similarity)
-loci list                         Browse memories newest first (filters, --cursor pagination)
-loci relation rm <id>             Delete a relation (replicates)
-loci context                      Working-set block (pins, then top facts and procedures)
-loci hook <event>                 Push for client hooks: session-start, prompt, subagent-start, stop (--format claude|json)
-loci hook stats                   Follow-up rate (usage proxy): pushed vs later opened
-loci pin add|rm|ls <id>           Local pins for the context block
-loci stats [--group GROUP]        Memory statistics
-loci inspect <id>                 Full memory details
-loci export > backup.json         Export all memories (JSON)
-loci import backup.json           Import memories (ID-preserving, idempotent)
-loci sync [DIR]                   Replicate with other machines via a shared directory
-loci compact                      Run maintenance (compact + promote; decay is computed at read time)
-loci compact --dry-run            Preview compaction and promotion without changing anything
-loci eval <fixture>               Replay an evaluation fixture; report Recall@k, MRR and more
-loci cleanup [--dry-run]          Preview or delete stale memories
-loci doctor                       Database health check + diagnostics
-loci re-embed                     Re-embed all memories (after model change)
-loci reset                        Delete all memories
-```
-
----
-
-## How It Works
-
-```
-MCP Client (Claude Code, etc.)
-  ↕ stdio or SSE (JSON-RPC)
-Loci MCP Server
-  ├─ 10 MCP Tools
-  ├─ Memory Engine
-  │   ├─ Write: embed → dedup → store → FTS sync → vec insert → audit
-  │   └─ Read:  embed → KNN + BM25 → RRF merge → filter → confidence rank → token budget
-  ├─ Maintenance: compact → promote → cleanup (decay computed at read time)
-  ├─ Storage: SQLite + FTS5 + sqlite-vec (single file)
-  └─ Embeddings: ONNX Runtime + all-MiniLM-L6-v2 (local, 384-dim)
-```
-
-> For the full architecture with diagrams, see [Architecture](docs/architecture.md).
-
----
-
-## Configuration
-
-Optional. Create `~/.loci/config.toml` — all values have sensible defaults:
-
-```toml
-[retrieval]
-default_max_results = 5
-recall_token_budget = 4000
-rrf_k = 60
-dedup_threshold = 0.92
-
-[sync]
-# dir = "~/loci-sync"
-# machine_id = "laptop"
-
-[maintenance]
-episodic_half_life_days = 95
-semantic_half_life_days = 480
-compaction_age_days = 30
-cleanup_confidence_floor = 0.05
-cleanup_no_access_days = 90
-```
-
-Environment variable overrides:
-
-| Variable | Overrides |
-|----------|-----------|
-| `LOCI_DB` | Database path |
-| `LOCI_GROUP` | Default memory group |
-| `LOCI_LOG_LEVEL` | Log level |
-
----
-
-## Syncing between machines
-
-Use Loci from several machines without a server: each keeps its own database and
-`loci sync <dir>` exchanges small JSON-lines op files (`<dir>/<machine_id>.jsonl`) that
-any file-copying tool (rsync, unison) can carry. IDs are preserved, applying is
-idempotent, hard deletes remove content everywhere, and conflicting supersessions are
-recorded as forks instead of being silently overwritten. Do not use a git repo as the
-transport (history would keep hard-deleted content). Full model, op format, conflict
-rules and what is not replicated: [docs/sync.md](docs/sync.md).
-
----
-
-## Documentation
-
-| Doc | Description |
-|-----|-------------|
-| [Why Loci?](docs/why.md) | Design philosophy, trade-offs, and what Loci is not |
-| [Getting Started](docs/getting-started.md) | Full setup guide, MCP config, agent instructions, maintenance |
-| [Architecture](docs/architecture.md) | System diagrams, storage schema, search pipeline, module map |
-| [Cheatsheet](docs/cheatsheet.md) | Quick reference for all tools, CLI commands, and config |
-| [Sync](docs/sync.md) | Replicating memories between machines |
-
----
-
-## The Name
-
-Named for the *method of loci* — the ancient mnemonic technique where information is stored by associating it with specific locations in a mental palace. Loci builds a structured palace for your AI agents: episodic rooms for what happened, semantic halls for what's known, procedural corridors for how things work, and entity chambers for who and what matters.
-
----
+Named for the *method of loci*, the ancient memory technique of placing things to
+remember in the rooms of an imagined palace. Loci builds that palace for your agents:
+rooms for what happened, halls for what's known, corridors for how things work, and
+chambers for who and what matters.
 
 ## License
 

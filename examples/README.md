@@ -54,7 +54,8 @@ Claude Code loads the MCP server instructions itself, so session start doesn't n
    On each user message (task subagents included) it makes one `loci hook prompt` call:
    the session-start block on a session's first message, plus memories relevant to the
    message, added as a synthetic part the model sees. A message waits at most
-   `LOCI_HOOK_TIMEOUT_MS` (default 15 s; a cold hybrid push takes about a second), after
+   `LOCI_HOOK_TIMEOUT_MS` (default 15 s, also read by the pi extension; a cold hybrid push
+   takes about a second), after
    which the call is killed and the message goes on without memories.
 
 opencode has no hook that can stop the agent at the end of a turn, so the stop nudge

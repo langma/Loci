@@ -1,6 +1,21 @@
 # Cheatsheet
 
-Quick reference for all Loci MCP tools, CLI commands, and configuration.
+Quick reference for all Loci MCP tools, CLI commands, hooks and configuration. Agents get a short workflow guide from the server itself when they connect; this page is for humans. The full specification is [loci-prd.md](../loci-prd.md).
+
+## Tools at a Glance
+
+| Tool | What it does |
+|------|--------------|
+| `store_memory` | Store a memory (near-duplicates are merged; `supersedes` replaces an old one) |
+| `recall_memory` | Search by query (hybrid or keyword) or fetch by ID; summaries first, then full content |
+| `forget_memory` | Hide a memory (soft) or delete its content (hard) |
+| `list_memories` | Browse newest first with date, type, tag and source filters (no model needed) |
+| `memory_inspect` | Everything about one memory: content, metadata, relations, audit log |
+| `memory_stats` | Counts, size, timestamps and sync status |
+| `memory_context` | A bounded working set: pinned memories, then top facts and procedures |
+| `store_relation` | Link two entity memories (`works_at`, `part_of`, ...) |
+| `delete_relation` | Delete a relation by ID (replicates; stays deleted) |
+| `consolidate_memories` | Commit a summary the agent wrote from existing memories |
 
 ---
 
@@ -55,7 +70,7 @@ Store a new memory or update an existing near-duplicate.
 
 > **Dedup:** If content is ≥0.92 cosine similar to an existing same-type memory, the existing one is updated (confidence boosted, timestamp bumped) instead of creating a duplicate. Skipped when `supersedes` is set.
 
-> **Similar:** Active same-type memories visible to your group with cosine in `[0.80, 0.92)` come back as `similar: [{id, preview, similarity}]` (at most 3). If one is outdated, store again with `supersedes`. Omitted when empty.
+> **Similar:** Active same-type memories visible to your group with cosine in `[0.80, 0.92)` come back as `similar: [{id, preview, similarity}]` (at most 3). The new memory is already stored: if it replaces one of them, call `consolidate_memories` with both IDs, the current text and `supersede_sources: true` (storing again with `supersedes` would leave two copies). Omitted when empty.
 
 ---
 
@@ -89,6 +104,10 @@ Search by query or hydrate by IDs.
 | `explain` | bool | no | false | Ranks, scores and cut reasons; never touches access stats |
 | `include_superseded` | bool | no | false | Also return outdated (superseded) memories, with `superseded_by` and `successor_status` |
 | `expand_relations` | bool | no | false | Also return entities one relation away from the top 3 results, marked `via: {id, predicate, direction}` |
+| `min_similarity` | float | no | 0.3 | Relevance floor: results no keyword matched need this vector cosine; `0` turns it off |
+| `created_after`, `created_before`, `event_after`, `event_before`, `source`, `tags`, `aliases` | | no | | Date and metadata filters, as for `list_memories` |
+
+> Results carry `state`, `created_at` and `source` (when set). Entity results carry up to 10 relation previews (`relations`, with relation IDs). An empty result means nothing passed the relevance and confidence filters, not that nothing is stored. With `explain`, cut candidates are listed with a reason: `forgotten`, `superseded`, `below_min_similarity`, `scope_filter`, `type_filter`, `date_filter`, `metadata_filter`, `min_confidence`, `max_results` or `token_budget`.
 
 **Recommended two-step pattern:**
 
@@ -118,7 +137,9 @@ Soft-delete (default) or hard-delete a memory.
 |-------|------|----------|---------|-------|
 | `memory_id` | string | yes | | Target memory |
 | `reason` | string | no | | Why it's being forgotten |
-| `hard_delete` | bool | no | false | Permanent removal from all tables |
+| `hard_delete` | bool | no | false | Deletes the content, vector and search entries, and replicates; an ID-only tombstone and audit entry remain |
+
+> Soft (default): the memory is marked forgotten, and no query returns it again (fetching it by ID still shows it, marked forgotten).
 
 ---
 
@@ -128,7 +149,7 @@ Soft-delete (default) or hard-delete a memory.
 {}
 ```
 
-Returns: counts by type, scope, relation count, db size, oldest/newest timestamps.
+Returns: counts by type and scope, relation count, db size, oldest/newest timestamps, and sync status (pending and deferred ops, unresolved forks).
 
 Optional `group` param filters to a specific project.
 
@@ -140,7 +161,24 @@ Optional `group` param filters to a specific project.
 { "memory_id": "01953a2b-...", "include_relations": true, "include_log": true }
 ```
 
-Returns: full content, metadata, confidence, access history, relations, and audit log.
+`include_relations` defaults to true, `include_log` to false.
+
+Returns: full content, metadata, stored and effective confidence, access history, relations (with relation IDs, for `delete_relation`), and audit log. A read that changes nothing.
+
+---
+
+### memory_context
+
+The working set for the start of a task: pinned memories (followed through supersessions to their current version), then the top active semantic and procedural memories by effective confidence, within a token budget. Changes nothing and needs no model. Pins are managed with `loci pin`.
+
+```json
+{ "budget": 1500 }
+```
+
+| Param | Type | Required | Default | Notes |
+|-------|------|----------|---------|-------|
+| `group` | string | no | env/config | Your group |
+| `budget` | int | no | 2000 | Estimated tokens |
 
 ---
 
@@ -152,19 +190,19 @@ Browse newest first, without a query or the embedding model.
 { "type": "procedural", "tags": ["deploy"], "created_after": "2026-03-01", "limit": 20 }
 ```
 
-Filters: `type`, `scope`, `state` (`active` default, `superseded`, `forgotten`, `any`), `created_after`/`created_before`, `event_after`/`event_before` (ISO 8601), `source`, `tags`, `aliases`. Pass `next_cursor` back as `cursor` with the same filters for the next page. The same date and metadata filters work on `recall_memory`.
+Params: `group` (your group), `limit` (1-100, default 20), `cursor`. Filters: `type`, `scope`, `state` (`active` default, `superseded`, `forgotten`, `any`), `created_after`/`created_before`, `event_after`/`event_before` (ISO 8601), `source`, `tags`, `aliases`. Pass `next_cursor` back as `cursor` with the same filters for the next page. The same date and metadata filters work on `recall_memory`.
 
 ---
 
 ### consolidate_memories
 
-Commit a summary or lesson you wrote from existing memories.
+Commit a summary or lesson you wrote from existing memories. With `supersede_sources: true` the sources are replaced by it (default: they stay active).
 
 ```json
 { "source_ids": ["01953a...", "01953b..."], "content": "Lesson: ...", "type": "procedural", "supersede_sources": false }
 ```
 
-Sources must be active and visible to your group (1-50, no duplicates). Stored with `metadata.derived_from`; group-scoped if any source is.
+Also `group`, `confidence` (default 1.0) and `metadata`. Sources must be active and visible to your group (1-50, no duplicates). Stored with `metadata.derived_from`; group-scoped if any source is.
 
 ---
 
@@ -199,42 +237,53 @@ Both IDs must reference entity-type memories. Deduplicated on the full triple.
 ## CLI Commands
 
 ```bash
-# Server
-loci serve                          # Start MCP server (stdio)
+# Server and model
+loci serve                          # MCP server over stdio (--transport sse: Streamable HTTP at /mcp)
+loci model download                 # Fetch the embedding model (~90MB, once)
+loci model status                   # Model files present? Configured vs stored model
 
-# Model
-loci model download                 # Pre-download embedding model
-
-# Search
+# Search and browse
 loci search "rust async patterns"   # Hybrid search from terminal
 loci search "x" --explain           # ...with ranks, scores and why candidates were cut
+loci search "x" --no-track-access   # A read that changes nothing
 loci search --mode lexical E4096    # Keyword-only search; no embedding model needed
 loci search "x" --min-similarity 0  # No relevance floor: always return the nearest memories
-loci list --tag deploy --limit 10   # Browse newest first; --cursor for the next page
-loci doctor --rebuild-index         # Repair the alias/tag index
-loci relation rm <id>               # Delete a relation (replicates)
-loci context --budget 1500          # Pins, then top facts/procedures
-echo '{"session_id":"s","prompt":"how do we deploy staging"}' | loci hook prompt   # What a prompt hook would push
-loci hook stats                     # Follow-up rate (usage proxy): pushed vs later opened
-loci pin add <id>                   # Pin a memory locally (rm, ls)
-
-# Inspect
-loci stats                          # Global stats
-loci stats --group my-project       # Group-filtered stats
+loci list --tag deploy --limit 10   # Browse newest first (--type --scope --state --created-after/-before
+                                    #   --event-after/-before --source --tag --alias --json; --cursor for the next page)
 loci inspect <memory-id>            # Full details for one memory
+loci stats [--group my-project]     # Counts, size, sync status
+
+# Working set
+loci context --budget 1500          # Pins, then top facts and procedures (--group, --json)
+loci pin add <id>                   # Pin a memory locally; loci pin rm <id>; loci pin ls
+loci relation rm <id>               # Delete a relation (replicates)
+
+# Push (client hooks; see examples/README.md)
+loci hook session-start             # Pinned and top memories for a new session
+loci hook prompt                    # Memories relevant to the prompt in the hook JSON (stdin)
+loci hook subagent-start            # The session block for a subagent (plus task memories if the input has a prompt)
+loci hook stop                      # After new tool failures, once: "store a lesson"
+                                    #   --format claude|json, --input JSON (instead of stdin),
+                                    #   --group G, --guide (add the workflow guide), --lexical (no model)
+echo '{"session_id":"s","prompt":"how do we deploy staging"}' | loci hook prompt   # Try it
+loci hook stats                     # Follow-up rate (usage proxy): pushed vs later opened
 
 # Data management
 loci export > backup.json           # Export (no embeddings)
-loci import backup.json             # Import (re-embeds)
+loci import backup.json             # Import (ID-preserving, idempotent; re-embeds)
+loci sync [DIR]                     # Replicate with other machines via a shared directory (docs/sync.md)
 loci reset                          # Delete everything (confirms)
 
 # Maintenance
 loci compact                        # Compact + promote (decay is computed at read time)
 loci compact --dry-run              # Preview what compact would do; change nothing
 loci compact --candidates           # Bundles (JSON) for consolidate_memories
-LOCI_LOG_LEVEL=warn loci eval tests/fixtures/eval/*.json  # Retrieval quality on fixtures (--real-model, --json, --min-similarity)
 loci cleanup --dry-run              # Preview stale candidates
 loci cleanup                        # Hard-delete stale memories
+loci doctor                         # Health check: schema, model, integrity
+loci doctor --rebuild-index         # Repair the alias/tag index
+loci re-embed                       # Re-embed all memories (after a model change)
+LOCI_LOG_LEVEL=warn loci eval tests/fixtures/eval/*.json  # Retrieval and push quality on fixtures (--real-model, --json, --min-similarity)
 ```
 
 ---
@@ -243,7 +292,7 @@ loci cleanup                        # Hard-delete stale memories
 
 **Episodic:**
 ```json
-{ "event_date": "2026-02-22", "session_id": "sess_abc123", "summary": true }
+{ "event_at": "2026-02-22T14:00:00Z", "session_id": "sess_abc123", "source": "PROJ-123" }
 ```
 
 **Semantic:**
@@ -258,14 +307,28 @@ loci cleanup                        # Hard-delete stale memories
 
 **Entity:**
 ```json
-{ "entity_type": "person", "name": "John Smith", "aliases": ["John", "JS"] }
+{ "entity_type": "service", "name": "payments-api", "aliases": ["payments", "pay-api"], "tags": ["backend"] }
 ```
+
+`source`, `event_at`, `tags` and `aliases` are the conventional keys: validated on store, filterable in `recall_memory` and `list_memories`, and `name`, `aliases` and `tags` feed keyword search. Everything else is free-form.
 
 ---
 
 ## Configuration Defaults
 
+All optional, in `~/.loci/config.toml`; every key with its default is in [config.example.toml](../config.example.toml).
+
 ```toml
+[server]
+transport = "stdio"            # or "sse" (Streamable HTTP)
+host = "127.0.0.1"             # HTTP only; requests must use a loopback Host
+port = 8080
+log_level = "info"
+
+[storage]
+db_path = "~/.loci/memory.db"
+default_group = "default"      # Your project; LOCI_GROUP overrides it
+
 [retrieval]
 default_max_results = 5        # Results per recall
 recall_token_budget = 4000     # Max tokens in response
@@ -273,6 +336,9 @@ rrf_k = 60                     # RRF merge constant
 dedup_threshold = 0.92         # Cosine sim for dedup gate
 similar_threshold = 0.80       # store_memory reports [this, dedup) as `similar`
 min_similarity = 0.3           # Recall drops non-keyword results below this cosine; 0 = off
+confidence_weight = 0.5        # Ranking: rrf * (1 - w + w * effective confidence)
+candidate_limit = 50           # Candidates per channel before filtering (1-4096)
+relation_preview_limit = 10    # Relation previews per entity result
 
 [maintenance]
 episodic_half_life_days = 95   # Wall-clock half-life of episodic confidence
@@ -283,6 +349,17 @@ promotion_threshold = 3        # Similar episodics needed for promotion
 promotion_similarity = 0.88    # Cosine sim for promotion clustering
 cleanup_confidence_floor = 0.05 # Below this = cleanup candidate
 cleanup_no_access_days = 90    # Days without access before eligible
+
+[sync]
+# dir = "~/loci-sync"          # Default directory for loci sync
+# machine_id = "laptop"        # Optional stable name
+
+[push]
+max_results = 5                # Memories per prompt push (1-20)
+token_budget = 600             # Estimated tokens per prompt push
+session_budget = 1500          # Estimated tokens for the session-start block
+min_words = 3                  # Shorter prompts push nothing
+min_similarity = 0.4           # Relevance floor for pushed memories
 ```
 
 ---
@@ -290,9 +367,11 @@ cleanup_no_access_days = 90    # Days without access before eligible
 ## Environment Variables
 
 ```bash
-LOCI_DB=/path/to/memory.db     # Override database path
+LOCI_DB=/path/to/memory.db      # Override database path
 LOCI_GROUP=my-project           # Override default group
 LOCI_LOG_LEVEL=debug            # Override log level
+LOCI_BIN=~/.cargo/bin/loci      # opencode plugin and pi extension: the loci binary (default: loci on PATH)
+LOCI_HOOK_TIMEOUT_MS=15000      # opencode plugin and pi extension: longest wait for a hook
 ```
 
 ---
@@ -302,8 +381,8 @@ LOCI_LOG_LEVEL=debug            # Override log level
 ```
 ~/.loci/
   config.toml      # Configuration (optional)
-  memory.db        # SQLite database
+  memory.db        # SQLite database (check it with loci doctor, not the system sqlite3)
   models/
-    model.onnx     # Embedding model (~30MB)
+    model.onnx     # Embedding model (~90MB)
     tokenizer.json # HuggingFace tokenizer
 ```

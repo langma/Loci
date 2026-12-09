@@ -1,6 +1,6 @@
 # Architecture
 
-Loci is a single Rust binary (~6k LOC) that serves two roles: an **MCP server** for AI agents and a **CLI** for human operators. Everything runs locally — no cloud services, no Docker, no Node.js.
+Loci is a single Rust binary that serves two roles: an **MCP server** for AI agents and a **CLI** for human operators. Everything runs locally — no cloud services, no Docker, no Node.js.
 
 ---
 
@@ -49,7 +49,7 @@ graph TB
         EMB["Embedding Engine<br/><i>ONNX Runtime · all-MiniLM-L6-v2</i>"]
     end
 
-    CC & CW & SDK & OTHER -->|"stdin/stdout"| MCP
+    CC & CW & SDK & OTHER -->|"stdio or Streamable HTTP"| MCP
     MCP --> Tools
     Tools --> Engine
     Engine --> Storage
@@ -82,7 +82,7 @@ graph LR
 | Type | Stores | Default Scope | Lifecycle |
 |------|--------|---------------|-----------|
 | **Episodic** | Events, decisions, interactions | `group` | Decays → compacts into summaries → may promote to semantic |
-| **Semantic** | Facts, knowledge, preferences | `global` | Long-lived, reinforced by access |
+| **Semantic** | Facts, knowledge, preferences | `global` | Long-lived (480-day half-life); access restarts its decay clock |
 | **Procedural** | Workflows, patterns, sequences | `global` | Stable, versioned via supersession |
 | **Entity** | People, projects, systems | `global` | Stable, relationships tracked in graph |
 
@@ -178,7 +178,7 @@ graph LR
     style H fill:#e8f4fd,stroke:#333
 ```
 
-The model (~30MB ONNX + tokenizer JSON) downloads on first use to `~/.loci/models/` and is cached. All inference is local — zero network calls during normal operation.
+The model (~90MB ONNX + tokenizer JSON) is fetched once by `loci model download` into `~/.loci/models/` and loaded lazily, on the first operation that needs an embedding. All inference is local — zero network calls during normal operation.
 
 **Thread safety:** The ONNX `Session` is `!Send`, so it's wrapped in a `Mutex` with exclusive access during inference.
 
@@ -244,7 +244,7 @@ sequenceDiagram
 ```mermaid
 flowchart TB
     START["store_memory(content, type, ...)"] --> EMBED["Embed content"]
-    EMBED --> DEDUP{"Dedup Gate<br/><small>cosine sim > 0.92<br/>same type?</small>"}
+    EMBED --> DEDUP{"Dedup Gate<br/><small>cosine sim ≥ 0.92<br/>same type?</small>"}
 
     DEDUP -->|"Match found"| UPDATE["Update existing memory<br/><small>bump updated_at<br/>confidence += 0.1<br/>access_count++</small>"]
     DEDUP -->|"No match"| INSERT["Insert new memory<br/><small>UUID v7 primary key</small>"]

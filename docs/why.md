@@ -70,7 +70,7 @@ Each type has different default scope, lifecycle behavior, and aging characteris
 
 ### Single binary, local-first
 
-No Docker. No Node.js runtime. No cloud service. `cargo install loci` and you're running. The ONNX embedding model downloads once on first use (~30MB). After that, **zero network calls** during normal operation. Your memories stay on your machine.
+No Docker. No Node.js runtime. No cloud service. `cargo install loci-mcp`, then `loci model download` fetches the ONNX embedding model once (~90MB). After that, **zero network calls** during normal operation. Your memories stay on your machine.
 
 ### SQLite, not a vector database
 
@@ -98,11 +98,11 @@ Pure vector search misses exact keyword matches. Pure keyword search misses sema
 
 ### Local embeddings, not API calls
 
-The all-MiniLM-L6-v2 model (384-dim, ~30MB ONNX) runs locally via ONNX Runtime. Embedding a query takes ~5ms on modern hardware. No API key. No network latency. No per-token cost. No data leaving your machine.
+The all-MiniLM-L6-v2 model (384-dim, ~90MB ONNX) runs locally via ONNX Runtime. Loading the model costs about a second, once per process; after that, embedding a query is quick. No API key. No network latency. No per-token cost. No data leaving your machine.
 
 ### MCP protocol, not a custom API
 
-Loci is an MCP (Model Context Protocol) server. Any MCP-compatible client — Claude Code, Cowork, custom Agent SDK agents — can connect via `.mcp.json`. The protocol is standardized, so **memory survives tool changes**. Switch agents, keep your memories.
+Loci is an MCP (Model Context Protocol) server. Any MCP-compatible client can connect; Claude Code, opencode and pi are supported with tested setups, including hooks that push relevant memories into context. The protocol is standardized, so **memory survives tool changes**. Switch agents, keep your memories.
 
 ### Progressive disclosure, not context dumping
 
@@ -110,7 +110,7 @@ Never dump all memories into agent context. Loci supports a two-step workflow: f
 
 ### Deduplication, not accumulation
 
-Before storing any memory, Loci checks existing memories of the same type for cosine similarity > 0.92. Near-duplicates get merged — the existing memory's confidence is boosted and its timestamp updated. This prevents the common failure mode where the same fact stored 50 times dominates every search result.
+Before storing any memory, Loci checks existing memories of the same type for cosine similarity ≥ 0.92. Near-duplicates get merged — the existing memory's confidence is boosted and its timestamp updated. This prevents the common failure mode where the same fact stored 50 times dominates every search result.
 
 ### Confidence decay, not manual pruning
 
@@ -123,8 +123,8 @@ graph LR
         LOW --> GONE["Stale<br/>confidence: 0.04"]
     end
 
-    RECALL["Recalled!<br/><small>confidence boosted</small>"] -.->|"access resets decay"| MID
-    GONE -->|"< 0.05 + 90 days"| DELETE["Auto-cleaned"]
+    RECALL["Recalled<br/><small>decay clock restarts</small>"] -.->|"access restarts the clock"| FRESH
+    GONE -->|"< 0.05 + 90 days, on loci cleanup"| DELETE["Cleaned up"]
 
     style FRESH fill:#d4edda,stroke:#333
     style MID fill:#fff3cd,stroke:#333
@@ -133,11 +133,11 @@ graph LR
     style DELETE fill:#ffcdd2,stroke:#c62828
 ```
 
-Memories that are never accessed gradually lose relevance. Episodic memories decay faster (0.95×/cycle) than semantic ones (0.99×). Recalled memories get boosted. Over time, the store **self-curates**: useful memories rise, stale ones sink below the cleanup threshold.
+Memories that are never accessed gradually lose relevance. Decay runs on wall-clock time, computed when a memory is read: episodic memories halve their effective confidence every 95 days, the other types every 480. Recalling a memory restarts its clock without changing its stored confidence (only storing a near-duplicate raises that). Over time the store **self-curates**: memories in use stay strong, and stale ones sink below the threshold that `loci cleanup` removes.
 
 ### Compaction, not unbounded growth
 
-Old episodic memories (30+ days) are grouped by week and project, concatenated into summaries, and the originals superseded. Repeated episodic observations (3+ similar memories) can be promoted to semantic facts. This mirrors how human memory works: **specific events fade, but patterns and knowledge persist.**
+When you run `loci compact`, old episodic memories (30+ days) are grouped by week and project, concatenated into summaries, and the originals superseded; an agent can also write a better summary itself with `consolidate_memories`. Repeated episodic observations (3+ similar memories) can be promoted to semantic facts. This mirrors how human memory works: **specific events fade, but patterns and knowledge persist.**
 
 ---
 

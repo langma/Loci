@@ -14,6 +14,14 @@ graph LR
 
 ## 1. Install
 
+From crates.io:
+
+```bash
+cargo install loci-mcp
+```
+
+Or from a checkout of this repository:
+
 ```bash
 cargo install --path .
 ```
@@ -28,7 +36,7 @@ This builds a single `loci` binary. No runtime dependencies.
 loci model download
 ```
 
-Downloads all-MiniLM-L6-v2 (~30MB ONNX model + tokenizer) to `~/.loci/models/`. This happens automatically on first use, but pre-downloading avoids the initial delay.
+Downloads all-MiniLM-L6-v2 (~90MB ONNX model + tokenizer) to `~/.loci/models/`, once. Nothing downloads automatically: without the model, the server still starts, keyword search (`mode: lexical`), browsing and the context block work, and storing or hybrid recall report "model unavailable" until you run this. `loci model status` checks the files.
 
 ## 3. Connect Your Agent
 

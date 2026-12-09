@@ -76,7 +76,7 @@ pub struct RecallMemoryParams {
 
     /// Attach ranking diagnostics (query mode). Implies `track_access: false`.
     #[schemars(
-        description = "Diagnostics (query mode): each result gets `explain` (vector and keyword rank, vector distance, RRF score, effective confidence, final score), and the response gets `explain.excluded` (candidates visible to you that were cut, with the reason: forgotten, superseded, below_min_similarity, scope_filter, type_filter, min_confidence, max_results or token_budget) and `explain.hidden_candidates` (a count of candidates outside your group). Never includes content. Implies track_access false, in both modes. Defaults to false."
+        description = "Diagnostics (query mode): each result gets `explain` (vector and keyword rank, vector distance, RRF score, effective confidence, final score), and the response gets `explain.excluded` (candidates visible to you that were cut, with the reason: forgotten, superseded, below_min_similarity, scope_filter, type_filter, date_filter, metadata_filter, min_confidence, max_results or token_budget) and `explain.hidden_candidates` (a count of candidates outside your group). Never includes content. Implies track_access false, in both modes. Defaults to false."
     )]
     pub explain: Option<bool>,
 

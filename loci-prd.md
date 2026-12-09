@@ -42,6 +42,8 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 │  │  MCP Tool Interface                             │ │
 │  │  store_memory · recall_memory · forget_memory   │ │
 │  │  memory_stats · memory_inspect · store_relation │ │
+│  │  list_memories · consolidate_memories           │ │
+│  │  delete_relation · memory_context               │ │
 │  ├─────────────────────────────────────────────────┤ │
 │  │  Memory Engine                                  │ │
 │  │  ┌────────────┐ ┌───────────┐ ┌──────────────┐ │ │
@@ -189,6 +191,8 @@ The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations
 | v7 | `pins (memory_id, pinned_at)`: local pins for the working-set context (`memory_context`, `loci context`, `loci pin`). Never replicated; no foreign key, since a pinned memory may later be superseded, forgotten or deleted. |
 | v8 | Push-hook state (`loci hook`): `push_log (session_key, memory_id, event, pushed_at, followed_up_at)` records which memories were pushed into which client session (novelty, and the follow-up rate), and `hook_state (session_key, stop_failures, updated_at)` holds the stop gate's counter. IDs only, local, never replicated or exported; pruned after 30 days; cleared by `loci reset`. |
 
+**One SQLite build writes the database.** The v6 generated columns are evaluated by whichever SQLite reads or writes the row, and builds round `strftime('%f')` differently for timestamps with more than millisecond precision. An external `sqlite3` CLI may therefore report `row N missing from index idx_memories_created_utc` on a healthy database; check integrity with `loci doctor`, which uses Loci's bundled SQLite. Writes from another SQLite build (an older Loci still running after an upgrade, or the CLI) can make that index inconsistent, so restart every `loci serve` after upgrading.
+
 ```sql
 -- v3: locally originated ops, exported to <sync_dir>/<machine_id>.jsonl by `loci sync`.
 -- `body` is the full op as JSON; hard-forgetting a memory rewrites its memory.put rows
@@ -272,7 +276,7 @@ Stored in the `metadata` JSON column. Free-form: the schema does not validate it
 **Episodic:**
 ```json
 {
-  "event_date": "2026-02-21",
+  "event_at": "2026-02-21T14:00:00Z",
   "session_id": "sess_abc123",
   "summary": true
 }
@@ -497,7 +501,7 @@ A bounded working-set block for session start. A read that changes nothing and n
 | `group` | string | no | `storage.default_group` | Caller's group |
 | `budget` | integer | no | 2000 | Token budget (serialized bytes / 4 per entry) |
 
-**Pins** are a local list of memory IDs (`loci pin add|rm|ls <id>`; never replicated). A pin *resolves* by following `superseded_by` to the current active memory, so a pin keeps pointing at the latest version after supersessions; it is *broken* if the chain reaches a missing or forgotten memory, loops, or exceeds 64 links, and broken pins are listed, never shown as content.
+**Pins** are a local list of memory IDs (`loci pin add <id>`, `loci pin rm <id>`, `loci pin ls`; never replicated). A pin *resolves* by following `superseded_by` to the current active memory, so a pin keeps pointing at the latest version after supersessions; it is *broken* if the chain reaches a missing or forgotten memory, loops, or exceeds 64 links, and broken pins are listed, never shown as content.
 
 **Block:** first the resolved pins visible to the caller's group (a pin never shows another group's group-scoped memory), in pin order, each with `pinned_as` when it resolved through a chain; then the top active semantic and procedural memories visible to the group, by effective confidence (ties to the higher, newer ID), excluding the pinned ones. An entry that would exceed the budget is skipped and counted in `omitted` (pinned ones too), and smaller later entries may still fit; once less than the smallest possible entry is left, the remaining candidates are counted without being serialized. Broken pins on memories hidden from the caller's group are counted in `hidden_broken_pins`, not named. Response: `{ pinned: [{ id, type, content, effective_confidence, pinned_as? }], top: [...], broken_pins?: [...], token_estimate, omitted }`. `loci context [--group G] [--budget N] [--json]` prints the same.
 
@@ -655,7 +659,7 @@ Delete an entity relation by ID (`loci relation rm <id>` is the CLI equivalent).
 
 ### Behavior
 
-- The model and tokenizer are downloaded explicitly with `loci model download` (from the `sentence-transformers/all-MiniLM-L6-v2` HuggingFace repo) and cached in `embedding.cache_dir`. Commands that need embeddings (`serve`, `search`, `compact`, `import`, `re-embed`) fail with a hint if the files are missing, and so does `sync`, which loads the model only when a remote memory has to be inserted; `loci model status` reports their state.
+- The model and tokenizer are downloaded explicitly with `loci model download` (from the `sentence-transformers/all-MiniLM-L6-v2` HuggingFace repo) and cached in `embedding.cache_dir`. Commands that need embeddings (hybrid `search`, `compact`, `import`, `re-embed`, and `sync` when a remote memory has to be inserted) fail with a hint if the files are missing. `serve` starts anyway and loads the model lazily, so its store and hybrid recall report "model unavailable" until the files exist. `loci model status` reports their state.
 - All embedding happens locally — no network calls
 - Batch embedding is used by `loci re-embed` (batches of 32)
 - The model in use is recorded in `schema_meta.embedding_model`. `loci serve` logs a warning and `loci doctor` reports a mismatch when the configured `embedding.model` differs; `loci re-embed` regenerates all active memories' vectors and updates the stored model.
@@ -799,7 +803,7 @@ cleanup_confidence_floor = 0.05                 # Applied to effective confidenc
 cleanup_no_access_days = 90
 
 [push]
-max_results = 5                                 # Memories pushed per prompt
+max_results = 5                                 # Memories pushed per prompt, 1-20
 token_budget = 600                              # Estimated tokens per prompt push
 session_budget = 1500                           # Estimated tokens for the session-start block
 min_words = 3                                   # Shorter prompts push nothing
@@ -863,7 +867,7 @@ Precision rules: a prompt pushes nothing if it has fewer than `push.min_words` w
 Adapters (shipped in `examples/`, tested against the real binary by `tests/adapters_test.rs`):
 
 - **Claude Code:** user-scope MCP (`claude mcp add --scope user`), and user hooks `SessionStart`, `UserPromptSubmit`, `SubagentStart`, `Stop` (`examples/claude-code/settings.json`, which also sets `autoMemoryEnabled: false` so Claude Code's own memory files don't compete). User hooks merge with project ones, so they apply in every project unless `disableAllHooks` or managed policy turns them off. The Stop gate reads the transcript's `tool_use`/`tool_result` blocks: failures since the last successful Loci store.
-- **opencode:** global MCP entry, plus a plugin (`examples/opencode/loci.js`) on `chat.message`, which fires once per user message, task subagents included; one `loci hook prompt` call per message, context added as a synthetic text part. The plugin enforces its own deadline (`LOCI_HOOK_TIMEOUT_MS`, default 15 s), killing a hung `loci` with SIGKILL. opencode shows the server instructions itself. No end-of-turn hook can stop the agent, so there is no stop nudge.
+- **opencode:** global MCP entry, plus a plugin (`examples/opencode/loci.js`) on `chat.message`, which fires once per user message, task subagents included; one `loci hook prompt` call per message, context added as a synthetic text part. The plugin enforces its own deadline (`LOCI_HOOK_TIMEOUT_MS`, default 15 s; the pi extension reads the same variable), killing a hung `loci` with SIGKILL. Both adapters find `loci` on `PATH`, or at `LOCI_BIN`. opencode shows the server instructions itself. No end-of-turn hook can stop the agent, so there is no stop nudge.
 - **pi:** MCP in `~/.pi/agent/mcp.json` with `exposure: "direct"` (the default hides tools from the model), plus an extension (`examples/pi/loci.ts`): the guide as a stable system-prompt section on every run (pi patches only changed sections, so the prompt cache holds), memories per user prompt as a custom message on `before_agent_start`, and the stop nudge on `agent_before_settle`, appended to earlier handlers' entries (returned entries replace the proposal). Only a successful `mcp__loci__store_memory` clears a pending failure. Subagents that run as child pi processes loading global extensions get the same; a worker hydrates only if its tool list allows the Loci tools.
 
 **Procedural lesson template.** A content convention for `procedural` memories (not a new type), so lessons are comparable and checkable:
@@ -915,9 +919,10 @@ loci doctor                    # Schema version, model match, row counts, integr
 loci doctor --rebuild-index    # Rebuild the alias/tag index first (repair only)
 loci relation rm <id>          # Delete a relation (replicates; the ID never comes back)
 loci context [--group G] [--budget N] [--json]  # Working-set block: pins, then top facts and procedures
-loci pin add|rm|ls <id>        # Local pins for the context block (never replicated)
+loci pin add|rm <id>, pin ls   # Local pins for the context block (never replicated)
 loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop
-                               #   --format claude|json, --input JSON (else stdin), --guide, --lexical
+                               #   --format claude|json, --input JSON (else stdin), --guide, --lexical,
+                               #   --group G (default: [storage] default_group)
 loci hook stats [--json]       # Follow-up rate (usage proxy): pushed vs later opened
 loci list [filters]            # Browse newest first: --type --scope --state --created-after/-before
                                #   --event-after/-before --source --tag --alias --limit --cursor --json
@@ -1170,6 +1175,8 @@ cargo install loci-mcp        # crate name; installs the `loci` binary
 
 Single binary, no runtime dependencies. Run `loci model download` once to fetch the ONNX model.
 
+Building needs Rust 1.94 or newer (`rust-version` in `Cargo.toml`; ort 2.0.0-rc.15 needs 1.92, and 1.94 is the oldest toolchain the code was verified on). The repository pins the toolchain it is developed and tested with in `rust-toolchain.toml` (1.100, with rustfmt and clippy), which rustup installs on the first build inside the checkout.
+
 ### Secondary: Pre-built Binaries
 
 Planned; the repository has no release workflow yet. GitHub Releases with binaries for:
@@ -1227,6 +1234,6 @@ brew install loci
 
 ## Open Questions
 
-1. **Compaction without LLM:** Compaction uses concatenation + truncation (no summarization). Two options remain open: (a) let the agent provide the summary through an MCP tool, or (b) add an optional LLM API call during `loci compact`. Option (b) conflicts with the no-LLM principle. See `PLAN.md` for the current proposal.
+1. **Compaction without LLM:** Resolved. `loci compact` still concatenates and truncates, and the agent can write a real summary itself and commit it with `consolidate_memories` (option a). An LLM call inside Loci (option b) stays out: it conflicts with the no-LLM principle.
 
 2. **Group identity in non-Claude-Code contexts:** Claude Code can pass `${workspaceFolder}` as the group. For Cowork, Agent SDK, or other clients, the group needs to be set explicitly. Define conventions for group naming to avoid fragmentation.
