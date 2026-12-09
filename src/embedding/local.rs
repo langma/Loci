@@ -22,10 +22,25 @@ pub struct LocalEmbeddingProvider {
     tokenizer: Tokenizer,
 }
 
-// Safety: Tokenizer is Send+Sync. Session is behind a Mutex.
-// The Mutex guarantees exclusive access during run().
-unsafe impl Send for LocalEmbeddingProvider {}
-unsafe impl Sync for LocalEmbeddingProvider {}
+// No manual Send/Sync: `Mutex<Session>` and `Tokenizer` are both Send + Sync, so the
+// compiler checks it (and would flag a dependency that stopped being thread-safe).
+
+/// The process-wide ONNX Runtime environment, created on first use and kept for the
+/// life of the process. Since ort 2.0.0-rc.12 sessions need an explicit environment,
+/// and ort allows building only one per process (even after it is dropped), so a failed
+/// model load must not leave the next attempt to build another one.
+fn environment() -> Result<ort::environment::Environment> {
+    static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+    let mut env = ENV
+        .lock()
+        .map_err(|e| anyhow::anyhow!("ONNX environment lock poisoned: {e}"))?;
+    if let Some(e) = env.as_ref() {
+        return Ok(e.clone());
+    }
+    let built = ort::init().with_name("loci").build()?;
+    *env = Some(built.clone());
+    Ok(built)
+}
 
 impl LocalEmbeddingProvider {
     pub fn new(config: &EmbeddingConfig) -> Result<Self> {
@@ -44,9 +59,13 @@ impl LocalEmbeddingProvider {
             tokenizer_path.display()
         );
 
-        let session = Session::builder()?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)?
-            .with_intra_threads(4)?
+        // Builder errors carry the (non-Send) builder for recovery, so they are
+        // converted to plain errors.
+        let session = Session::builder(&environment()?)?
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+            .map_err(ort::Error::<()>::from)?
+            .with_intra_threads(4)
+            .map_err(ort::Error::<()>::from)?
             .commit_from_file(&model_path)
             .context("failed to load ONNX model")?;
 

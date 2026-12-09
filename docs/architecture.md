@@ -303,7 +303,7 @@ graph TB
 
 ## MCP Protocol
 
-Loci uses the `rmcp` crate (v0.16) for MCP server implementation over stdio transport. The protocol is JSON-RPC over stdin/stdout:
+Loci uses the `rmcp` crate (3.x) for the MCP server, over stdio (JSON-RPC over stdin/stdout, the default) or Streamable HTTP at `/mcp` (`transport = "sse"`; the name is historical, it is not the old two-endpoint HTTP+SSE transport). Over HTTP, clients on protocol versions before 2026-07-28 get a session (`Mcp-Session-Id`); 2026-07-28 clients are served statelessly, per request. The server reports itself as `loci` with its own version.
 
 - Tools registered via `#[tool_router]` / `#[tool]` macros
 - Parameter schemas derived from structs via `schemars`
@@ -396,11 +396,11 @@ graph TB
 
 | Crate | Version | Purpose |
 |-------|---------|---------|
-| `rusqlite` | 0.38 | SQLite with bundled build, vtab support |
+| `rusqlite` | 0.43 | SQLite with bundled build, vtab support |
 | `sqlite-vec` | 0.1 | Vector similarity via SQLite extension |
-| `ort` | 2.0.0-rc.11 | ONNX Runtime for local embedding inference |
-| `tokenizers` | 0.21 | HuggingFace tokenizer for MiniLM input |
-| `rmcp` | 0.16 | MCP server protocol (stdio transport) |
+| `ort` | 2.0.0-rc.15 | ONNX Runtime for local embedding inference (one process-wide environment) |
+| `tokenizers` | 0.23 | HuggingFace tokenizer for MiniLM input |
+| `rmcp` | 3.13 | MCP server protocol (stdio and Streamable HTTP) |
 | `uuid` | 1 | UUID v7 (time-sortable) generation |
 | `tokio` | 1 | Async runtime |
 | `clap` | 4 | CLI argument parsing (derive API) |

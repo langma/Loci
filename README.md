@@ -74,6 +74,8 @@ Or from source:
 cargo install --path .
 ```
 
+Building needs Rust 1.94 or newer. Inside the repo, `rust-toolchain.toml` pins the toolchain Loci is tested with (1.100); rustup installs it on the first build.
+
 Download the embedding model (~30MB, one-time):
 
 ```bash
@@ -106,38 +108,9 @@ Or add manually to your `.mcp.json` (project or global `~/.claude/.mcp.json`):
 }
 ```
 
-### 2. Teach your agent to use memory
+### 2. That's it: no CLAUDE.md snippet or skill needed
 
-Add to your `CLAUDE.md`:
-
-```markdown
-## Memory
-
-You have access to persistent memory via `loci` MCP tools. Use it proactively.
-
-### When to store:
-- User states a preference → store_memory type: semantic
-- You learn about a person/project/system → store_memory type: entity
-- You learn a multi-step workflow → store_memory type: procedural
-- A significant event occurs → store_memory type: episodic
-
-### When to recall:
-- At session start: recall_memory(query: "<topic>", summary_only: true)
-- Before making assumptions about user preferences
-- When the user references something from a past session
-
-### Updating facts (conflict resolution):
-When a fact changes (e.g., preference, status, version), supersede the old memory:
-1. recall_memory(query: "user theme preference", summary_only: true)
-2. store_memory(content: "User prefers light mode", type: "semantic", supersedes: "<old_memory_id>")
-
-Do NOT store contradictory facts side-by-side. Always supersede the outdated one.
-
-### Progressive disclosure:
-1. recall_memory(query: "...", summary_only: true, max_results: 10)
-2. Scan summaries, identify relevant IDs
-3. recall_memory(ids: ["relevant_id_1", "relevant_id_2"])
-```
+The server sends agents a workflow guide when they connect (the MCP `instructions` field): when to recall, what to store as which type, how to supersede outdated facts, and what an empty result means. Each tool's description covers its parameters. You can still add project rules of your own, and a `SessionStart` hook running `loci context` preloads pinned and top memories (see [getting started](docs/getting-started.md#4-agent-instructions)).
 
 ### 3. Verify
 

@@ -1,0 +1,5 @@
+# The toolchain Loci is developed and tested with (rustup installs it on first build).
+# The minimum for building from source is `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]

@@ -59,7 +59,7 @@ impl LociTools {
 
     /// Store a new memory in the cognitive memory system.
     #[tool(
-        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. If one of them is now outdated, store the new content again with `supersedes` set to its ID instead of keeping both. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. For procedural lessons, write: Trigger, Environment (tool/OS/version), Failure, Fix, Verification, Limits, Source."
+        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. The new memory is already stored; if it replaces one of them, call consolidate_memories with source_ids [new ID, old ID], the current text and supersede_sources true, so one active memory remains (storing it again with `supersedes` would leave two copies). To replace a known fact, recall it first and store once with `supersedes`. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. For procedural lessons, cover what applies of: trigger, environment (tool/OS/version), failure, fix, verification, limits, source."
     )]
     pub async fn store_memory(
         &self,
@@ -314,7 +314,7 @@ impl LociTools {
 
     /// Forget a memory by ID (soft-supersede or hard delete).
     #[tool(
-        description = "Forget a memory by ID. Soft delete (default) marks it as superseded. Hard delete permanently removes it from all tables including vectors and FTS index."
+        description = "Forget a memory by ID. Soft (default): it is marked forgotten and no query returns it again (direct hydration by ID still shows it, marked forgotten). Hard: its content, vector and search entries are deleted, and the deletion replicates; an ID-only tombstone and audit entry remain, and copies outside Loci (exports, backups) are not touched."
     )]
     pub async fn forget_memory(
         &self,
@@ -621,17 +621,35 @@ impl LociTools {
     }
 }
 
+impl LociTools {
+    /// Names of every registered MCP tool.
+    pub fn tool_names() -> Vec<String> {
+        Self::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+}
+
+/// Server-level instructions sent in the `initialize` result.
+pub const SERVER_INSTRUCTIONS: &str = include_str!("instructions.md");
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for LociTools {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
                 .build(),
         )
-        .with_instructions(
-            "Loci is a cognitive memory server. Use store_memory to save memories, \
-             recall_memory to search, and memory_inspect to view details.",
-        )
+        // `ServerConfig::new` fills in rmcp's own crate name and version.
+        .with_server_info(rmcp::model::Implementation::new(
+            "loci",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        // The workflow guide every MCP client gets at connect time, so agents need no
+        // CLAUDE.md snippet or skill. Per-tool detail lives in the tool descriptions.
+        .with_instructions(SERVER_INSTRUCTIONS)
     }
 }

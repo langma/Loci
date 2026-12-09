@@ -4,7 +4,7 @@
 
 ```mermaid
 graph LR
-    A["1. Install"] --> B["2. Download Model"] --> C["3. Configure MCP"] --> D["4. Add CLAUDE.md<br/>instructions"] --> E["Ready"]
+    A["1. Install"] --> B["2. Download Model"] --> C["3. Configure MCP"] --> D["4. (Optional)<br/>session hook"] --> E["Ready"]
 
     style A fill:#e8f5e9,stroke:#2e7d32
     style E fill:#e3f2fd,stroke:#1565c0
@@ -17,6 +17,8 @@ graph LR
 ```bash
 cargo install --path .
 ```
+
+Building needs Rust 1.94 or newer. Inside the repo, `rust-toolchain.toml` pins the toolchain Loci is tested with (1.100); rustup installs it on the first build.
 
 This builds a single `loci` binary. No runtime dependencies.
 
@@ -52,40 +54,17 @@ Or add manually to your `.mcp.json` (project-level or global `~/.claude/.mcp.jso
 
 > `LOCI_GROUP` scopes episodic memories to the current project. Global memories (semantic, procedural, entity) are visible everywhere.
 
-## 4. Teach Your Agent to Use Memory
+## 4. Agent Instructions
 
-Add this to your project's `CLAUDE.md` (or global `~/.claude/CLAUDE.md`):
+Nothing to add. When an agent connects, Loci sends a short workflow guide in the MCP `instructions` field (the source is `src/tools/instructions.md`), and clients such as Claude Code load it into the model's context. It covers when to recall (at the start of a task and before assuming), progressive disclosure (summaries, then full content by ID), what to store as which memory type, superseding outdated facts instead of adding contradictions, and never storing secrets. Each tool's own description covers its parameters. Earlier versions asked you to paste a `## Memory` section into `CLAUDE.md`; that is no longer needed, and you can delete it.
 
-```markdown
-## Memory
+Optional: preload memories at session start with a Claude Code `SessionStart` hook (in `~/.claude/settings.json` or `.claude/settings.json`):
 
-You have access to a persistent memory system via `loci` MCP tools.
-Use it proactively throughout every session.
-
-### When to store memories:
-- User states a preference -> store_memory type: semantic
-- You learn about a person, project, or system -> store_memory type: entity
-- You learn or execute a multi-step workflow -> store_memory type: procedural
-- A significant decision is made or event occurs -> store_memory type: episodic
-
-### When to recall memories:
-- At session start: recall_memory(query: "<topic>", summary_only: true)
-- Before making assumptions about user preferences
-- When the user references something from a past session
-
-### Progressive disclosure:
-1. recall_memory(query: "...", summary_only: true, max_results: 10)
-2. Scan summaries, identify relevant IDs
-3. recall_memory(ids: ["relevant_id_1", "relevant_id_2"])
-
-### Session exit:
-Before ending a significant session:
-store_memory(content: "Session summary: ...", type: "episodic")
-
-### Entity relationships:
-When you identify relationships between entities:
-store_relation(subject_id: "person_id", predicate: "works_at", object_id: "company_id")
+```json
+{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "loci context --budget 1500" } ] } ] } }
 ```
+
+It prints pinned memories, then the top facts and procedures, within the budget, without changing any memory.
 
 ---
 
@@ -118,8 +97,10 @@ sequenceDiagram
 
     Note over User,Agent: During Session
     User->>Agent: "I've switched to using bun instead of npm"
-    Agent->>Loci: store_memory(content: "User prefers bun<br/>over npm for JS projects",<br/>type: "semantic")
-    Loci-->>Agent: {id: "def", status: "created"}
+    Agent->>Loci: recall_memory(query: "JS package manager preference",<br/>summary_only: true)
+    Loci-->>Agent: [{id: "abc", preview: "Prefers npm for JS projects"}]
+    Agent->>Loci: store_memory(content: "User prefers bun<br/>over npm for JS projects",<br/>type: "semantic", supersedes: "abc")
+    Loci-->>Agent: {id: "def", superseded: "abc"}
 
     Note over User,Agent: Later in Session
     User->>Agent: "Set up the project like we did last time"
@@ -260,7 +241,9 @@ loci serve
 loci serve --transport sse
 ```
 
-The MCP endpoint will be available at `http://<host>:<port>/mcp`.
+The MCP endpoint will be available at `http://<host>:<port>/mcp`. This is Streamable HTTP (one endpoint); `sse` is the historical name of the setting.
+
+Note: binding `0.0.0.0` is not enough for remote clients today. The MCP SDK only accepts requests whose `Host` header is `localhost`, `127.0.0.1` or `::1` (DNS-rebinding protection), and Loci doesn't yet expose a setting for more hosts, so reach it through a local tunnel or reverse proxy that presents a loopback `Host`.
 
 ---
 

@@ -278,7 +278,19 @@ fn a_real_mcp_session_serves_lexical_recall_without_the_model() {
         "protocolVersion": "2025-03-26", "capabilities": {},
         "clientInfo": {"name": "loci-test", "version": "0"}}}),
     );
-    assert!(wait(1)["result"].is_object());
+    let init = wait(1);
+    assert!(init["result"].is_object());
+    // The server names itself, not the MCP SDK it is built on.
+    assert_eq!(init["result"]["serverInfo"]["name"], "loci");
+    assert_eq!(
+        init["result"]["instructions"],
+        loci::tools::SERVER_INSTRUCTIONS,
+        "the workflow guide is sent at connect time"
+    );
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     send(
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
@@ -352,4 +364,31 @@ async fn an_invalid_mode_is_rejected_in_either_mode() {
         let err = tools.recall_memory(Parameters(p)).await.unwrap_err();
         assert!(err.contains("invalid mode"), "{err}");
     }
+}
+
+#[test]
+fn the_server_instructions_only_name_real_tools_and_stay_short() {
+    let text = loci::tools::SERVER_INSTRUCTIONS;
+    let tools = loci::tools::LociTools::tool_names();
+    // Every snake_case word ending in a known tool suffix must be a real tool.
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        let toolish = word.contains('_')
+            && [
+                "memory", "memories", "relation", "context", "stats", "inspect",
+            ]
+            .iter()
+            .any(|s| word.ends_with(s));
+        if toolish {
+            assert!(tools.contains(&word.to_string()), "unknown tool {word:?}");
+        }
+    }
+    for t in [
+        "recall_memory",
+        "store_memory",
+        "memory_context",
+        "store_relation",
+    ] {
+        assert!(text.contains(t), "instructions mention {t}");
+    }
+    assert!(text.len() <= 2000, "{} chars", text.len());
 }

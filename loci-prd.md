@@ -445,7 +445,7 @@ A superseded result (with `include_superseded`, or hydrated by ID) adds `superse
 
 **Explain (`explain: true`, query mode).** Each result gets `explain: { vector_rank, vector_distance, fts_rank, term_rank, rrf, effective_confidence, score }`: 1-based positions in each channel's raw candidate list, which counts every candidate the channel returned, including hidden ones (omitted if the channel did not return it; expanded neighbours have no ranks or `rrf`). The response gets `explain: { excluded, hidden_candidates }`. `excluded` lists candidates that were not returned, by ID with a reason: `forgotten`, `superseded`, `below_min_similarity`, `scope_filter`, `type_filter`, `date_filter`, `metadata_filter`, `min_confidence` (in candidate order: RRF descending, then ID), then `max_results` or `token_budget` (in rank order; packing stops at the first that doesn't fit). Its size is bounded by the candidates: at most 2 × max(3 × max_results, retrieval.candidate_limit) + 30 expanded neighbours (130 at the defaults). Only candidates visible to the caller's group are named; the rest are counted in `hidden_candidates`. Explain never includes content and is not counted in the token budget, so it explains the same cut a normal read makes. It is local only: nothing is logged or replicated. `loci search --explain` prints the same.
 
-**Progressive disclosure workflow (taught to agent via CLAUDE.md):**
+**Progressive disclosure workflow (taught by the server instructions):**
 1. `recall_memory(query: "...", summary_only: true, max_results: 10)` → scan index
 2. Agent selects relevant IDs from summaries
 3. `recall_memory(ids: ["id1", "id2"])` → hydrate full content for selected memories
@@ -851,39 +851,7 @@ Limits: <where it doesn't apply>
 Source: <path, URL, ticket or commit>  (also as metadata.source)
 ```
 
-**CLAUDE.md guidance for the agent:**
-```markdown
-## Memory
-
-You have access to a persistent memory system (`loci` MCP tools).
-Use it proactively throughout every session.
-
-### When to store memories:
-- User states a preference → `store_memory` type: semantic
-- You learn about a person, project, or system → `store_memory` type: entity
-- You learn or execute a multi-step workflow → `store_memory` type: procedural
-- A stored fact turns out to be outdated → `store_memory` with `supersedes: "<old id>"`
-- A significant decision is made or event occurs → `store_memory` type: episodic
-
-### When to recall memories:
-- At session start: `recall_memory(query: "<topic of this session>", summary_only: true)`
-- Before making assumptions about user preferences
-- When the user references something from a past session
-- When you need context about a person, project, or system
-
-### Progressive disclosure:
-1. First call: `recall_memory(query: "...", summary_only: true, max_results: 10)`
-2. Scan summaries, identify relevant IDs
-3. Second call: `recall_memory(ids: ["relevant_id_1", "relevant_id_2"])`
-
-### Session exit:
-Before ending a significant session, store an episodic summary:
-`store_memory(content: "Session summary: ...", type: "episodic")`
-
-### Entity relationships:
-When you identify relationships between entities, use `store_relation`:
-`store_relation(subject_id: "person_id", predicate: "works_at", object_id: "company_id")`
-```
+**Agent guidance: the server instructions.** Agents need no CLAUDE.md snippet or skill. The workflow guide is the `instructions` string of the MCP `initialize` result (`src/tools/instructions.md`, compiled in), which clients load into the model's context at connect time; per-tool detail lives in the tool descriptions. It covers: recalling at the start of a task (`memory_context` or `recall_memory`) and before assuming, progressive disclosure (summaries, then hydrate IDs), what an empty result means, `lexical` mode and `list_memories`; storing one self-contained fact per memory, which type to use, relations and metadata, and never storing secrets; keeping memory current with `supersedes`, the `similar` warning, `forget_memory` and `consolidate_memories`; and default scopes. It is kept under 2,000 characters, because Claude Code truncates server instructions (4,096 characters, 2,048 before v2.1.296), and a test checks it names only real tools. Clients that want more can still add their own rules; the session-start hook above adds the context block.
 
 ---
 
@@ -1140,7 +1108,7 @@ Production hardening. After this milestone, the tool is reliable enough for dail
 - Embedding model version tracking (`schema_meta.embedding_model`, mismatch warning, `loci re-embed`)
 - SSE transport option (rmcp Streamable HTTP at `/mcp`)
 - Integration tests in `tests/`
-- README, installation docs (`docs/`), CLAUDE.md template (see [Client Integration](#client-integration))
+- README, installation docs (`docs/`), server instructions for agents (see [Client Integration](#client-integration))
 
 ### Sync: op-log replication ✅
 
@@ -1189,7 +1157,7 @@ brew install loci
 
 ## Success Criteria
 
-- Agent consistently stores relevant memories without prompting (CLAUDE.md is sufficient guidance)
+- Agent consistently stores relevant memories without prompting (the MCP server instructions are sufficient guidance; no CLAUDE.md snippet or skill)
 - Recall latency < 200ms for hybrid search against 1,000 memories
 - Engine benchmark (`cargo test --release --test perf_bench -- --ignored --nocapture`): search plus one-hop expansion over 10,000 memories with a ~1,000-edge hub, excluding query embedding and access-tracking writes, against a ~50 ms target (measured on the dev laptop at 0.7.x: hybrid p50 ≈ 5 ms, lexical p50 ≈ 0.7 ms). Reported, not asserted beyond a gross-regression bound. End-to-end latency with the real model (embedding included) is not part of this benchmark.
 - Cross-cutting replication invariants are pinned by `tests/local_state_test.rs`: local access stats, decay, derived columns (`created_utc`, `event_utc`) and pins never replicate; reads emit no ops; `memory.put` keeps the v1 field set; cleanup, import and the first-sync backfill keep the replication contract.
@@ -1214,13 +1182,13 @@ brew install loci
 
 ## Resolved Questions
 
-1. **Rust MCP SDK maturity:** Chose `rmcp` (now 1.8). Uses `#[tool_router]` / `#[tool]` / `#[tool_handler]` macros with `schemars` for JSON Schema generation. Serves both stdio and Streamable HTTP.
+1. **Rust MCP SDK maturity:** Chose `rmcp` (now 3.13). Uses `#[tool_router]` / `#[tool]` / `#[tool_handler]` macros with `schemars` for JSON Schema generation. Serves both stdio and Streamable HTTP.
 
 2. **sqlite-vec in Rust:** Loads via `sqlite3_auto_extension(transmute(sqlite3_vec_init))` with `std::sync::Once` guard. Works reliably across platforms without bundling separate C extensions.
 
 3. **Embedding model distribution:** Explicit download via `loci model download` from HuggingFace, cached to `~/.loci/models/`. Network only required once.
 
-4. **Conflict resolution:** Agent-controlled via supersession. The client template (see [Client Integration](#client-integration) and the README) instructs agents to `recall_memory` for existing facts, then `store_memory` with `supersedes` to replace outdated ones. No automatic contradiction detection — the agent reasons about when facts change. Locally, only an active memory can be superseded; conflicting supersessions from different machines become recorded forks (see [Sync Between Machines](#sync-between-machines)).
+4. **Conflict resolution:** Agent-controlled via supersession. The server instructions (see [Client Integration](#client-integration)) tell agents to `recall_memory` for existing facts, then `store_memory` once with `supersedes` to replace outdated ones; when a store reports a `similar` memory it replaces, `consolidate_memories` with both IDs and `supersede_sources: true` leaves one active memory. No automatic contradiction detection — the agent reasons about when facts change. Locally, only an active memory can be superseded; conflicting supersessions from different machines become recorded forks (see [Sync Between Machines](#sync-between-machines)).
 
 5. **Multi-machine use:** Solved by op-log sync through a user-managed directory rather than a shared backend (`docs/sync.md`).
 

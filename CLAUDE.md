@@ -138,6 +138,7 @@ loci/
 │   │   ├── consolidate_memories.rs
 │   │   ├── delete_relation.rs
 │   │   ├── memory_context.rs
+│   │   ├── instructions.md        # Server instructions sent to agents at connect (no CLAUDE.md snippet needed)
 │   │   └── filter_params.rs       # Filters shared by recall and list
 │   └── cli/
 │       ├── mod.rs                 # Model download
