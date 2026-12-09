@@ -19,7 +19,7 @@ graph TB
         direction TB
         MCP["MCP Tool Interface<br/><i>rmcp · stdio · JSON-RPC</i>"]
 
-        subgraph Tools["7 MCP Tools"]
+        subgraph Tools["10 MCP Tools"]
             SM[store_memory]
             RM[recall_memory]
             FM[forget_memory]
@@ -27,6 +27,9 @@ graph TB
             MI[memory_inspect]
             SR[store_relation]
             LM[list_memories]
+            CM[consolidate_memories]
+            DR[delete_relation]
+            MC[memory_context]
         end
 
         subgraph Engine["Memory Engine"]
@@ -214,6 +217,8 @@ Documents appearing in **both** lists get higher combined scores. The RRF consta
 
 Each channel fetches `max(3 × max_results, retrieval.candidate_limit)` candidates (default 50, at most 4096) before filtering, so ineligible hits can't crowd out eligible ones. The surviving candidates are then re-ranked by `rrf × (1 − w + w × effective_confidence)` with `w = retrieval.confidence_weight` (default 0.5; 0 is pure RRF), ties broken by newer `created_at`, then ID. Confidence only re-orders this candidate set; it cannot pull in a memory that neither channel returned.
 
+Before ranking, a relevance floor drops candidates that no keyword channel matched and whose vector cosine to the query is below `retrieval.min_similarity` (default 0.3; per query, `min_similarity`). The vector channel always returns its nearest neighbours, and RRF scores only encode rank, so without the floor a query about something never stored still returns results; with it, weak vector-only matches are dropped and an off-topic query usually returns nothing. Keyword and alias/tag matches always qualify and expanded neighbours aren't gated, so it is a relevance filter, not a check that an answer exists. `0` turns it off.
+
 ### Progressive Disclosure
 
 To avoid dumping large text payloads into agent context:
@@ -315,7 +320,7 @@ TOML config at `~/.loci/config.toml` with five sections:
 | `[server]` | Transport mode, log level |
 | `[storage]` | Database path, default group |
 | `[embedding]` | Model provider, cache directory |
-| `[retrieval]` | Max results, token budget, RRF k, dedup threshold, confidence weight, candidate limit |
+| `[retrieval]` | Max results, token budget, RRF k, dedup threshold, confidence weight, candidate limit, relevance floor |
 | `[maintenance]` | Decay half-lives, compaction/promotion/cleanup thresholds |
 
 Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`.
@@ -365,6 +370,9 @@ graph TB
         T5["memory_inspect.rs"]
         T6["store_relation.rs"]
         T7["list_memories.rs"]
+        T8["consolidate_memories.rs"]
+        T9["delete_relation.rs"]
+        T10["memory_context.rs"]
     end
 
     subgraph CLI["cli/"]

@@ -15,6 +15,27 @@ struct Cli {
     command: Command,
 }
 
+/// `loci pin` subcommands.
+#[derive(Subcommand)]
+enum PinAction {
+    /// Pin a memory (local only; never replicated)
+    Add { id: String },
+    /// Remove a pin
+    Rm { id: String },
+    /// List pins and what they resolve to
+    Ls,
+}
+
+/// `loci relation` subcommands.
+#[derive(Subcommand)]
+enum RelationAction {
+    /// Delete a relation by ID (replicates; the ID never comes back)
+    Rm {
+        /// Relation ID
+        id: String,
+    },
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Start the MCP server (transport from config or --transport flag)
@@ -41,11 +62,38 @@ enum Command {
         /// `hybrid` (default) or `lexical` (keywords only; needs no embedding model)
         #[arg(long, default_value = "hybrid")]
         mode: String,
+        /// Drop results no keyword matched whose vector similarity is below this, in
+        /// [0, 1] (default: retrieval.min_similarity, 0.3; 0 keeps everything)
+        #[arg(long)]
+        min_similarity: Option<f64>,
     },
     /// List memories newest first, with filters and keyset pagination
     List {
         #[command(flatten)]
         args: Box<cli::list::ListArgs>,
+    },
+    /// Print the working-set block (pins, then top facts and procedures) for a
+    /// session-start hook; a read that changes nothing
+    Context {
+        /// Group (default: `[storage] default_group`)
+        #[arg(long)]
+        group: Option<String>,
+        /// Token budget
+        #[arg(long, default_value_t = loci::memory::context::DEFAULT_CONTEXT_BUDGET)]
+        budget: usize,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage local pins for the working-set context
+    Pin {
+        #[command(subcommand)]
+        action: PinAction,
+    },
+    /// Manage entity relations
+    Relation {
+        #[command(subcommand)]
+        action: RelationAction,
     },
     /// Display memory statistics
     Stats {
@@ -72,6 +120,10 @@ enum Command {
         /// Print what would be compacted and promoted, without changing anything
         #[arg(long)]
         dry_run: bool,
+        /// Print candidate source bundles (JSON) for an agent to consolidate with
+        /// consolidate_memories; changes nothing and needs no model
+        #[arg(long, conflicts_with = "dry_run")]
+        candidates: bool,
     },
     /// Clean up stale low-confidence memories
     Cleanup {
@@ -91,6 +143,10 @@ enum Command {
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+        /// Query relevance floor for every fixture, in [0, 1] (to calibrate
+        /// retrieval.min_similarity; default 0.3)
+        #[arg(long)]
+        min_similarity: Option<f64>,
     },
     /// Replicate memories with other machines through a shared directory
     Sync {
@@ -161,12 +217,63 @@ async fn main() -> Result<()> {
             explain,
             no_track_access,
             mode,
+            min_similarity,
         } => {
             let mode = mode.parse().map_err(anyhow::Error::msg)?;
+            let mut config = config;
+            if let Some(m) = min_similarity {
+                config.retrieval.min_similarity = m;
+                config.validate()?;
+            }
             cli::search::search(&config, &query, explain, !no_track_access, mode).await?;
         }
         Command::List { args } => {
             cli::list::list(&config, &args)?;
+        }
+        Command::Context {
+            group,
+            budget,
+            json,
+        } => {
+            let conn = loci::db::open_database(config.resolved_db_path())?;
+            let group = group.unwrap_or_else(|| config.storage.default_group.clone());
+            let block = loci::memory::context::context_at(
+                &conn,
+                &group,
+                budget,
+                config.half_lives(),
+                chrono::Utc::now(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&block)?);
+            } else {
+                print!("{}", loci::memory::context::format_context(&block));
+            }
+        }
+        Command::Pin { action } => {
+            let conn = loci::db::open_database(config.resolved_db_path())?;
+            match action {
+                PinAction::Add { id } => {
+                    loci::memory::context::pin(&conn, &id)?;
+                    println!("Pinned {id}.");
+                }
+                PinAction::Rm { id } => {
+                    loci::memory::context::unpin(&conn, &id)?;
+                    println!("Unpinned {id}.");
+                }
+                PinAction::Ls => {
+                    for p in loci::memory::context::pins(&conn)? {
+                        println!("{}  {}", p.memory_id, serde_json::to_string(&p.resolution)?);
+                    }
+                }
+            }
+        }
+        Command::Relation {
+            action: RelationAction::Rm { id },
+        } => {
+            let mut conn = loci::db::open_database(config.resolved_db_path())?;
+            loci::memory::relations::delete_relation(&mut conn, &id)?;
+            println!("Deleted relation {id}.");
         }
         Command::Stats { group } => {
             cli::stats::stats(&config, group.as_deref())?;
@@ -183,8 +290,15 @@ async fn main() -> Result<()> {
         Command::Reset => {
             cli::reset::reset(&config)?;
         }
-        Command::Compact { dry_run } => {
-            cli::maintenance::compact(&config, dry_run).await?;
+        Command::Compact {
+            dry_run,
+            candidates,
+        } => {
+            if candidates {
+                cli::maintenance::candidates(&config)?;
+            } else {
+                cli::maintenance::compact(&config, dry_run).await?;
+            }
         }
         Command::Cleanup { dry_run } => {
             cli::maintenance::cleanup(&config, dry_run)?;
@@ -193,8 +307,9 @@ async fn main() -> Result<()> {
             fixtures,
             real_model,
             json,
+            min_similarity,
         } => {
-            cli::eval::eval(&config, &fixtures, real_model, json)?;
+            cli::eval::eval(&config, &fixtures, real_model, json, min_similarity)?;
         }
         Command::Sync { dir } => {
             cli::sync::sync(&config, dir.as_deref())?;

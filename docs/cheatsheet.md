@@ -156,6 +156,28 @@ Filters: `type`, `scope`, `state` (`active` default, `superseded`, `forgotten`, 
 
 ---
 
+### consolidate_memories
+
+Commit a summary or lesson you wrote from existing memories.
+
+```json
+{ "source_ids": ["01953a...", "01953b..."], "content": "Lesson: ...", "type": "procedural", "supersede_sources": false }
+```
+
+Sources must be active and visible to your group (1-50, no duplicates). Stored with `metadata.derived_from`; group-scoped if any source is.
+
+---
+
+### delete_relation
+
+```json
+{ "id": "<relation id from memory_inspect>" }
+```
+
+Deletes and replicates; the ID never comes back through sync or import.
+
+---
+
 ### store_relation
 
 Link two entity memories.
@@ -187,8 +209,12 @@ loci model download                 # Pre-download embedding model
 loci search "rust async patterns"   # Hybrid search from terminal
 loci search "x" --explain           # ...with ranks, scores and why candidates were cut
 loci search --mode lexical E4096    # Keyword-only search; no embedding model needed
+loci search "x" --min-similarity 0  # No relevance floor: always return the nearest memories
 loci list --tag deploy --limit 10   # Browse newest first; --cursor for the next page
 loci doctor --rebuild-index         # Repair the alias/tag index
+loci relation rm <id>               # Delete a relation (replicates)
+loci context --budget 1500          # Pins, then top facts/procedures (session-start hook)
+loci pin add <id>                   # Pin a memory locally (rm, ls)
 
 # Inspect
 loci stats                          # Global stats
@@ -203,7 +229,8 @@ loci reset                          # Delete everything (confirms)
 # Maintenance
 loci compact                        # Compact + promote (decay is computed at read time)
 loci compact --dry-run              # Preview what compact would do; change nothing
-LOCI_LOG_LEVEL=warn loci eval tests/fixtures/eval/*.json  # Retrieval quality on fixtures (--real-model, --json)
+loci compact --candidates           # Bundles (JSON) for consolidate_memories
+LOCI_LOG_LEVEL=warn loci eval tests/fixtures/eval/*.json  # Retrieval quality on fixtures (--real-model, --json, --min-similarity)
 loci cleanup --dry-run              # Preview stale candidates
 loci cleanup                        # Hard-delete stale memories
 ```
@@ -243,6 +270,7 @@ recall_token_budget = 4000     # Max tokens in response
 rrf_k = 60                     # RRF merge constant
 dedup_threshold = 0.92         # Cosine sim for dedup gate
 similar_threshold = 0.80       # store_memory reports [this, dedup) as `similar`
+min_similarity = 0.3           # Recall drops non-keyword results below this cosine; 0 = off
 
 [maintenance]
 episodic_half_life_days = 95   # Wall-clock half-life of episodic confidence

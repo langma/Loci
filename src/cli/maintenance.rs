@@ -156,3 +156,13 @@ pub fn format_preview(p: &maintenance::CompactPreview) -> String {
     }
     out
 }
+
+/// Print candidate source bundles as JSON: each compaction group and promotion cluster
+/// with its members' full content, for an agent to summarize and commit through
+/// `consolidate_memories`. Read-only; needs no embedding model.
+pub fn candidates(config: &LociConfig) -> Result<()> {
+    let conn = crate::db::open_database(config.resolved_db_path())?;
+    let bundles = maintenance::candidate_bundles(&conn, &config.maintenance)?;
+    println!("{}", serde_json::to_string_pretty(&bundles)?);
+    Ok(())
+}

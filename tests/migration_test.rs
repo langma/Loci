@@ -110,7 +110,7 @@ fn v0_2_3_database_migrates_in_place() {
     // The real open path: init_schema (IF NOT EXISTS) then migrations.
     let conn = db::open_database(&path).unwrap();
     assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 7);
 
     // Existing data untouched.
     let n: i64 = conn

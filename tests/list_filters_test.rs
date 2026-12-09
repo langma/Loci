@@ -638,7 +638,7 @@ fn upgrading_from_v5_backfills_the_index_once() {
     .unwrap();
     loci::db::migrations::run_migrations(&conn).unwrap();
     assert_eq!(terms(&conn), vec!["x kept".to_string()]);
-    assert_eq!(loci::db::migrations::get_schema_version(&conn).unwrap(), 6);
+    assert_eq!(loci::db::migrations::get_schema_version(&conn).unwrap(), 7);
 }
 
 #[test]

@@ -87,6 +87,8 @@ pub enum RelationInsert {
     Inserted,
     /// A relation with this ID, or with the same (subject, predicate, object), exists.
     Existing,
+    /// This relation ID was deleted (it has a `rel:<id>` tombstone) and stays deleted.
+    Deleted,
 }
 
 /// Insert a relation under an explicit ID (import, sync). Idempotent on both the
@@ -100,6 +102,11 @@ pub fn store_relation_with_id(
     object_id: &str,
     created_at: &str,
 ) -> Result<RelationInsert> {
+    // A deleted relation never comes back, whether through re-import or a replayed
+    // relation.put.
+    if crate::sync::log::tombstone(conn, &crate::sync::log::relation_key(id))?.is_some() {
+        return Ok(RelationInsert::Deleted);
+    }
     validate_entity(conn, subject_id, "subject")?;
     validate_entity(conn, object_id, "object")?;
 
@@ -119,6 +126,33 @@ pub fn store_relation_with_id(
         params![id, subject_id, predicate, object_id, created_at],
     )?;
     Ok(RelationInsert::Inserted)
+}
+
+/// Delete a relation by ID: in one transaction, remove the row, write the same
+/// `rel:<id>` tombstone that remote apply writes, and emit `relation.delete`. Errors if
+/// no relation has this ID. Deleting one ID never touches another relation with the
+/// same triple (two machines that each created it hold two IDs).
+pub fn delete_relation(conn: &mut Connection, id: &str) -> Result<()> {
+    let tx = conn.transaction()?;
+    let n = tx.execute("DELETE FROM entity_relations WHERE id = ?1", params![id])?;
+    if n == 0 {
+        bail!("relation not found: {id}");
+    }
+    let now = crate::clock::now().to_rfc3339();
+    crate::sync::log::record_tombstone(
+        &tx,
+        &crate::sync::log::relation_key(id),
+        true,
+        &now,
+        None,
+        None,
+    )?;
+    crate::sync::log::emit(
+        &tx,
+        crate::sync::ops::Op::RelationDelete { id: id.to_string() },
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Validate that a memory ID exists and is entity type.

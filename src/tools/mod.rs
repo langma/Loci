@@ -4,9 +4,12 @@
 //! `JsonSchema` for MCP input validation). The [`LociTools`] struct holds shared
 //! state and exposes all tools via the `#[tool_router]` macro from `rmcp`.
 
+pub mod consolidate_memories;
+pub mod delete_relation;
 pub mod filter_params;
 pub mod forget_memory;
 pub mod list_memories;
+pub mod memory_context;
 pub mod memory_inspect;
 pub mod memory_stats;
 pub mod recall_memory;
@@ -56,7 +59,7 @@ impl LociTools {
 
     /// Store a new memory in the cognitive memory system.
     #[tool(
-        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. If one of them is now outdated, store the new content again with `supersedes` set to its ID instead of keeping both. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory."
+        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. If one of them is now outdated, store the new content again with `supersedes` set to its ID instead of keeping both. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. For procedural lessons, write: Trigger, Environment (tool/OS/version), Failure, Fix, Verification, Limits, Source."
     )]
     pub async fn store_memory(
         &self,
@@ -176,6 +179,11 @@ impl LociTools {
             .unwrap_or_default();
         let track_access = params.track_access.unwrap_or(true);
         let explain = params.explain.unwrap_or(false);
+        if let Some(m) = params.min_similarity
+            && !(m.is_finite() && (0.0..=1.0).contains(&m))
+        {
+            return Err(format!("min_similarity must be in [0, 1] (got {m})"));
+        }
 
         // ID hydration mode
         if let Some(ids) = params.ids {
@@ -258,6 +266,9 @@ impl LociTools {
         search_config.track_access = track_access;
         search_config.explain = explain;
         search_config.mode = mode;
+        if let Some(m) = params.min_similarity {
+            search_config.min_similarity = m;
+        }
 
         // Run hybrid search. Summary mode packs the summaries themselves into the
         // budget, so it is a separate call rather than a conversion afterwards.
@@ -346,6 +357,108 @@ impl LociTools {
         );
 
         serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
+    }
+
+    /// Commit a summary or lesson the agent wrote from existing memories.
+    #[tool(
+        description = "Store a summary or lesson you wrote from existing memories (source_ids). Loci checks, in one transaction, that every source exists, is active and is visible to your group, then stores your content as a new memory (never deduplicated) with metadata.derived_from = source_ids. The result is group-scoped if any source is group-scoped. With supersede_sources, the sources are superseded by it. Use `loci compact --candidates` to find bundles worth consolidating."
+    )]
+    pub async fn consolidate_memories(
+        &self,
+        Parameters(params): Parameters<consolidate_memories::ConsolidateMemoriesParams>,
+    ) -> Result<String, String> {
+        let memory_type: MemoryType = params.r#type.parse()?;
+        if let Some(meta) = &params.metadata {
+            crate::memory::metadata::validate_caller_metadata(meta)?;
+        }
+        let group = params
+            .group
+            .clone()
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        // Cheap checks before embedding.
+        crate::memory::consolidate::precheck(&params.request(memory_type, &group))
+            .map_err(|e| e.to_string())?;
+        let embedding_provider = Arc::clone(&self.embedding);
+        let content = params.content.clone();
+        let embedding = tokio::task::spawn_blocking(move || embedding_provider.embed(&content))
+            .await
+            .map_err(|e| format!("embedding task failed: {e}"))?
+            .map_err(|e| format!("embedding failed: {e}"))?;
+        let db = Arc::clone(&self.db);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            crate::memory::consolidate::consolidate(
+                &mut conn,
+                &params.request(memory_type, &group),
+                &embedding,
+            )
+        })
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
+        .map_err(|e| format!("consolidate failed: {e}"))?;
+        serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
+    }
+
+    /// The working-set block for session start.
+    #[tool(
+        description = "Get a bounded working-set block for this group: pinned memories first (pins are resolved through supersessions to the current version; broken pins are listed separately), then the top active semantic and procedural memories by effective confidence, within a token budget. A read that changes nothing and needs no embedding model. Pins are managed locally with `loci pin add|rm|ls`."
+    )]
+    pub async fn memory_context(
+        &self,
+        Parameters(params): Parameters<memory_context::MemoryContextParams>,
+    ) -> Result<String, String> {
+        let group = params
+            .group
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let budget = params
+            .budget
+            .unwrap_or(crate::memory::context::DEFAULT_CONTEXT_BUDGET);
+        let half_lives = self.config.half_lives();
+        let db = Arc::clone(&self.db);
+        let block = tokio::task::spawn_blocking(move || {
+            let conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            crate::memory::context::context_at(
+                &conn,
+                &group,
+                budget,
+                half_lives,
+                crate::clock::now(),
+            )
+        })
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
+        .map_err(|e| format!("context failed: {e}"))?;
+        serde_json::to_string(&block).map_err(|e| format!("serialization failed: {e}"))
+    }
+
+    /// Delete a relation by ID.
+    #[tool(
+        description = "Delete an entity relation by its ID. The deletion replicates and is permanent: the same relation ID never comes back through sync or import. Another relation with the same subject, predicate and object created independently on another machine has its own ID, is kept there, and must be deleted there. Relation IDs are shown in memory_inspect and in entity results of recall_memory."
+    )]
+    pub async fn delete_relation(
+        &self,
+        Parameters(params): Parameters<delete_relation::DeleteRelationParams>,
+    ) -> Result<String, String> {
+        if params.id.is_empty() {
+            return Err("id must not be empty".into());
+        }
+        let db = Arc::clone(&self.db);
+        let id = params.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            crate::memory::relations::delete_relation(&mut conn, &id)
+        })
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
+        .map_err(|e| format!("delete failed: {e}"))?;
+        serde_json::to_string(&serde_json::json!({ "id": params.id, "deleted": true }))
+            .map_err(|e| format!("serialization failed: {e}"))
     }
 
     /// Browse memories deterministically, newest first, with keyset pagination.

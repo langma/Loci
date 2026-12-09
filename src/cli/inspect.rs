@@ -40,8 +40,8 @@ pub fn inspect(config: &LociConfig, id: &str) -> Result<()> {
         println!("Relations:");
         for rel in relations {
             println!(
-                "  --[{}]--> {} ({}: {})",
-                rel.predicate, rel.object.id, rel.object.memory_type, rel.object.preview,
+                "  --[{}]--> {} ({}: {})  [relation {}]",
+                rel.predicate, rel.object.id, rel.object.memory_type, rel.object.preview, rel.id,
             );
         }
     }

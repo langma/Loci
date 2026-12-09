@@ -76,7 +76,7 @@ pub struct RecallMemoryParams {
 
     /// Attach ranking diagnostics (query mode). Implies `track_access: false`.
     #[schemars(
-        description = "Diagnostics (query mode): each result gets `explain` (vector and keyword rank, vector distance, RRF score, effective confidence, final score), and the response gets `explain.excluded` (candidates visible to you that were cut, with the reason: forgotten, superseded, scope_filter, type_filter, min_confidence, max_results or token_budget) and `explain.hidden_candidates` (a count of candidates outside your group). Never includes content. Implies track_access false, in both modes. Defaults to false."
+        description = "Diagnostics (query mode): each result gets `explain` (vector and keyword rank, vector distance, RRF score, effective confidence, final score), and the response gets `explain.excluded` (candidates visible to you that were cut, with the reason: forgotten, superseded, below_min_similarity, scope_filter, type_filter, min_confidence, max_results or token_budget) and `explain.hidden_candidates` (a count of candidates outside your group). Never includes content. Implies track_access false, in both modes. Defaults to false."
     )]
     pub explain: Option<bool>,
 
@@ -85,6 +85,12 @@ pub struct RecallMemoryParams {
         description = "Query mode only: 'hybrid' (default; vector + keyword) or 'lexical' (keyword/BM25 only, no embedding: for identifiers, paths and numbers, and works when the embedding model is unavailable). A hybrid request never falls back to lexical; it fails if the model is unavailable."
     )]
     pub mode: Option<String>,
+
+    /// Relevance floor for queries (cosine, `[0, 1]`).
+    #[schemars(
+        description = "Query mode only: a result that no keyword matched must have vector (cosine) similarity to the query of at least this, in [0, 1]. Keyword matches always qualify. Without a floor the vector search returns its nearest memories however unrelated, so a query about something never stored still returns results; with it, weak vector-only matches are dropped and such a query usually returns nothing. It is a relevance filter, not a check that an answer exists: keyword and alias/tag matches and expanded neighbours are kept, so an unstored detail about a stored topic still returns that topic's memories. 0 turns the floor off. Defaults to retrieval.min_similarity (0.3)."
+    )]
+    pub min_similarity: Option<f64>,
 
     /// Date and metadata filters (both modes for queries; ignored for `ids`).
     #[serde(flatten)]

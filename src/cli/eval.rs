@@ -7,8 +7,15 @@ use crate::config::LociConfig;
 use crate::eval::{HashEmbedder, format_report, load_fixture, run_fixture};
 
 /// Run each fixture and print its report (text, or one JSON array with `json`).
-/// `real_model` uses the configured ONNX model instead of the hashing embedder.
-pub fn eval(config: &LociConfig, fixtures: &[PathBuf], real_model: bool, json: bool) -> Result<()> {
+/// `real_model` uses the configured ONNX model instead of the hashing embedder;
+/// `min_similarity` overrides every fixture's relevance floor.
+pub fn eval(
+    config: &LociConfig,
+    fixtures: &[PathBuf],
+    real_model: bool,
+    json: bool,
+    min_similarity: Option<f64>,
+) -> Result<()> {
     let real;
     let (embedder, name): (&dyn crate::embedding::EmbeddingProvider, &str) = if real_model {
         real = crate::embedding::create_provider(&config.embedding)?;
@@ -18,7 +25,11 @@ pub fn eval(config: &LociConfig, fixtures: &[PathBuf], real_model: bool, json: b
     };
     let mut reports = Vec::new();
     for path in fixtures {
-        reports.push(run_fixture(&load_fixture(path)?, embedder, name)?);
+        let mut fixture = load_fixture(path)?;
+        if min_similarity.is_some() {
+            fixture.min_similarity = min_similarity;
+        }
+        reports.push(run_fixture(&fixture, embedder, name)?);
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&reports)?);

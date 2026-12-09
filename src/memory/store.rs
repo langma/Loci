@@ -338,7 +338,7 @@ fn nearest_neighbors(conn: &Connection, embedding: &[f32]) -> Result<Vec<Neighbo
 }
 
 /// L2 distance between unit vectors to cosine similarity: `cos = 1 - d² / 2`.
-fn l2_to_cosine(distance: f64) -> f64 {
+pub(crate) fn l2_to_cosine(distance: f64) -> f64 {
     1.0 - distance * distance / 2.0
 }
 

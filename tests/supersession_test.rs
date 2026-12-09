@@ -65,6 +65,7 @@ fn superseded_memory_excluded_from_search() {
         track_access: true,
         explain: false,
         mode: Default::default(),
+        min_similarity: loci::memory::search::DEFAULT_MIN_SIMILARITY,
     };
 
     let response = recall_by_query(&conn, &emb_a, "user prefers", &filter, &config).unwrap();

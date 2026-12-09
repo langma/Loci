@@ -56,6 +56,7 @@ fn config() -> SearchConfig {
         track_access: true,
         explain: false,
         mode: Default::default(),
+        min_similarity: loci::memory::search::DEFAULT_MIN_SIMILARITY,
     }
 }
 

@@ -22,7 +22,7 @@ Loci is a cognitive memory MCP server built in Rust. It gives AI agents persiste
 MCP Client (Claude Code, etc.)
   ↕ stdio
 Loci MCP Server
-  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories
+  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories, consolidate_memories, delete_relation, memory_context
   ├── Memory Engine: write path (embed → dedup → store), read path (hybrid search → RRF → budget)
   ├── Storage: rusqlite (SQLite + FTS5 + sqlite-vec)
   └── Embeddings: ort (ONNX Runtime) + all-MiniLM-L6-v2
@@ -98,7 +98,7 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init, sqlite-vec loading, health check
 │   │   ├── schema.rs              # SQL CREATE statements (v1 base schema)
-│   │   └── migrations.rs          # Schema versioning (v2–v6: model, sync tables, decay epoch, lookup index)
+│   │   └── migrations.rs          # Schema versioning (v2–v7: model, sync tables, decay epoch, lookup index, pins)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope enums/structs
@@ -108,6 +108,8 @@ loci/
 │   │   ├── relations.rs           # Entity relation CRUD
 │   │   ├── stats.rs               # memory_stats aggregation
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
+│   │   ├── consolidate.rs         # Caller-written consolidation
+│   │   ├── context.rs             # Pins and the working-set context
 │   │   ├── metadata.rs            # source/event_at/tags/aliases conventions
 │   │   ├── filters.rs             # Date and metadata filters
 │   │   ├── list.rs                # Keyset-paginated browsing
@@ -133,6 +135,9 @@ loci/
 │   │   ├── memory_inspect.rs
 │   │   ├── store_relation.rs
 │   │   ├── list_memories.rs
+│   │   ├── consolidate_memories.rs
+│   │   ├── delete_relation.rs
+│   │   ├── memory_context.rs
 │   │   └── filter_params.rs       # Filters shared by recall and list
 │   └── cli/
 │       ├── mod.rs                 # Model download

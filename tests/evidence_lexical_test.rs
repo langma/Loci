@@ -346,6 +346,7 @@ async fn an_invalid_mode_is_rejected_in_either_mode() {
             track_access: None,
             explain: None,
             mode: Some("bogus".into()),
+            min_similarity: None,
             filters: Default::default(),
         };
         let err = tools.recall_memory(Parameters(p)).await.unwrap_err();

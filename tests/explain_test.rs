@@ -302,6 +302,7 @@ async fn the_tool_accepts_track_access_and_explain_in_both_modes() {
             track_access: track,
             explain,
             mode: None,
+            min_similarity: None,
             filters: Default::default(),
         };
     for summary in [false, true] {

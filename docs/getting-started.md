@@ -179,6 +179,7 @@ default_max_results = 5
 recall_token_budget = 4000
 rrf_k = 60
 dedup_threshold = 0.92
+min_similarity = 0.3        # recall usually returns nothing for queries unrelated to any memory; 0 = off
 
 [maintenance]
 episodic_half_life_days = 95

@@ -49,7 +49,7 @@ pub fn op_key(ts: &str, op_id: &str) -> (DateTime<Utc>, String) {
 }
 
 fn rel_key(id: &str) -> String {
-    format!("rel:{id}")
+    crate::sync::log::relation_key(id)
 }
 
 /// Apply one op inside `tx`.
@@ -301,6 +301,7 @@ fn apply_relation_put(tx: &Transaction<'_>, r: &PutRelation) -> Result<Outcome> 
     ) {
         Ok(RelationInsert::Inserted) => Ok(Outcome::Applied),
         Ok(RelationInsert::Existing) => Ok(Outcome::Skipped("already exists")),
+        Ok(RelationInsert::Deleted) => Ok(Outcome::Skipped("relation deleted")),
         Err(e) => {
             tracing::warn!(relation = %r.id, error = %e, "invalid relation.put; skipped");
             Ok(Outcome::Skipped("invalid relation"))

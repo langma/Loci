@@ -161,6 +161,9 @@ loci search "deployment workflow"
 | `memory_inspect` | Full details: content, metadata, relations, audit log |
 | `store_relation` | Link two entity memories with a predicate |
 | `list_memories` | Browse newest first with filters and pagination (no model needed) |
+| `consolidate_memories` | Commit a summary the agent wrote from existing memories |
+| `delete_relation` | Delete an entity relation (replicates; stays deleted) |
+| `memory_context` | Bounded working-set block: pins, then top facts and procedures |
 
 > For full parameter references, see the [Cheatsheet](docs/cheatsheet.md).
 
@@ -172,8 +175,11 @@ loci search "deployment workflow"
 loci serve [--transport stdio|sse] Start MCP server
 loci model download               Pre-download embedding model
 loci model status                 Check model download & config status
-loci search <query>               Hybrid search from terminal (--explain, --no-track-access, --mode lexical)
+loci search <query>               Hybrid search from terminal (--explain, --no-track-access, --mode lexical, --min-similarity)
 loci list                         Browse memories newest first (filters, --cursor pagination)
+loci relation rm <id>             Delete a relation (replicates)
+loci context                      Working-set block for a session-start hook
+loci pin add|rm|ls <id>           Local pins for the context block
 loci stats [--group GROUP]        Memory statistics
 loci inspect <id>                 Full memory details
 loci export > backup.json         Export all memories (JSON)
@@ -196,7 +202,7 @@ loci reset                        Delete all memories
 MCP Client (Claude Code, etc.)
   ↕ stdio or SSE (JSON-RPC)
 Loci MCP Server
-  ├─ 7 MCP Tools
+  ├─ 10 MCP Tools
   ├─ Memory Engine
   │   ├─ Write: embed → dedup → store → FTS sync → vec insert → audit
   │   └─ Read:  embed → KNN + BM25 → RRF merge → filter → confidence rank → token budget

@@ -17,6 +17,12 @@ pub fn validate_caller_metadata(meta: &Value) -> Result<(), String> {
     let Some(obj) = meta.as_object() else {
         return Ok(());
     };
+    if obj.contains_key("derived_from") {
+        return Err(
+            "metadata.derived_from is set only by consolidate_memories, which checks the sources; don't supply it"
+                .into(),
+        );
+    }
     if let Some(v) = obj.get("source") {
         let s = v
             .as_str()

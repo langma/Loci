@@ -154,6 +154,7 @@ async fn recall_memory_missing_query_and_ids_rejected() {
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     };
 
@@ -194,6 +195,7 @@ async fn recall_memory_by_query() {
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     };
 
@@ -238,6 +240,7 @@ async fn recall_memory_by_ids() {
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     };
 
@@ -282,6 +285,7 @@ async fn recall_memory_summary_only() {
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     };
 
@@ -573,6 +577,7 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     };
     let recalled: serde_json::Value = serde_json::from_str(
@@ -629,6 +634,7 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     };
     let after_forget: serde_json::Value = serde_json::from_str(

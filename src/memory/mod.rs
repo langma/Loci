@@ -4,6 +4,8 @@
 //! entity graph ([`relations`]), deletion ([`forget`]), statistics ([`stats`]),
 //! and lifecycle management ([`maintenance`]). Type definitions live in [`types`].
 
+pub mod consolidate;
+pub mod context;
 pub mod decay;
 pub mod filters;
 pub mod forget;

@@ -61,8 +61,15 @@ Every line is a JSON object with `v`, `op_id` (UUID v7), `ts` (RFC 3339 UTC), `o
 ```
 
 `noop` is what a `memory.put` becomes after its memory is hard-deleted (see below).
-`relation.delete` is understood by `sync` but no tool or command emits it yet (relations
-only disappear when an endpoint is hard-deleted, which every machine applies itself).
+`relation.delete` is emitted by `delete_relation` (MCP) and `loci relation rm`. Deleting
+writes a `rel:<id>` tombstone, locally and on every machine that applies the op, so a
+later `relation.put` of that ID (a replay) or a re-import never brings it back. The
+relation's earlier `relation.put` lines (IDs and predicate) stay in the op log and sync
+files; unlike a hard-forgotten memory's puts they are not scrubbed, and the tombstone
+makes replaying them harmless. When two machines independently create the same triple,
+each keeps only the copy it created (apply dedups on the triple): deleting it removes the
+triple on that machine only, the other copy must be deleted on the machine that holds it,
+and a replay can re-insert it where the triple was deleted.
 
 Readers consume only complete (newline-terminated) lines, so a half-written last line is
 ignored until it is finished. Unparseable lines and unknown versions are counted and
@@ -178,6 +185,8 @@ without re-embedding, emits ops for what it inserts, and is a no-op the second t
 that an import made with a 0.2.3 binary assigned fresh IDs, so such a copy cannot be
 matched to the original and will appear as duplicates after syncing.
 
-Caller metadata conventions (`source`, `event_at`, `tags`, `aliases`) travel inside `memory.put` metadata like any other metadata. They are validated only where they are authored (the MCP store handler), never when an op is applied or a file imported, so an older or odd shape can't stall sync.
+Caller metadata conventions (`source`, `event_at`, `tags`, `aliases`) and `derived_from` (set by `consolidate_memories`, immutable) travel inside `memory.put` metadata like any other metadata. A consolidation replicates as an ordinary `memory.put`, plus one `memory.supersede` per source when it supersedes them. They are validated only where they are authored (the MCP store handler), never when an op is applied or a file imported, so an older or odd shape can't stall sync.
 
 The browsing and filter structures of schema v6 (`memories.created_utc`, `memories.event_utc` and the `memory_terms` alias/tag index) are local and derived from replicated columns. They never enter ops, exports or sync files; every machine computes its own.
+
+Pins (`loci pin`, schema v7) are local to each machine and never replicated.

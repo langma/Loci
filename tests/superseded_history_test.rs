@@ -111,6 +111,7 @@ fn params(ids: Option<Vec<String>>, summary: bool, flag: Option<bool>) -> Recall
         track_access: None,
         explain: None,
         mode: None,
+        min_similarity: None,
         filters: Default::default(),
     }
 }

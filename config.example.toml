@@ -25,6 +25,7 @@ relation_preview_limit = 10               # Max relation previews per entity res
 confidence_weight = 0.5                   # Ranking: score = rrf * (1 - w + w * effective_confidence); 0 = pure RRF
 candidate_limit = 50                      # Min candidates per channel (vector, keyword) before filtering; 1-4096
 similar_threshold = 0.80                  # store_memory reports active near-duplicates in [this, dedup_threshold)
+min_similarity = 0.3                      # Recall relevance floor: results no keyword matched need this cosine; 0-1, 0 = off
 
 [maintenance]
 enabled = false                           # Enable automatic maintenance (future M7)

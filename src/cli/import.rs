@@ -147,6 +147,7 @@ pub fn import_data(
                 summary.relations_created += 1;
             }
             Ok(RelationInsert::Existing) => summary.relations_existing += 1,
+            Ok(RelationInsert::Deleted) => summary.relations_skipped += 1,
             Err(e) => {
                 tracing::warn!(relation = %rel.id, error = %e, "skipping relation on import");
                 summary.relations_skipped += 1;

@@ -432,6 +432,83 @@ pub fn promote_episodic_to_semantic(
     Ok(result)
 }
 
+// ── Consolidation candidates ─────────────────────────────────────────────────
+
+/// A bundle of related memories an agent could consolidate.
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateBundle {
+    /// `compaction` (an old episodic week) or `promotion` (a recurring cluster).
+    pub kind: &'static str,
+    /// Source group (compaction bundles).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_group: Option<String>,
+    /// Week key (compaction bundles).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub week: Option<String>,
+    /// Suggested type for the consolidated memory.
+    pub suggested_type: &'static str,
+    /// The members, in selection order.
+    pub sources: Vec<CandidateSource>,
+}
+
+/// One member of a candidate bundle.
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateSource {
+    pub id: String,
+    pub content: String,
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_group: Option<String>,
+}
+
+/// The same selection `loci compact` uses, as bundles with full member content,
+/// scope and group. Read-only. A promotion cluster can mix group-scoped members of
+/// several groups; `consolidate_memories` only accepts sources visible to one group,
+/// so split such a bundle by `source_group` (global members fit any group).
+pub fn candidate_bundles(
+    conn: &Connection,
+    config: &MaintenanceConfig,
+) -> Result<Vec<CandidateBundle>> {
+    let sources = |ids: &[String]| -> Result<Vec<CandidateSource>> {
+        ids.iter()
+            .map(|id| {
+                Ok(conn.query_row(
+                    "SELECT content, scope, source_group FROM memories WHERE id = ?1",
+                    [id],
+                    |r| {
+                        Ok(CandidateSource {
+                            id: id.clone(),
+                            content: r.get(0)?,
+                            scope: r.get(1)?,
+                            source_group: r.get(2)?,
+                        })
+                    },
+                )?)
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for g in select_compaction_groups(conn, config)? {
+        out.push(CandidateBundle {
+            kind: "compaction",
+            source_group: g.source_group.clone(),
+            week: Some(g.week.clone()),
+            suggested_type: "episodic",
+            sources: sources(&g.member_ids)?,
+        });
+    }
+    for c in select_promotion_clusters(conn, config)? {
+        out.push(CandidateBundle {
+            kind: "promotion",
+            source_group: None,
+            week: None,
+            suggested_type: "semantic",
+            sources: sources(&c.member_ids)?,
+        });
+    }
+    Ok(out)
+}
+
 // ── Dry run ──────────────────────────────────────────────────────────────────
 
 /// What promotion would do with one cluster.
@@ -588,9 +665,15 @@ pub fn cleanup_stale_at(
         .collect::<Result<Vec<_>, _>>()?
     };
 
+    // Pinned memories, and what each pin resolves to, are never cleaned up: building
+    // the context is a no-touch read, so nothing else would keep them fresh.
+    let exempt = super::context::cleanup_exempt(conn)?;
     let mut candidates = Vec::new();
     let mut skipped_invalid_timestamps = Vec::new();
     for r in rows {
+        if exempt.contains(&r.id) {
+            continue;
+        }
         let eff = clock.effective(
             &r.memory_type,
             r.confidence,

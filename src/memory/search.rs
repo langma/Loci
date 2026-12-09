@@ -213,6 +213,7 @@ pub struct SearchFilter {
 }
 
 /// Search configuration knobs.
+#[derive(Debug, Clone)]
 pub struct SearchConfig {
     /// Maximum number of results to return.
     pub max_results: usize,
@@ -239,6 +240,12 @@ pub struct SearchConfig {
     pub explain: bool,
     /// Retrieval channels for query mode.
     pub mode: RetrievalMode,
+    /// Relevance floor for query mode, in `[0, 1]`: a candidate that no keyword channel
+    /// (FTS or the alias/tag index) matched is kept only if its vector cosine to the
+    /// query is at least this. The vector channel always returns its nearest
+    /// neighbours, however unrelated, so without the floor every query returns
+    /// something. `0` turns the floor off (every candidate is kept).
+    pub min_similarity: f64,
 }
 
 /// Which retrieval channels a query uses.
@@ -288,6 +295,7 @@ impl Default for SearchConfig {
             track_access: true,
             explain: false,
             mode: RetrievalMode::Hybrid,
+            min_similarity: DEFAULT_MIN_SIMILARITY,
         }
     }
 }
@@ -339,6 +347,8 @@ pub struct InspectMemory {
 /// An outbound relation from the inspected entity.
 #[derive(Debug, Clone, Serialize)]
 pub struct RelationEntry {
+    /// The relation's own ID (what `delete_relation` takes).
+    pub id: String,
     /// Relationship label (e.g. `"works_at"`).
     pub predicate: String,
     /// The target entity at the other end of the relation.
@@ -613,6 +623,25 @@ fn query_candidates(
     // 3. RRF merge
     let merged = rrf_merge(&[&vec_results, &fts_results, &term_results], config.rrf_k);
 
+    // Relevance evidence per candidate: a keyword match, or its vector cosine.
+    let lexical: std::collections::HashSet<&str> = fts_results
+        .iter()
+        .chain(&term_results)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let cosine: HashMap<&str, f64> = vec_results
+        .iter()
+        .map(|(id, d)| (id.as_str(), super::store::l2_to_cosine(*d)))
+        .collect();
+    // A floor of 0 turns the gate off: normalized vectors can have negative cosine, so
+    // `>= 0` would still cut opposite-direction neighbours.
+    let gated = config.min_similarity > 0.0;
+    let relevant = |id: &str| {
+        !gated
+            || lexical.contains(id)
+            || cosine.get(id).is_some_and(|c| *c >= config.min_similarity)
+    };
+
     // 4. Fetch full records for all candidate IDs
     let candidate_ids: Vec<&str> = merged.iter().map(|(id, _)| id.as_str()).collect();
     let memories = fetch_memories(conn, &candidate_ids)?;
@@ -655,6 +684,9 @@ fn query_candidates(
             Some(_) if filter.include_superseded => None,
             Some(_) => Some("superseded"),
         };
+        if reason.is_none() && !relevant(id) {
+            reason = Some("below_min_similarity");
+        }
         if reason.is_none()
             && let Some(ref scope_filter) = filter.scope
             && mem.scope != scope_filter.as_str()
@@ -768,6 +800,12 @@ fn query_candidates(
                     },
                 );
             }
+            // A neighbour reached from a seed is returned even if it was cut as a direct
+            // candidate (only below_min_similarity isn't re-applied to neighbours), so it
+            // must not also be listed as excluded.
+            let reached: std::collections::HashSet<&str> =
+                expanded.items.iter().map(|(m, _)| m.id.as_str()).collect();
+            e.excluded.retain(|x| !reached.contains(x.id.as_str()));
         }
         filtered.extend(expanded.items);
         sort_ranked(&mut filtered);
@@ -1168,7 +1206,7 @@ impl Packed for SummaryResult {
 }
 
 /// Estimated tokens of one serialized result (`bytes / 4`, rounded up).
-fn estimate_tokens<T: Serialize>(item: &T) -> usize {
+pub(crate) fn estimate_tokens<T: Serialize>(item: &T) -> usize {
     serde_json::to_string(item).map_or(0, |s| s.len().div_ceil(4))
 }
 
@@ -1229,6 +1267,12 @@ fn truncate_to_budget<T: Packed>(item: &mut T, budget: usize) {
 /// Default weight of effective confidence in ranking.
 pub const DEFAULT_CONFIDENCE_WEIGHT: f64 = 0.5;
 
+/// Default [`SearchConfig::min_similarity`]. Calibrated on the eval fixtures with
+/// all-MiniLM-L6-v2: correct answers scored cosine 0.46 or more, results for
+/// unanswerable queries 0.19 or less, and unrelated results for answerable queries up
+/// to 0.36. 0.3 leaves room on the recall side (long memories score lower).
+pub const DEFAULT_MIN_SIMILARITY: f64 = 0.3;
+
 /// Default minimum candidates per retrieval channel.
 pub const DEFAULT_CANDIDATE_LIMIT: usize = 50;
 
@@ -1275,7 +1319,7 @@ fn fetch_relation_previews(
     limit: usize,
 ) -> Result<Option<Vec<RelationEntry>>> {
     let sql = format!(
-        "SELECT er.predicate, m.id, m.type, m.content \
+        "SELECT er.predicate, m.id, m.type, m.content, er.id \
          FROM entity_relations er \
          JOIN memories m ON er.object_id = m.id \
          WHERE er.subject_id = ?1 \
@@ -1295,6 +1339,7 @@ fn fetch_relation_previews(
 fn relation_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelationEntry> {
     let content: String = row.get(3)?;
     Ok(RelationEntry {
+        id: row.get(4)?,
         predicate: row.get(0)?,
         object: RelationTarget {
             id: row.get(1)?,
@@ -1315,7 +1360,7 @@ fn fetch_outbound_relations(
     memory_id: &str,
 ) -> Result<Option<Vec<RelationEntry>>> {
     let mut stmt = conn.prepare(
-        "SELECT er.predicate, m.id, m.type, m.content \
+        "SELECT er.predicate, m.id, m.type, m.content, er.id \
          FROM entity_relations er \
          JOIN memories m ON er.object_id = m.id \
          WHERE er.subject_id = ?1",
@@ -1581,6 +1626,7 @@ mod tests {
             track_access: true,
             explain: false,
             mode: Default::default(),
+            min_similarity: DEFAULT_MIN_SIMILARITY,
         }
     }
 
@@ -1852,6 +1898,7 @@ mod tests {
             track_access: true,
             explain: false,
             mode: Default::default(),
+            min_similarity: DEFAULT_MIN_SIMILARITY,
         };
 
         let response = recall_by_query(

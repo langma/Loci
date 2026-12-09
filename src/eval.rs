@@ -40,6 +40,10 @@ pub struct Fixture {
     /// Results considered per query (`max_results`). Defaults to 5.
     #[serde(default = "default_k")]
     pub k: usize,
+    /// Query relevance floor ([`SearchConfig::min_similarity`]). Defaults to the
+    /// built-in default; `loci eval --min-similarity` overrides it, for calibration.
+    #[serde(default)]
+    pub min_similarity: Option<f64>,
     /// Steps, applied in order.
     pub steps: Vec<Step>,
 }
@@ -136,6 +140,8 @@ pub struct Report {
     pub k: usize,
     /// `fake` (the deterministic hashing embedder) or `real` (ONNX).
     pub embedder: String,
+    /// The query relevance floor used.
+    pub min_similarity: f64,
     pub metrics: Metrics,
     pub queries: Vec<QueryReport>,
     /// Stores that the dedup gate folded into an earlier memory: `key` now names the
@@ -295,6 +301,12 @@ pub fn run_fixture(
     if fixture.k == 0 || fixture.k > 20 {
         bail!("fixture k must be in [1, 20] (got {})", fixture.k);
     }
+    let min_similarity = fixture
+        .min_similarity
+        .unwrap_or(crate::memory::search::DEFAULT_MIN_SIMILARITY);
+    if !(min_similarity.is_finite() && (0.0..=1.0).contains(&min_similarity)) {
+        bail!("min_similarity must be in [0, 1] (got {min_similarity})");
+    }
     let scratch = scratch_dir()?;
     let sync_dir = scratch.0.join("sync");
     let first = fixture
@@ -411,6 +423,7 @@ pub fn run_fixture(
                 let config = SearchConfig {
                     max_results: fixture.k,
                     track_access: false,
+                    min_similarity,
                     ..SearchConfig::default()
                 };
                 let embedding = embed(query)?;
@@ -462,6 +475,7 @@ pub fn run_fixture(
         fixture: fixture.name.clone(),
         k: fixture.k,
         embedder: embedder_name.to_string(),
+        min_similarity,
         metrics: metrics(&queries),
         queries,
         dedup_hits,
@@ -578,8 +592,8 @@ pub fn format_report(r: &Report) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Fixture {} ({} embedder, k = {})",
-        r.fixture, r.embedder, r.k
+        "Fixture {} ({} embedder, k = {}, min similarity {})",
+        r.fixture, r.embedder, r.k, r.min_similarity
     );
     let _ = writeln!(
         out,

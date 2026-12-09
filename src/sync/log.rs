@@ -99,6 +99,12 @@ pub fn record_tombstone(
     Ok(())
 }
 
+/// Tombstone key for a deleted relation (tombstones are keyed by text, shared with
+/// memory IDs).
+pub fn relation_key(id: &str) -> String {
+    format!("rel:{id}")
+}
+
 /// The tombstone for `memory_id`, as `(hard, ts)`.
 pub fn tombstone(conn: &Connection, memory_id: &str) -> Result<Option<(bool, String)>> {
     Ok(conn

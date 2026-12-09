@@ -12,12 +12,13 @@
     "metrics": {
       "answerable_queries": 7,
       "correct_state_rate": 1.0,
-      "false_positive_rate": 1.0,
-      "mrr": 0.9285714285714286,
-      "recall_at_k": 1.0,
-      "tokens_returned": 3311,
+      "false_positive_rate": 0.0,
+      "mrr": 0.8571428571428571,
+      "recall_at_k": 0.8571428571428571,
+      "tokens_returned": 518,
       "unanswerable_queries": 2
     },
+    "min_similarity": 0.3,
     "queries": [
       {
         "expected": [
@@ -30,14 +31,10 @@
         ],
         "label": "package manager",
         "ranked_keys": [
-          "pref-yarn",
-          "gotcha-vec-k",
-          "fact-port-v2",
-          "gotcha-cp",
-          "proc-release"
+          "pref-yarn"
         ],
-        "returned": 5,
-        "tokens": 371,
+        "returned": 1,
+        "tokens": 72,
         "top_score": 0.016170686109739076
       },
       {
@@ -51,14 +48,10 @@
         ],
         "label": "staging port",
         "ranked_keys": [
-          "fact-port-v2",
-          "gotcha-vec-k",
-          "fact-ci",
-          "proc-release",
-          "pref-yarn"
+          "fact-port-v2"
         ],
-        "returned": 5,
-        "tokens": 367,
+        "returned": 1,
+        "tokens": 70,
         "top_score": 0.03234129225539596
       },
       {
@@ -79,35 +72,23 @@
         "label": "port history",
         "ranked_keys": [
           "fact-port-v2",
-          "fact-port-v1",
-          "gotcha-vec-k",
-          "fact-ci",
-          "proc-release"
+          "fact-port-v1"
         ],
-        "returned": 5,
-        "tokens": 383,
+        "returned": 2,
+        "tokens": 158,
         "top_score": 0.03234129225539596
       },
       {
         "expected": [
           {
             "expected_state": "current",
-            "key": "proc-release",
-            "rank": 2,
-            "state": "current"
+            "key": "proc-release"
           }
         ],
         "label": "release steps",
-        "ranked_keys": [
-          "fact-port-v2",
-          "proc-release",
-          "pref-tabs",
-          "fact-ci",
-          "pref-commits"
-        ],
-        "returned": 5,
-        "tokens": 365,
-        "top_score": 0.01617064612769798
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
       },
       {
         "expected": [
@@ -120,14 +101,10 @@
         ],
         "label": "cp gotcha",
         "ranked_keys": [
-          "gotcha-cp",
-          "pref-yarn",
-          "gotcha-vec-k",
-          "fact-port-v2",
-          "fact-ci"
+          "gotcha-cp"
         ],
-        "returned": 5,
-        "tokens": 364,
+        "returned": 1,
+        "tokens": 75,
         "top_score": 0.01602905794001583
       },
       {
@@ -141,14 +118,10 @@
         ],
         "label": "knn limit",
         "ranked_keys": [
-          "gotcha-vec-k",
-          "pref-commits",
-          "pref-yarn",
-          "proc-release",
-          "fact-port-v2"
+          "gotcha-vec-k"
         ],
-        "returned": 5,
-        "tokens": 368,
+        "returned": 1,
+        "tokens": 73,
         "top_score": 0.03205813131484789
       },
       {
@@ -162,43 +135,25 @@
         ],
         "label": "indentation",
         "ranked_keys": [
-          "pref-tabs",
-          "fact-port-v2",
-          "gotcha-vec-k",
-          "fact-ci",
-          "pref-yarn"
+          "pref-tabs"
         ],
-        "returned": 5,
-        "tokens": 359,
+        "returned": 1,
+        "tokens": 70,
         "top_score": 0.032058054140921534
       },
       {
         "expected": [],
         "label": "forgotten procedure",
-        "ranked_keys": [
-          "proc-release",
-          "fact-port-v2",
-          "fact-ci",
-          "gotcha-cp",
-          "pref-yarn"
-        ],
-        "returned": 5,
-        "tokens": 369,
-        "top_score": 0.01576627131661261
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
       },
       {
         "expected": [],
         "label": "unknown topic",
-        "ranked_keys": [
-          "pref-yarn",
-          "gotcha-vec-k",
-          "fact-port-v2",
-          "fact-ci",
-          "gotcha-cp"
-        ],
-        "returned": 5,
-        "tokens": 365,
-        "top_score": 0.016170686109739076
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
       }
     ]
   },
@@ -209,31 +164,25 @@
     "metrics": {
       "answerable_queries": 5,
       "correct_state_rate": 1.0,
-      "false_positive_rate": 1.0,
-      "mrr": 0.6666666666666666,
-      "recall_at_k": 0.9,
-      "tokens_returned": 1371,
+      "false_positive_rate": 0.0,
+      "mrr": 0.6,
+      "recall_at_k": 0.6,
+      "tokens_returned": 411,
       "unanswerable_queries": 2
     },
+    "min_similarity": 0.3,
     "queries": [
       {
         "expected": [
           {
             "expected_state": "current",
-            "key": "trip",
-            "rank": 2,
-            "state": "current"
+            "key": "trip"
           }
         ],
         "label": "recent trip",
-        "ranked_keys": [
-          "city-v1",
-          "trip",
-          "faint"
-        ],
-        "returned": 3,
-        "tokens": 198,
-        "top_score": 0.015238815632189873
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
       },
       {
         "expected": [
@@ -246,12 +195,10 @@
         ],
         "label": "current city",
         "ranked_keys": [
-          "city-v2",
-          "job-v2",
-          "trip"
+          "city-v2"
         ],
-        "returned": 3,
-        "tokens": 203,
+        "returned": 1,
+        "tokens": 65,
         "top_score": 0.01537371812627775
       },
       {
@@ -259,41 +206,38 @@
           {
             "expected_state": "current",
             "key": "city-v2",
-            "rank": 3,
+            "rank": 1,
             "state": "current"
           },
           {
             "expected_state": "superseded",
-            "key": "city-v1"
+            "key": "city-v1",
+            "rank": 2,
+            "state": "superseded"
           }
         ],
         "label": "city history",
         "ranked_keys": [
-          "job-v2",
-          "job",
-          "city-v2"
+          "city-v2",
+          "city-v1"
         ],
-        "returned": 3,
-        "tokens": 226,
-        "top_score": 0.015536533973798203
+        "returned": 2,
+        "tokens": 149,
+        "top_score": 0.01537371812627775
       },
       {
         "expected": [
           {
             "expected_state": "current",
-            "key": "job-v2",
-            "rank": 2,
-            "state": "current"
+            "key": "job-v2"
           }
         ],
         "label": "job synced to a",
         "ranked_keys": [
-          "city-v2",
-          "job-v2",
-          "trip"
+          "city-v2"
         ],
-        "returned": 3,
-        "tokens": 203,
+        "returned": 1,
+        "tokens": 65,
         "top_score": 0.01537371812627775
       },
       {
@@ -308,35 +252,25 @@
         "label": "city synced to b",
         "ranked_keys": [
           "city-v2",
-          "job-v2",
-          "trip"
+          "faint"
         ],
-        "returned": 3,
-        "tokens": 203,
+        "returned": 2,
+        "tokens": 132,
         "top_score": 0.01569147092173855
       },
       {
         "expected": [],
         "label": "never mentioned",
-        "ranked_keys": [
-          "job-v2",
-          "city-v2",
-          "trip"
-        ],
-        "returned": 3,
-        "tokens": 203,
-        "top_score": 0.016313360672488113
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
       },
       {
         "expected": [],
         "label": "faded memory",
-        "ranked_keys": [
-          "city-v2",
-          "job-v2"
-        ],
-        "returned": 2,
-        "tokens": 135,
-        "top_score": 0.012232947667611321
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
       }
     ]
   }

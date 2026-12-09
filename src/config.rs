@@ -96,6 +96,9 @@ pub struct RetrievalConfig {
     /// `store_memory` reports active memories with cosine in
     /// `[similar_threshold, dedup_threshold)` as `similar` (default 0.80).
     pub similar_threshold: f64,
+    /// Query recall drops candidates no keyword channel matched whose vector cosine
+    /// is below this, `[0, 1]` (default 0.3; 0 keeps every candidate).
+    pub min_similarity: f64,
 }
 
 /// Memory lifecycle management settings.
@@ -182,6 +185,7 @@ impl Default for RetrievalConfig {
             confidence_weight: crate::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
             candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
             similar_threshold: 0.80,
+            min_similarity: crate::memory::search::DEFAULT_MIN_SIMILARITY,
         }
     }
 }
@@ -268,6 +272,12 @@ impl LociConfig {
                 "invalid config: retrieval.confidence_weight must be a number in [0, 1] (got {w})"
             );
         }
+        let m = self.retrieval.min_similarity;
+        if !(m.is_finite() && (0.0..=1.0).contains(&m)) {
+            anyhow::bail!(
+                "invalid config: retrieval.min_similarity must be a number in [0, 1] (got {m})"
+            );
+        }
         let max = crate::memory::search::MAX_CANDIDATE_LIMIT;
         let n = self.retrieval.candidate_limit;
         if !(1..=max).contains(&n) {
@@ -308,6 +318,7 @@ impl LociConfig {
             track_access: true,
             explain: false,
             mode: Default::default(),
+            min_similarity: self.retrieval.min_similarity,
         }
     }
 
