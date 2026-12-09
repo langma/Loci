@@ -47,6 +47,11 @@ token_budget = 600                        # Estimated tokens per prompt push
 session_budget = 1500                     # Estimated tokens for the session-start block
 min_words = 3                             # Prompts with fewer words push nothing
 min_similarity = 0.4                      # Relevance floor for pushed memories (stricter than recall's)
+min_standout = 0.05                       # A prompt segment's best match must beat its 10 neighbours' median by this
+margin = 0.1                              # Only memories within this of a segment's best match qualify
+hub_weight = 1.0                          # Penalty for hub memories (dense neighbourhoods), 0-2; 0 = off
+hub_penalty = 0.01                        # Penalty per earlier push nobody opened (up to 10)
+max_segments = 8                          # Sentence segments embedded per prompt (1-32)
 
 [sync]
 # dir = "~/loci-sync"                     # Directory shared between machines (rsync/unison), used by `loci sync`

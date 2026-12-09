@@ -43,6 +43,16 @@ pub struct PushSettings {
     pub min_words: usize,
     /// Relevance floor for pushed memories, `[0, 1]` (default 0.4).
     pub min_similarity: f64,
+    /// A segment's best match must beat its neighbours' median by this (default 0.05).
+    pub min_standout: f64,
+    /// Only memories within this of a segment's best match qualify (default 0.1).
+    pub margin: f64,
+    /// Score penalty per earlier push nobody opened, up to 10 (default 0.01).
+    pub hub_penalty: f64,
+    /// Weight of the hubness adjustment, 0-2 (default 1.0; 0 = off).
+    pub hub_weight: f64,
+    /// Sentence segments embedded per prompt, 1-32 (default 8).
+    pub max_segments: usize,
 }
 
 impl Default for PushSettings {
@@ -54,6 +64,11 @@ impl Default for PushSettings {
             session_budget: d.session_budget,
             min_words: d.min_words,
             min_similarity: d.min_similarity,
+            min_standout: d.min_standout,
+            margin: d.margin,
+            hub_penalty: d.hub_penalty,
+            hub_weight: d.hub_weight,
+            max_segments: d.max_segments,
         }
     }
 }
@@ -66,6 +81,11 @@ impl PushSettings {
             session_budget: self.session_budget,
             min_words: self.min_words,
             min_similarity: self.min_similarity,
+            min_standout: self.min_standout,
+            margin: self.margin,
+            hub_penalty: self.hub_penalty,
+            hub_weight: self.hub_weight,
+            max_segments: self.max_segments,
         }
     }
 }
@@ -324,6 +344,25 @@ impl LociConfig {
         let p = self.push.min_similarity;
         if !(p.is_finite() && (0.0..=1.0).contains(&p)) {
             anyhow::bail!("invalid config: push.min_similarity must be in [0, 1] (got {p})");
+        }
+        for (key, v) in [
+            ("push.min_standout", self.push.min_standout),
+            ("push.margin", self.push.margin),
+            ("push.hub_penalty", self.push.hub_penalty),
+        ] {
+            if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                anyhow::bail!("invalid config: {key} must be in [0, 1] (got {v})");
+            }
+        }
+        let w = self.push.hub_weight;
+        if !(w.is_finite() && (0.0..=2.0).contains(&w)) {
+            anyhow::bail!("invalid config: push.hub_weight must be in [0, 2] (got {w})");
+        }
+        if !(1..=32).contains(&self.push.max_segments) {
+            anyhow::bail!(
+                "invalid config: push.max_segments must be in [1, 32] (got {})",
+                self.push.max_segments
+            );
         }
         if !(1..=20).contains(&self.push.max_results) {
             anyhow::bail!(

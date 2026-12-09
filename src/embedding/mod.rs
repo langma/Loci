@@ -30,6 +30,17 @@ pub trait EmbeddingProvider: Send + Sync {
     fn dimensions(&self) -> usize {
         EMBEDDING_DIM
     }
+
+    /// Split `text` into consecutive windows of at most `max_tokens` model tokens
+    /// (never more than the model reads), aligned to the end so the last window holds
+    /// the trailing words, cut at word boundaries where possible. A word longer than
+    /// the window is cut inside it, and a word-piece fragment can tokenize longer on its
+    /// own: from 4 tokens up the pieces are shrunk to fit, but a 1-3 token budget can't
+    /// always be met. `None` if the provider has no tokenizer (callers fall back to a
+    /// word count).
+    fn windows(&self, _text: &str, _max_tokens: usize) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// Create an embedding provider from config.
@@ -102,6 +113,10 @@ impl EmbeddingProvider for LazyProvider {
 
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         self.get()?.embed_batch(texts)
+    }
+
+    fn windows(&self, text: &str, max_tokens: usize) -> Option<Vec<String>> {
+        self.get().ok()?.windows(text, max_tokens)
     }
 }
 

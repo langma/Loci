@@ -305,5 +305,195 @@
         "tokens": 0
       }
     ]
+  },
+  {
+    "embedder": "fake",
+    "fixture": "push_noise",
+    "k": 5,
+    "metrics": {
+      "answerable_queries": 8,
+      "correct_state_rate": 1.0,
+      "false_positive_rate": 0.6666666666666666,
+      "mrr": 0.625,
+      "push_false_positive_rate": 0.3333333333333333,
+      "push_precision": 1.0,
+      "push_recall": 0.125,
+      "recall_at_k": 0.625,
+      "tokens_returned": 1190,
+      "unanswerable_queries": 3
+    },
+    "min_similarity": 0.3,
+    "queries": [
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "deploy",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "plain question",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "deploy"
+        ],
+        "returned": 1,
+        "tokens": 78,
+        "top_score": 0.016654641546015855
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "disk",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "mixed prompt",
+        "pushed_keys": [
+          "disk"
+        ],
+        "ranked_keys": [
+          "disk",
+          "flags",
+          "tz",
+          "heap"
+        ],
+        "returned": 4,
+        "tokens": 329,
+        "top_score": 0.016654649890770222
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "redis",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "paste then question",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "redis"
+        ],
+        "returned": 1,
+        "tokens": 77,
+        "top_score": 0.016654683269871372
+      },
+      {
+        "expected": [],
+        "label": "agent hand-back",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "hub-agents"
+        ],
+        "returned": 1,
+        "tokens": 109,
+        "top_score": 0.016654758373338505
+      },
+      {
+        "expected": [],
+        "label": "vague ramble",
+        "pushed_keys": [],
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "tabs"
+          }
+        ],
+        "label": "code style",
+        "pushed_keys": [],
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
+      },
+      {
+        "expected": [],
+        "label": "busy status update",
+        "pushed_keys": [
+          "hub-infra"
+        ],
+        "ranked_keys": [
+          "hub-infra",
+          "heap",
+          "kafka",
+          "ssh"
+        ],
+        "returned": 4,
+        "tokens": 359,
+        "top_score": 0.016654766718210028
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "opencode-plugin",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "mixed with one ask",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "opencode-plugin"
+        ],
+        "returned": 1,
+        "tokens": 82,
+        "top_score": 0.016654791752874806
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "hooks-timeout",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "hook timeout ask",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "hooks-timeout",
+          "review"
+        ],
+        "returned": 2,
+        "tokens": 156,
+        "top_score": 0.01665478340797818
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "deploy"
+          }
+        ],
+        "label": "jargon then ask",
+        "pushed_keys": [],
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "redis"
+          }
+        ],
+        "label": "identifiers then ask",
+        "pushed_keys": [],
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
+      }
+    ]
   }
 ]

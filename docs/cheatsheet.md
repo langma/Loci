@@ -360,6 +360,11 @@ token_budget = 600             # Estimated tokens per prompt push
 session_budget = 1500          # Estimated tokens for the session-start block
 min_words = 3                  # Shorter prompts push nothing
 min_similarity = 0.4           # Relevance floor for pushed memories
+min_standout = 0.05            # A segment's best match must stand out from its neighbours
+margin = 0.1                   # Only memories close to a segment's best match
+hub_weight = 1.0               # Penalize hub memories (close to everything); 0 = off
+hub_penalty = 0.01             # Per earlier push nobody opened
+max_segments = 8               # Prompt sentences scored separately
 ```
 
 ---
@@ -372,6 +377,7 @@ LOCI_GROUP=my-project           # Override default group
 LOCI_LOG_LEVEL=debug            # Override log level
 LOCI_BIN=~/.cargo/bin/loci      # opencode plugin and pi extension: the loci binary (default: loci on PATH)
 LOCI_HOOK_TIMEOUT_MS=15000      # opencode plugin and pi extension: longest wait for a hook
+LOCI_PUSH_DEBUG=1               # loci hook: print each prompt segment's candidates and scores to stderr
 ```
 
 ---

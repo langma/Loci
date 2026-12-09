@@ -1,0 +1,298 @@
+{
+ "name": "push_noise",
+ "k": 5,
+ "steps": [
+  {
+   "op": "store",
+   "at": "2026-03-01T09:00:00Z",
+   "key": "deploy",
+   "type": "procedural",
+   "content": "To deploy the staging API, run make deploy-staging and wait for the health check to pass"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:01:00Z",
+   "key": "disk",
+   "type": "procedural",
+   "content": "When the laptop disk fills up during builds, delete the cargo target directory and old build caches"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:02:00Z",
+   "key": "review",
+   "type": "semantic",
+   "content": "The user wants code reviews to be short, critical and focused on simplicity"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:03:00Z",
+   "key": "pnpm",
+   "type": "semantic",
+   "content": "The user prefers pnpm over npm for installing JavaScript packages"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:04:00Z",
+   "key": "oncall",
+   "type": "semantic",
+   "content": "The on-call rotation for the payments team changes every Monday morning"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:05:00Z",
+   "key": "redis",
+   "type": "procedural",
+   "content": "Gotcha: the Redis cluster rejects MULTI across hash slots, so use hash tags in keys"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:06:00Z",
+   "key": "tz",
+   "type": "semantic",
+   "content": "All service timestamps are stored in UTC and shown in the user's local time zone"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:07:00Z",
+   "key": "flags",
+   "type": "semantic",
+   "content": "Feature flags for the checkout service live in the runtime configuration store"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:08:00Z",
+   "key": "pyspark",
+   "type": "procedural",
+   "content": "The pyspark zip validation check fails when the job archive exceeds 100KB"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:09:00Z",
+   "key": "ssh",
+   "type": "procedural",
+   "content": "If ssh to the devspace hangs, restart the coder agent and retry with a fresh token"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:10:00Z",
+   "key": "heap",
+   "type": "semantic",
+   "content": "Heap profile of the evidence collector: most memory goes to the scene cache, the signal buffers, the gRPC pools, the JSON decoder, logging, metrics and the Redis client"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:11:00Z",
+   "key": "tabs",
+   "type": "semantic",
+   "content": "Indent Go code with tabs and Python code with four spaces"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:12:00Z",
+   "key": "release",
+   "type": "procedural",
+   "content": "Release procedure: bump the version in Cargo.toml, tag the commit, then publish"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:13:00Z",
+   "key": "meeting",
+   "type": "episodic",
+   "group": "default",
+   "content": "Decided in the architecture review to keep sync file based instead of adding a server"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:14:00Z",
+   "key": "hub-agents",
+   "type": "semantic",
+   "content": "Agent setup notes: Claude Code hooks, opencode plugins, pi extensions, MCP servers, memory tools, session start, prompts, subagents, timeouts, logs, config files and permissions all interact in the agent harness"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:15:00Z",
+   "key": "hub-infra",
+   "type": "semantic",
+   "content": "Infrastructure overview: services, Redis, Postgres, Kafka, the runtime configuration store, deploy pipelines, CI runners, disks, caches, metrics, alerts and on-call all belong to the platform team"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:16:00Z",
+   "key": "hub-dev",
+   "type": "semantic",
+   "content": "Developer workflow summary: branches, commits, reviews, releases, versions, tests, builds, cargo, npm, linting, formatting and documentation are part of every change"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:17:00Z",
+   "key": "hooks-timeout",
+   "type": "procedural",
+   "content": "Claude Code UserPromptSubmit hooks time out after 30 seconds by default; set timeout in the hook entry"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:18:00Z",
+   "key": "opencode-plugin",
+   "type": "procedural",
+   "content": "opencode plugins live in ~/.config/opencode/plugins and the chat.message hook can add synthetic parts"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:19:00Z",
+   "key": "pi-mcp",
+   "type": "procedural",
+   "content": "pi hides MCP tools from the model unless the server uses direct exposure in mcp.json"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:20:00Z",
+   "key": "ci-runner",
+   "type": "semantic",
+   "content": "The CI pipeline runs on GitHub Actions with a macOS and a Linux runner"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:21:00Z",
+   "key": "kafka",
+   "type": "procedural",
+   "content": "When the Kafka consumer lags, check the partition count and the consumer group rebalance logs"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:22:00Z",
+   "key": "postgres",
+   "type": "procedural",
+   "content": "Postgres migrations must be backward compatible because old pods keep running during a deploy"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:23:00Z",
+   "key": "metrics",
+   "type": "semantic",
+   "content": "Service metrics go to the Prometheus cluster and alerts are routed by team label"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:24:00Z",
+   "key": "lint",
+   "type": "procedural",
+   "content": "Run cargo fmt and cargo clippy with warnings denied before committing Rust changes"
+  },
+  {
+   "op": "store",
+   "at": "2026-03-01T09:25:00Z",
+   "key": "npm-audit",
+   "type": "procedural",
+   "content": "npm audit failures in CI are fixed by updating the lockfile, not by disabling the check"
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "plain question",
+   "query": "how do I deploy the staging API",
+   "expect": [
+    {
+     "key": "deploy"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "mixed prompt",
+   "query": "I spent the morning in meetings and catching up on chat, then lunch ran long. Anyway, the laptop disk filled up again during the build, how do I clean it up? After that I want to look at a few other things.",
+   "expect": [
+    {
+     "key": "disk"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "paste then question",
+   "query": "here is what I got:\n```\nERR MULTI CROSSSLOT Keys in request don't hash to the same slot\n  at redis.exec (client.js:120)\n```\n    2026-03-02T08:59:01Z worker-3 retry 4/5\nhow do I fix this redis transaction error",
+   "expect": [
+    {
+     "key": "redis"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "agent hand-back",
+   "query": "Another session sent a message:\n<agent-message from=\"reviewer\">\nThe review is done: deploys, disk usage, Redis keys, release steps and code style all look fine.\n</agent-message>\nThat session is an agent, not the user.",
+   "expect": []
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "vague ramble",
+   "query": "Lots going on this week with various things across services, some config, some data, some people stuff, nothing specific yet but wanted to note it",
+   "expect": []
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "code style",
+   "query": "how should I indent this Python file",
+   "expect": [
+    {
+     "key": "tabs"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "busy status update",
+   "query": "Status: reviewed a couple of branches, poked at the CI runners, chatted about Redis and Kafka, looked at some metrics and alerts, and skimmed the agent hooks config. Nothing decided yet.",
+   "expect": []
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "mixed with one ask",
+   "query": "Lots of context today: services, deploys, caches, agent plugins, reviews. The actual question: why does my opencode plugin not show up in chat messages?",
+   "expect": [
+    {
+     "key": "opencode-plugin"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "hook timeout ask",
+   "query": "my prompt hook seems to get killed after half a minute, what is the default hook timeout",
+   "expect": [
+    {
+     "key": "hooks-timeout"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "jargon then ask",
+   "query": "microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure microenvironment reconciliation backpressure how do I deploy the staging API?",
+   "expect": [
+    {
+     "key": "deploy"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-03-02T09:00:00Z",
+   "label": "identifiers then ask",
+   "query": "microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure microenvironment_reconciliation_backpressure how do I fix the Redis transaction error with hash slots?",
+   "expect": [
+    {
+     "key": "redis"
+    }
+   ]
+  }
+ ]
+}

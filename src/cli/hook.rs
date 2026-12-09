@@ -158,10 +158,23 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
         .prompt
         .as_deref()
         .filter(|_| matches!(args.event, HookEvent::Prompt | HookEvent::SubagentStart));
-    // The query embedding (the slow part) comes before the transaction.
-    let embedding = match prompt {
-        Some(p) if !args.lexical && !push::abstains(p, cfg.min_words) => embed(config, p),
-        _ => Vec::new(),
+    // Cleaning, segmenting and embedding (the slow part) come before the transaction.
+    // A prompt with nothing to push (a harness delivery, a pure paste) never loads the
+    // model.
+    let prepared = prompt.map(|p| {
+        let provider = if args.lexical || !push::pushable(p, &cfg) {
+            None
+        } else {
+            provider(config)
+        };
+        push::prepare(p, provider.as_deref(), &cfg)
+    });
+    // Scoring is a read; only selecting unseen memories and recording them need the
+    // transaction.
+    let search = config.search_config(cfg.max_results, cfg.token_budget);
+    let ranked = match &prepared {
+        Some(p) => push::candidates(&conn, p, &session, &group, &search, &cfg)?,
+        None => Vec::new(),
     };
     // Selecting unseen memories and recording them is one immediate transaction, so two
     // hooks firing at once for the same session can't both push the same memory.
@@ -171,9 +184,8 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
         out = push::session_push(&tx, &group, &session, config.half_lives(), &cfg)?;
         push::record(&tx, &session, args.event.name(), &out.ids)?;
     }
-    if let Some(prompt) = prompt {
-        let search = config.search_config(cfg.max_results, cfg.token_budget);
-        let p = push::prompt_push(&tx, &embedding, prompt, &session, &group, &search, &cfg)?;
+    if prepared.is_some() {
+        let p = push::select(&tx, &ranked, &session, &cfg)?;
         push::record(&tx, &session, args.event.name(), &p.ids)?;
         if !p.context.is_empty() {
             if !out.context.is_empty() {
@@ -208,13 +220,13 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
     })
 }
 
-/// The query embedding, or empty (lexical) when the model is unavailable.
-fn embed(config: &LociConfig, text: &str) -> Vec<f32> {
-    match crate::embedding::create_provider(&config.embedding).and_then(|p| p.embed(text)) {
-        Ok(v) => v,
+/// The embedding provider, or `None` (lexical push) when the model is unavailable.
+fn provider(config: &LociConfig) -> Option<Box<dyn crate::embedding::EmbeddingProvider>> {
+    match crate::embedding::create_provider(&config.embedding) {
+        Ok(p) => Some(p),
         Err(e) => {
             tracing::warn!(error = %e, "loci hook: embedding unavailable, using lexical recall");
-            Vec::new()
+            None
         }
     }
 }

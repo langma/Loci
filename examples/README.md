@@ -9,9 +9,14 @@ memory two ways, and both are needed:
   model having to ask. It catches what the model doesn't know to look for: in one
   harness's month of logs, 44% of interactive sessions never pulled memory at all.
 
-Push stays cheap. A prompt push sends pointers (type, date, a 160-character preview,
+Push stays relevant. It reads only what you typed: pasted code, logs and quotes are
+ignored, and messages delivered by the harness (an agent's report, a task notification)
+push nothing. Each sentence is matched on its own, a match has to stand out from the
+rest, and "hub" memories that loosely match everything are held back. (A message that
+contains such a tag is skipped even if you typed it; the tools still work.) Push also stays
+cheap. A prompt push sends pointers (type, date, a 160-character preview,
 the ID to hydrate) rather than full memories, above a relevance floor
-(`push.min_similarity`, 0.4; keyword, alias and tag matches qualify regardless), never
+(`push.min_similarity`, 0.4; content keyword matches on all of a sentence's words qualify regardless), never
 the same memory twice in a session, and nothing for short or bare-assent prompts ("ok,
 sounds good"). The session-start block shows pinned memories in full (you chose them)
 and the top facts and procedures as pointers. Pushing never touches access stats, and
@@ -83,7 +88,15 @@ token_budget = 600     # estimated tokens per prompt push
 session_budget = 1500  # estimated tokens for the session-start block
 min_words = 3          # shorter prompts push nothing
 min_similarity = 0.4   # relevance floor for pushed memories
+min_standout = 0.05    # a sentence's best match must stand out from its neighbours
+margin = 0.1           # only memories close to that best match
+hub_weight = 1.0       # hold back memories that loosely match everything; 0 = off
+hub_penalty = 0.01     # per earlier push nobody opened
+max_segments = 8       # sentences scored separately per prompt
 ```
+
+`LOCI_PUSH_DEBUG=1` makes `loci hook` print each sentence's candidates and scores to
+stderr, which helps when tuning these.
 
 - `loci hook stats` reports pushes, sessions and the follow-up rate: pushes later opened
   with `recall_memory(ids)`, each open crediting one push (the latest of that memory in

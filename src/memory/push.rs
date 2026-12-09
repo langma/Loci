@@ -77,11 +77,26 @@ pub struct PushConfig {
     pub session_budget: usize,
     /// Prompts with fewer words than this push nothing.
     pub min_words: usize,
-    /// Relevance floor for pushed memories (vector cosine; keyword matches qualify).
-    /// Stricter than recall's: a push costs attention on every prompt. On a real
-    /// 1,357-memory store, relevant top results scored 0.49-0.65 and unrelated
-    /// in-domain ones 0.33-0.38 (in-sample; measure with `loci hook stats`).
+    /// Relevance floor for pushed memories (vector cosine, raw and after penalties;
+    /// all-words keyword matches qualify). Stricter than recall's: a push costs
+    /// attention on every prompt. On a real 1,357-memory store, relevant top results
+    /// scored 0.49-0.65 and unrelated in-domain ones 0.33-0.38 (in-sample samples).
+    /// `loci hook stats` shows only a usage proxy, not this calibration.
     pub min_similarity: f64,
+    /// A segment's best match must beat the median of its nearest neighbours by this
+    /// (cosine), or the segment pushes nothing: a flat set of half-matches is noise.
+    pub min_standout: f64,
+    /// Only memories within this of a segment's best match qualify.
+    pub margin: f64,
+    /// Subtracted from a memory's score per earlier push nobody opened (up to 10), so
+    /// hub memories that half-match everything sink.
+    pub hub_penalty: f64,
+    /// Weight of the hubness penalty: a memory whose nearest stored neighbours are
+    /// closer than those of the segment's other candidates (by their median) loses that
+    /// difference times this. 0 turns it off.
+    pub hub_weight: f64,
+    /// Sentence segments embedded per prompt, at most.
+    pub max_segments: usize,
 }
 
 impl Default for PushConfig {
@@ -92,6 +107,11 @@ impl Default for PushConfig {
             session_budget: 1500,
             min_words: 3,
             min_similarity: 0.4,
+            min_standout: 0.05,
+            margin: 0.1,
+            hub_penalty: 0.01,
+            hub_weight: 1.0,
+            max_segments: 8,
         }
     }
 }
@@ -186,40 +206,328 @@ fn line(memory_type: &str, created_at: Option<&str>, content: &str, id: &str) ->
 const PROMPT_HEADER: &str = "Loci memories that may be relevant (previews; hydrate with \
 recall_memory ids before relying on one; they can be stale):\n";
 
-/// Memories relevant to a prompt, not yet pushed in this session. `embedding` empty
-/// means lexical retrieval (no model). Nothing is recorded; see [`record`].
-pub fn prompt_push(
-    conn: &Connection,
-    embedding: &[f32],
+/// A prompt prepared for push: the user's own words (pasted code, logs, quotes and
+/// tagged agent/system blocks removed), split into segments, each embedded. Embedding
+/// runs here, before any database work. No embeddings (no model) means lexical push.
+#[derive(Debug, Default)]
+pub struct PreparedPrompt {
+    /// What's left of the prompt after removing non-user text.
+    pub text: String,
+    /// Segments of `text`, at most `push.max_segments`, each within the model's window.
+    pub segments: Vec<String>,
+    /// One embedding per segment; empty for lexical push.
+    pub embeddings: Vec<Vec<f32>>,
+}
+
+/// Whether a prompt has anything to push from: no foreign block, and enough of the
+/// user's own words. Cheap; callers check it before loading the embedding model.
+pub fn pushable(prompt: &str, cfg: &PushConfig) -> bool {
+    !has_foreign_block(prompt) && !abstains(&own_words(prompt), cfg.min_words)
+}
+
+/// Prepare a prompt: clean it, segment it and (with a provider) embed the segments in
+/// one batch. An embedding failure falls back to lexical push.
+pub fn prepare(
     prompt: &str,
+    embedder: Option<&dyn crate::embedding::EmbeddingProvider>,
+    cfg: &PushConfig,
+) -> PreparedPrompt {
+    // A recognised agent or system block (an agent's hand-back, a task notification)
+    // anywhere in the message makes it push nothing: it is a marker of harness
+    // delivery, not proof of it, so a user quoting such a tag loses the prompt push
+    // too (pull still works).
+    if has_foreign_block(prompt) {
+        return PreparedPrompt::default();
+    }
+    let text = own_words(prompt);
+    if abstains(&text, cfg.min_words) {
+        return PreparedPrompt {
+            text,
+            ..Default::default()
+        };
+    }
+    let mut segments = segments(&text, cfg.min_words, usize::MAX);
+    // The word bound is only an estimate: technical words and identifiers tokenize far
+    // denser than prose. With a tokenizer, re-cut each segment so the model reads it
+    // whole; the cap comes last, so the trailing ask survives it.
+    if let Some(e) = embedder {
+        segments = segments
+            .into_iter()
+            .flat_map(|seg| e.windows(&seg, WINDOW_TOKENS).unwrap_or_else(|| vec![seg]))
+            .collect();
+    }
+    let segments = cap(segments, cfg.max_segments);
+    let embeddings = match embedder {
+        Some(e) if !segments.is_empty() => {
+            let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+            e.embed_batch(&refs).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "loci hook: embedding failed, using lexical recall");
+                Vec::new()
+            })
+        }
+        _ => Vec::new(),
+    };
+    PreparedPrompt {
+        text,
+        segments,
+        embeddings,
+    }
+}
+
+/// Block tags whose content is never the user's own words (agent hand-backs, harness
+/// and system notices).
+const FOREIGN_TAGS: &[&str] = &[
+    "agent-message",
+    "system-reminder",
+    "task-notification",
+    "hc",
+    "command-output",
+    "local-command-stdout",
+    "tool_result",
+    "function_results",
+    "file_content",
+];
+
+/// Byte offset of the next opening tag of exactly `tag` at or after `from`: `<tag`
+/// followed by `>`, `/` or whitespace (so `<hc>` matches and `<hcl>` doesn't).
+fn find_open_tag(text: &str, tag: &str, from: usize) -> Option<usize> {
+    let open = format!("<{tag}");
+    let mut at = from;
+    while let Some(i) = text[at..].find(&open) {
+        let start = at + i;
+        let next = text[start + open.len()..].chars().next();
+        if next.is_some_and(|c| c == '>' || c == '/' || c.is_whitespace()) {
+            return Some(start);
+        }
+        at = start + open.len();
+    }
+    None
+}
+
+/// Whether the prompt contains an opening tag of a [`FOREIGN_TAGS`] block.
+pub fn has_foreign_block(prompt: &str) -> bool {
+    FOREIGN_TAGS
+        .iter()
+        .any(|tag| find_open_tag(prompt, tag, 0).is_some())
+}
+
+/// A fence line: its marker character (backtick or tilde) and run length, if `line`
+/// opens or closes a fenced block.
+fn fence(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let run = t.chars().take_while(|x| *x == c).count();
+    (run >= 3).then_some((c, run))
+}
+
+/// The user's own words: drops fenced code (a fence closes only with the same marker,
+/// at least as long), quoted lines (`>`), indented blocks (4+ spaces or a tab) and
+/// log-like lines (fewer than half letters). Foreign blocks are removed too, though
+/// [`prepare`] skips prompts that have them.
+pub fn own_words(prompt: &str) -> String {
+    let mut text = prompt.to_string();
+    for tag in FOREIGN_TAGS {
+        let close = format!("</{tag}>");
+        while let Some(start) = find_open_tag(&text, tag, 0) {
+            let end = text[start..]
+                .find(&close)
+                .map_or(text.len(), |e| start + e + close.len());
+            text.replace_range(start..end, "\n");
+        }
+    }
+    let mut out = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some((c, run)) = fence(line) {
+            match open {
+                None => open = Some((c, run)),
+                Some((oc, orun))
+                    if oc == c && run >= orun && t.trim_end().chars().all(|x| x == c) =>
+                {
+                    open = None
+                }
+                Some(_) => {}
+            }
+            continue;
+        }
+        if open.is_some()
+            || t.starts_with('>')
+            || line.starts_with("    ")
+            || line.starts_with('\t')
+        {
+            continue;
+        }
+        let visible: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
+        let letters = visible.iter().filter(|c| c.is_alphabetic()).count();
+        if visible.is_empty() || letters * 2 < visible.len() {
+            continue;
+        }
+        out.push(t);
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// Longest segment push embeds, in model tokens (about a clause): short enough that a
+/// trailing ask isn't drowned out by a long run-on lead-in, long enough for meaning.
+const WINDOW_TOKENS: usize = 48;
+
+/// Longest segment, in words: a first cut for prose (all-MiniLM-L6-v2 reads 256 tokens,
+/// prose runs about 1.3 a word). Technical text tokenizes denser, so [`prepare`] re-cuts
+/// segments with the model's own tokenizer when it has one.
+const MAX_SEGMENT_WORDS: usize = 120;
+
+/// Split text into segments: at sentence ends (`.`, `?`, `!` before whitespace, and
+/// `。`, `？`, `！`) and line breaks, merging fragments shorter than `min_words` into a
+/// neighbour, then cutting any segment longer than the model's window into windows
+/// (the last window keeps a trailing ask). Beyond `max`, the first and last segments
+/// are kept (the last ones first: that's where the ask usually is).
+pub fn segments(text: &str, min_words: usize, max: usize) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            raw.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(c);
+        let ascii_end =
+            matches!(c, '.' | '?' | '!') && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        if ascii_end || matches!(c, '。' | '？' | '！') {
+            raw.push(std::mem::take(&mut cur));
+        }
+    }
+    raw.push(cur);
+    let mut merged: Vec<String> = Vec::new();
+    for seg in raw
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let short = seg.split_whitespace().count() < min_words;
+        match merged.last_mut() {
+            Some(prev) if short || prev.split_whitespace().count() < min_words => {
+                prev.push(' ');
+                prev.push_str(&seg);
+            }
+            _ => merged.push(seg),
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for seg in merged {
+        let words: Vec<&str> = seg.split_whitespace().collect();
+        if words.len() <= MAX_SEGMENT_WORDS {
+            out.push(seg);
+            continue;
+        }
+        // Windows aligned to the end, so the last one holds the trailing words.
+        let mut end = words.len();
+        let mut windows = Vec::new();
+        while end > 0 {
+            let start = end.saturating_sub(MAX_SEGMENT_WORDS);
+            windows.push(words[start..end].join(" "));
+            end = start;
+        }
+        windows.reverse();
+        out.extend(windows);
+    }
+    cap(out, max)
+}
+
+/// At most `max` segments: half from the start, the rest (and with `max = 1`, the one)
+/// from the end, where the ask usually is.
+fn cap(segments: Vec<String>, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    if segments.len() <= max {
+        return segments;
+    }
+    let head = max / 2;
+    let tail = max - head;
+    let mut kept: Vec<String> = segments[..head].to_vec();
+    kept.extend_from_slice(&segments[segments.len() - tail..]);
+    kept
+}
+
+/// Nearest eligible memories per segment: the background for the standout test.
+const NEIGHBOURS: usize = 10;
+/// Below this many neighbours with a positive cosine, the standout test is skipped (a
+/// tiny store has no meaningful spread).
+const MIN_SPREAD: usize = 5;
+/// Unopened pushes counted for the hub penalty, at most.
+const MAX_UNOPENED: i64 = 10;
+/// Nearest stored memories used to measure how central (hub-like) a memory is.
+const HUB_K: usize = 5;
+/// Neighbours at least this similar are copies, left out of the hub measure.
+const DUPLICATE_COSINE: f64 = 0.98;
+/// Stored vectors scanned to find `HUB_K` neighbours that aren't copies.
+const HUB_SCAN: usize = 40;
+
+/// Mean cosine of a memory to its `HUB_K` nearest other stored memories, copies left
+/// out: high for hubs, long multi-topic memories that are moderately close to
+/// everything. Over every stored vector, whatever its state or group: only this number
+/// is used, never the neighbours themselves. `None` without a stored vector or
+/// neighbours.
+fn neighbourhood(conn: &Connection, id: &str) -> Result<Option<f64>> {
+    use rusqlite::OptionalExtension;
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT embedding FROM memories_vec WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(blob) = blob else { return Ok(None) };
+    let cosines: Vec<f64> = conn
+        .prepare(
+            "SELECT id, distance FROM memories_vec WHERE embedding MATCH ?1 \
+             ORDER BY distance LIMIT ?2",
+        )?
+        .query_map(params![blob, HUB_SCAN as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        })?
+        .filter_map(|row| row.ok())
+        .filter(|(other, _)| other != id)
+        .map(|(_, d)| super::store::l2_to_cosine(d))
+        .filter(|c| *c < DUPLICATE_COSINE)
+        .take(HUB_K)
+        .collect();
+    Ok((!cosines.is_empty()).then(|| cosines.iter().sum::<f64>() / cosines.len() as f64))
+}
+
+/// Pushes of `id` in other sessions that nobody opened.
+fn unopened(conn: &Connection, id: &str, session: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM push_log \
+         WHERE memory_id = ?1 AND session_key != ?2 AND followed_up_at IS NULL",
+        params![id, session],
+        |r| r.get(0),
+    )?)
+}
+
+/// Push candidates for a prepared prompt, best first, before novelty: a read that
+/// changes nothing, so it can run outside the transaction that records the push.
+///
+/// With embeddings, each segment is scored on its own, so a mixed or long prompt can't
+/// average into a vague query that half-matches everything. A segment's background is
+/// its `NEIGHBOURS` nearest eligible memories by cosine; it contributes only if its
+/// best stands out from their median by `push.min_standout`. Those neighbours are
+/// penalized for hubness relative to each other, and qualify if their raw and
+/// penalized cosines reach `push.min_similarity` and their score is within
+/// `push.margin` of the segment's best, after the unopened-push penalty. Content
+/// keyword matches on all of a segment's words qualify regardless. A memory keeps its
+/// best score across segments; identical copies (same preview) appear once.
+pub fn candidates(
+    conn: &Connection,
+    prepared: &PreparedPrompt,
     session: &str,
     group: &str,
     search: &SearchConfig,
     cfg: &PushConfig,
-) -> Result<Push> {
-    if abstains(prompt, cfg.min_words) {
-        return Ok(Push::default());
+) -> Result<Vec<super::search::SearchResult>> {
+    if abstains(&prepared.text, cfg.min_words) {
+        return Ok(Vec::new());
     }
-    let lexical = embedding.is_empty();
-    // Without a model, match any significant word (a natural prompt rarely contains
-    // every word of a memory), then keep only memories whose own words include at
-    // least two distinct prompt keywords, since there is no similarity score to filter
-    // on. One exception: a prompt with a single identifier-like keyword (a digit, `_`
-    // or `-` in it, like E4096 or rate_limit) needs only that one.
-    let words = keywords(prompt);
-    let needed = match words.as_slice() {
-        [w] if identifier_like(w) => 1,
-        _ => 2,
-    };
-    if lexical && words.len() < needed {
-        return Ok(Push::default());
-    }
-    let query: String = if lexical {
-        words.join(" ")
-    } else {
-        prompt.chars().take(MAX_QUERY_CHARS).collect()
-    };
-    let seen = seen(conn, session)?;
     let filter = SearchFilter {
         memory_type: None,
         scope: None,
@@ -229,37 +537,158 @@ pub fn prompt_push(
         expand_relations: false,
         meta: Default::default(),
     };
-    // Novelty drops already-pushed memories from the top results; it never reaches
-    // further down for weaker ones to fill their slots.
-    let config = SearchConfig {
-        max_results: cfg.max_results.clamp(1, 20),
-        min_similarity: cfg.min_similarity,
-        any_word: lexical,
-        token_budget: usize::MAX,
-        track_access: false,
-        explain: false,
-        mode: if lexical {
-            RetrievalMode::Lexical
-        } else {
-            RetrievalMode::Hybrid
-        },
-        ..search.clone()
-    };
-    let response = super::search::recall_by_query(conn, embedding, &query, &filter, &config)?;
+    let mut picked: Vec<(f64, super::search::SearchResult)> = Vec::new();
+    if prepared.embeddings.is_empty() {
+        lexical_candidates(conn, &prepared.text, &filter, search, cfg, &mut picked)?;
+    } else {
+        // Nearest neighbours only: no query text (so no keyword channels) and no
+        // confidence weighting, so results come in cosine order.
+        let nearest = SearchConfig {
+            max_results: NEIGHBOURS,
+            min_similarity: 0.0,
+            confidence_weight: 0.0,
+            any_word: false,
+            token_budget: usize::MAX,
+            track_access: false,
+            explain: true,
+            mode: RetrievalMode::Hybrid,
+            ..search.clone()
+        };
+        let keyword = SearchConfig {
+            mode: RetrievalMode::Lexical,
+            ..nearest.clone()
+        };
+        let mut hub_cache: std::collections::HashMap<String, Option<f64>> = Default::default();
+        for (seg, emb) in prepared.segments.iter().zip(&prepared.embeddings) {
+            // (score, raw cosine, result), in cosine order
+            let mut scored: Vec<(f64, f64, super::search::SearchResult)> = Vec::new();
+            for r in super::search::recall_by_query(conn, emb, "", &filter, &nearest)?.results {
+                let Some(cos) = r
+                    .explain
+                    .as_ref()
+                    .and_then(|e| e.vector_distance)
+                    .map(super::store::l2_to_cosine)
+                else {
+                    continue;
+                };
+                scored.push((cos, cos, r));
+            }
+            let cosines: Vec<f64> = scored.iter().map(|x| x.1).filter(|c| *c > 0.0).collect();
+            let best_cos = cosines.first().copied().unwrap_or(0.0);
+            let stands_out = cosines.len() < MIN_SPREAD
+                || best_cos - cosines[cosines.len() / 2] >= cfg.min_standout;
+            if stands_out {
+                for x in scored.iter_mut() {
+                    x.0 -= cfg.hub_penalty
+                        * unopened(conn, &x.2.id, session)?.min(MAX_UNOPENED) as f64;
+                }
+                if cosines.len() >= MIN_SPREAD && cfg.hub_weight > 0.0 {
+                    // Hubness, relative to this segment's other neighbours: a memory
+                    // whose own neighbourhood is denser than theirs is a hub and loses
+                    // the difference. Relative, because stores differ a lot in overall
+                    // density; a penalty only, so nothing passes on a bonus.
+                    let mut hubs = Vec::with_capacity(scored.len());
+                    for x in &scored {
+                        let h = match hub_cache.get(&x.2.id) {
+                            Some(h) => *h,
+                            None => {
+                                let h = neighbourhood(conn, &x.2.id)?;
+                                hub_cache.insert(x.2.id.clone(), h);
+                                h
+                            }
+                        };
+                        hubs.push(h);
+                    }
+                    let mut known: Vec<f64> = hubs.iter().flatten().copied().collect();
+                    known.sort_by(f64::total_cmp);
+                    if let Some(median) = known.get(known.len() / 2).copied() {
+                        for (x, h) in scored.iter_mut().zip(&hubs) {
+                            if let Some(h) = h {
+                                x.0 -= cfg.hub_weight * (h - median).max(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+            let best = scored.iter().map(|x| x.0).fold(f64::MIN, f64::max);
+            if std::env::var_os("LOCI_PUSH_DEBUG").is_some() {
+                for x in &scored {
+                    eprintln!(
+                        "push-debug seg={:?} stands_out={stands_out} cos={:.3} score={:.3} {}",
+                        seg.chars().take(40).collect::<String>(),
+                        x.1,
+                        x.0,
+                        x.2.content.chars().take(40).collect::<String>()
+                    );
+                }
+            }
+            if stands_out {
+                for (score, cos, r) in scored {
+                    // The floor holds for the raw cosine and after the penalties; the
+                    // margin is on the adjusted score.
+                    if cos >= cfg.min_similarity
+                        && score >= cfg.min_similarity
+                        && score >= best - cfg.margin
+                    {
+                        keep_best(&mut picked, score, r);
+                    }
+                }
+            }
+            // Content keyword matches on all of the segment's words (not alias or tag
+            // matches) qualify on their own.
+            for r in super::search::recall_by_query(conn, &[], seg, &filter, &keyword)?.results {
+                if r.explain.as_ref().is_some_and(|e| e.fts_rank.is_some()) {
+                    keep_best(&mut picked, f64::MIN, r);
+                }
+            }
+        }
+        picked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    }
+    // One copy per preview, keeping the best-ranked.
+    let mut previews: HashSet<String> = HashSet::new();
+    Ok(picked
+        .into_iter()
+        .map(|(_, r)| r)
+        .filter(|r| previews.insert(preview_of(&r.content)))
+        .collect())
+}
+
+fn keep_best(
+    picked: &mut Vec<(f64, super::search::SearchResult)>,
+    score: f64,
+    r: super::search::SearchResult,
+) {
+    match picked.iter_mut().find(|(_, p)| p.id == r.id) {
+        Some(slot) if slot.0 < score => slot.0 = score,
+        Some(_) => {}
+        None => picked.push((score, r)),
+    }
+}
+
+fn preview_of(content: &str) -> String {
+    super::search::truncate_preview(
+        &content.split_whitespace().collect::<Vec<_>>().join(" "),
+        PREVIEW_CHARS,
+    )
+}
+
+/// The push for this session from ranked candidates: the top `push.max_results`, minus
+/// memories already pushed in the session. Vacated slots stay empty: novelty never
+/// backfills with weaker candidates. Run it in the transaction that records the push.
+pub fn select(
+    conn: &Connection,
+    ranked: &[super::search::SearchResult],
+    session: &str,
+    cfg: &PushConfig,
+) -> Result<Push> {
+    let seen = seen(conn, session)?;
     let mut push = Push::default();
     let mut used = PROMPT_HEADER.len() / 4;
-    let overlaps = |content: &str| {
-        let own = tokens(content);
-        words.iter().filter(|w| own.contains(w.as_str())).count() >= needed
-    };
-    for r in response
-        .results
+    for r in ranked
         .iter()
-        .filter(|r| !seen.contains(&r.id) && (!lexical || overlaps(&r.content)))
+        .take(cfg.max_results)
+        .filter(|r| !seen.contains(&r.id))
     {
-        if push.ids.len() >= cfg.max_results {
-            break;
-        }
         let l = line(&r.memory_type, Some(&r.created_at), &r.content, &r.id);
         let t = l.len().div_ceil(4);
         if used + t > cfg.token_budget {
@@ -273,6 +702,58 @@ pub fn prompt_push(
         push.context.insert_str(0, PROMPT_HEADER);
     }
     Ok(push)
+}
+
+/// [`candidates`] then [`select`] on one connection.
+pub fn prompt_push(
+    conn: &Connection,
+    prepared: &PreparedPrompt,
+    session: &str,
+    group: &str,
+    search: &SearchConfig,
+    cfg: &PushConfig,
+) -> Result<Push> {
+    let ranked = candidates(conn, prepared, session, group, search, cfg)?;
+    select(conn, &ranked, session, cfg)
+}
+
+/// Lexical push (no model): match any significant word of the user's text, then keep
+/// memories whose own words include at least two distinct prompt keywords, or the only
+/// one if it is identifier-like (a digit, `_` or `-` in it, like E4096 or rate_limit).
+fn lexical_candidates(
+    conn: &Connection,
+    text: &str,
+    filter: &SearchFilter,
+    search: &SearchConfig,
+    cfg: &PushConfig,
+    picked: &mut Vec<(f64, super::search::SearchResult)>,
+) -> Result<()> {
+    let words = keywords(text);
+    let needed = match words.as_slice() {
+        [w] if identifier_like(w) => 1,
+        _ => 2,
+    };
+    if words.len() < needed {
+        return Ok(());
+    }
+    let config = SearchConfig {
+        max_results: cfg.max_results.clamp(1, 20),
+        any_word: true,
+        token_budget: usize::MAX,
+        track_access: false,
+        explain: false,
+        mode: RetrievalMode::Lexical,
+        ..search.clone()
+    };
+    let query: String = words.join(" ").chars().take(MAX_QUERY_CHARS).collect();
+    let response = super::search::recall_by_query(conn, &[], &query, filter, &config)?;
+    for r in response.results {
+        let own = tokens(&r.content);
+        if words.iter().filter(|w| own.contains(w.as_str())).count() >= needed {
+            picked.push((0.0, r));
+        }
+    }
+    Ok(())
 }
 
 /// The session-start block: pinned and top memories (the working-set context). Pushed
@@ -394,7 +875,62 @@ pub fn stats(conn: &Connection) -> Result<PushStats> {
 
 #[cfg(test)]
 mod tests {
-    use super::abstains;
+    use super::{abstains, has_foreign_block, own_words, segments};
+
+    #[test]
+    fn own_words_drops_pasted_and_foreign_text() {
+        let prompt = "why does the build fail?\n```\nerror[E0063]: missing field\n```\n> quoted reply\n    indented log line\n2026-12-09T18:59:56Z 42 0x7f 11:22 /a/b\n<system-reminder>\nnotice\n</system-reminder>\nand how do I fix it";
+        assert_eq!(
+            own_words(prompt),
+            "why does the build fail?\nand how do I fix it"
+        );
+        assert_eq!(own_words("```\nonly code\n```"), "");
+    }
+
+    #[test]
+    fn foreign_blocks_are_recognised_by_exact_tag() {
+        assert!(has_foreign_block(
+            "Note:\n<agent-message from=\"x\">hi</agent-message>"
+        ));
+        assert!(has_foreign_block(
+            "<task-notification>\n<task-id>1</task-id>"
+        ));
+        assert!(has_foreign_block("<hc from=\"t7 review\">done</hc>"));
+        assert!(!has_foreign_block(
+            "use the <hcl> syntax and an <html> page"
+        ));
+        assert!(!has_foreign_block("plain prompt about agent messages"));
+    }
+
+    #[test]
+    fn segments_split_sentences_merge_fragments_and_keep_both_ends() {
+        let s = segments(
+            "How do deploys work? Thanks.\nAlso: why is the cache cold. ok",
+            3,
+            8,
+        );
+        assert_eq!(
+            s,
+            vec![
+                "How do deploys work? Thanks.",
+                "Also: why is the cache cold. ok"
+            ]
+        );
+        let long: String = (0..20)
+            .map(|i| format!("Sentence number {i} here. "))
+            .collect();
+        let s = segments(&long, 3, 4);
+        assert_eq!(s.len(), 4);
+        assert!(
+            s[0].contains("number 0") && s[3].contains("number 19"),
+            "{s:?}"
+        );
+        // A file name or version number isn't a sentence end.
+        assert_eq!(
+            segments("edit main.rs and bump to 0.9.2 then test it", 3, 8).len(),
+            1
+        );
+    }
 
     #[test]
     fn short_and_assent_prompts_abstain() {

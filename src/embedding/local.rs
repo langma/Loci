@@ -20,6 +20,9 @@ const MAX_SEQ_LEN: usize = 256;
 pub struct LocalEmbeddingProvider {
     session: Mutex<Session>,
     tokenizer: Tokenizer,
+    /// The same tokenizer without truncation or padding, to measure and split texts
+    /// longer than the model's window.
+    counter: Tokenizer,
 }
 
 // No manual Send/Sync: `Mutex<Session>` and `Tokenizer` are both Send + Sync, so the
@@ -74,6 +77,12 @@ impl LocalEmbeddingProvider {
         let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
 
+        let mut counter = tokenizer.clone();
+        counter
+            .with_truncation(None)
+            .map_err(|e| anyhow::anyhow!("failed to set truncation: {e}"))?;
+        counter.with_padding(None);
+
         tokenizer
             .with_truncation(Some(tokenizers::TruncationParams {
                 max_length: MAX_SEQ_LEN,
@@ -91,11 +100,56 @@ impl LocalEmbeddingProvider {
         Ok(Self {
             session: Mutex::new(session),
             tokenizer,
+            counter,
         })
     }
 }
 
+/// Tokens the model reads per input besides `[CLS]` and `[SEP]`.
+const WINDOW_TOKENS: usize = MAX_SEQ_LEN - 2;
+
 impl EmbeddingProvider for LocalEmbeddingProvider {
+    fn windows(&self, text: &str, max_tokens: usize) -> Option<Vec<String>> {
+        let size = max_tokens.clamp(1, WINDOW_TOKENS);
+        let enc = self.counter.encode(text, false).ok()?;
+        let offsets = enc.get_offsets();
+        if offsets.len() <= size {
+            return Some(vec![text.to_string()]);
+        }
+        let words = enc.get_word_ids();
+        let mut out = Vec::new();
+        let mut end = offsets.len();
+        while end > 0 {
+            let mut start = end.saturating_sub(size);
+            // Start at a word boundary, unless one word is longer than the window.
+            while start > 0
+                && start < end
+                && words[start].is_some()
+                && words[start] == words[start - 1]
+            {
+                start += 1;
+            }
+            if start >= end {
+                // One word longer than the window: cut inside it. A word-piece fragment
+                // can tokenize longer on its own, so shrink it until it fits.
+                start = end.saturating_sub(size);
+                while start + 1 < end {
+                    let piece = text.get(offsets[start].0..offsets[end - 1].1)?;
+                    if self.counter.encode(piece, false).ok()?.len() <= size {
+                        break;
+                    }
+                    start += 1;
+                }
+            }
+            let (from, to) = (offsets[start].0, offsets[end - 1].1);
+            out.push(text.get(from..to)?.trim().to_string());
+            end = start;
+        }
+        out.reverse();
+        out.retain(|w| !w.is_empty());
+        Some(out)
+    }
+
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let results = self.embed_batch(&[text])?;
         Ok(results.into_iter().next().expect("batch had one input"))
@@ -322,6 +376,67 @@ mod tests {
             sim_different < sim_similar,
             "different texts should have lower similarity"
         );
+    }
+
+    #[test]
+    #[ignore] // Requires model files
+    fn windows_keep_a_trailing_ask_inside_the_token_window() {
+        // Technical words and identifiers tokenize far denser than prose: these are the
+        // validator's counterexamples to a word-count bound.
+        let provider = LocalEmbeddingProvider::new(&test_config()).unwrap();
+        let ask = "how do I deploy staging services?";
+        let other = "how do I repair Redis transactions?";
+        for background in [
+            "microenvironment reconciliation backpressure ".repeat(38),
+            "microenvironment_reconciliation_backpressure ".repeat(110),
+        ] {
+            let windows = provider
+                .windows(&format!("{background}{ask}"), 1000)
+                .unwrap();
+            assert!(windows.len() > 1);
+            for w in &windows {
+                let tokens = provider.counter.encode(w.as_str(), false).unwrap().len();
+                assert!(tokens <= WINDOW_TOKENS, "{tokens} tokens");
+            }
+            assert!(
+                windows.last().unwrap().ends_with(ask),
+                "{:?}",
+                windows.last()
+            );
+            // The model sees the ask: a different ask gives a different embedding.
+            let a = provider.embed(windows.last().unwrap()).unwrap();
+            let last_other = provider
+                .windows(&format!("{background}{other}"), 1000)
+                .unwrap();
+            let b = provider.embed(last_other.last().unwrap()).unwrap();
+            let delta = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(delta > 0.01, "max delta {delta}");
+        }
+        // A short text is one window, unchanged.
+        assert_eq!(provider.windows(ask, 48).unwrap(), vec![ask.to_string()]);
+        // A word longer than a tiny window is cut, and every piece still fits.
+        for size in [4, 7, 48] {
+            for text in ["tokenization", &"qwertyuiop".repeat(10)] {
+                for w in provider.windows(text, size).unwrap() {
+                    let n = provider.counter.encode(w.as_str(), false).unwrap().len();
+                    assert!(n <= size, "{w:?}: {n} tokens > {size}");
+                }
+            }
+        }
+        // A smaller requested size is honoured, still end-aligned.
+        let small = provider
+            .windows(&format!("{}{ask}", "deploy note ".repeat(60)), 48)
+            .unwrap();
+        assert!(
+            small
+                .iter()
+                .all(|w| provider.counter.encode(w.as_str(), false).unwrap().len() <= 48)
+        );
+        assert!(small.last().unwrap().ends_with(ask));
     }
 
     #[test]

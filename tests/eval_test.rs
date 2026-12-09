@@ -5,7 +5,7 @@
 use loci::eval::{HashEmbedder, Report, load_fixture, run_fixture};
 use std::path::Path;
 
-const FIXTURES: [&str; 2] = ["coding_agent", "temporal"];
+const FIXTURES: [&str; 3] = ["coding_agent", "temporal", "push_noise"];
 
 fn dir() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/eval"))

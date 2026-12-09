@@ -453,14 +453,15 @@ pub fn run_fixture(
                     .iter()
                     .map(|x| by_id.get(x.id.as_str()).unwrap_or(&"?").to_string())
                     .collect();
+                let push_cfg = crate::memory::push::PushConfig::default();
+                let prepared = crate::memory::push::prepare(query, Some(embedder), &push_cfg);
                 let push = crate::memory::push::prompt_push(
                     conn,
-                    &embedding,
-                    query,
+                    &prepared,
                     "eval",
                     &filter.group,
                     &SearchConfig::default(),
-                    &crate::memory::push::PushConfig::default(),
+                    &push_cfg,
                 )?;
                 let pushed_keys = push
                     .ids
