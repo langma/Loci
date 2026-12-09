@@ -153,6 +153,8 @@ async fn recall_memory_missing_query_and_ids_rejected() {
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     };
 
     let result = tools.recall_memory(Parameters(params)).await;
@@ -191,6 +193,8 @@ async fn recall_memory_by_query() {
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     };
 
     let result = tools.recall_memory(Parameters(recall_params)).await;
@@ -233,6 +237,8 @@ async fn recall_memory_by_ids() {
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     };
 
     let result = tools.recall_memory(Parameters(recall_params)).await;
@@ -275,6 +281,8 @@ async fn recall_memory_summary_only() {
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     };
 
     let result = tools.recall_memory(Parameters(recall_params)).await;
@@ -564,6 +572,8 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     };
     let recalled: serde_json::Value = serde_json::from_str(
         &tools
@@ -618,6 +628,8 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     };
     let after_forget: serde_json::Value = serde_json::from_str(
         &tools

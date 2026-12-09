@@ -49,6 +49,7 @@ fn store_and_recall_by_query() {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     };
     let config = SearchConfig {
         max_results: 10,
@@ -60,6 +61,7 @@ fn store_and_recall_by_query() {
         candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
         track_access: true,
         explain: false,
+        mode: Default::default(),
     };
 
     let response = recall_by_query(&conn, &emb_a, "deployed friday", &filter, &config).unwrap();
@@ -132,6 +134,7 @@ fn recall_with_type_filter() {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     };
     let config = SearchConfig {
         max_results: 10,
@@ -143,6 +146,7 @@ fn recall_with_type_filter() {
         candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
         track_access: true,
         explain: false,
+        mode: Default::default(),
     };
 
     let response =
@@ -176,6 +180,7 @@ fn summary_only_truncates_content() {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     };
     let config = SearchConfig {
         max_results: 10,
@@ -187,6 +192,7 @@ fn summary_only_truncates_content() {
         candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
         track_access: true,
         explain: false,
+        mode: Default::default(),
     };
 
     let response = recall_by_query(&conn, &emb, "test", &filter, &config).unwrap();

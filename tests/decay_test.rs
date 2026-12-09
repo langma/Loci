@@ -326,6 +326,7 @@ fn search(conn: &Connection, min: f64, at: DateTime<Utc>) -> Vec<(String, f64)> 
         min_confidence: min,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     };
     let config = SearchConfig {
         max_results: 10,

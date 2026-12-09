@@ -38,9 +38,10 @@ fn setup_shared_state(config: LociConfig) -> Result<SharedState> {
 
     let db = Arc::new(Mutex::new(conn));
 
-    let provider = embedding::create_provider(&config.embedding)?;
-    let embedding: Arc<dyn embedding::EmbeddingProvider> = Arc::from(provider);
-    tracing::info!("embedding provider ready");
+    // Loaded on first use: the server starts, and lexical recall works, without the
+    // model files. Store and hybrid recall report "model unavailable" until they exist.
+    let embedding: Arc<dyn embedding::EmbeddingProvider> =
+        Arc::new(embedding::LazyProvider::new(config.embedding.clone()));
 
     let config = Arc::new(config);
 

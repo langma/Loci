@@ -39,6 +39,7 @@ fn filter() -> SearchFilter {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     }
 }
 

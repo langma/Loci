@@ -20,6 +20,12 @@ pub struct SearchResult {
     /// Memory type (e.g. `"semantic"`, `"entity"`).
     #[serde(rename = "type")]
     pub memory_type: String,
+    /// Lifecycle state in Loci: `active`, `superseded`, or `forgotten` (hydration by ID
+    /// only). Active means not replaced or forgotten here, not verified true.
+    pub state: &'static str,
+    /// `metadata.source`, the caller's locator (path, URL, ticket, commit), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Full text content.
     pub content: String,
     /// Stored (base) confidence score.
@@ -74,6 +80,9 @@ pub struct ResultExplain {
     /// Position in the keyword (BM25) channel.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fts_rank: Option<usize>,
+    /// Position in the alias/tag channel (entity names, aliases, tags).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub term_rank: Option<usize>,
     /// Reciprocal Rank Fusion score; absent for expanded neighbours.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rrf: Option<f64>,
@@ -129,6 +138,13 @@ pub struct SummaryResult {
     pub preview: String,
     /// RRF-merged relevance score.
     pub score: f64,
+    /// See [`SearchResult::state`].
+    pub state: &'static str,
+    /// ISO 8601 creation timestamp.
+    pub created_at: String,
+    /// See [`SearchResult::source`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// See [`SearchResult::superseded_by`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
@@ -176,6 +192,7 @@ pub struct RecallSummaryResponse {
 }
 
 /// Filters applied after RRF merge.
+#[derive(Debug, Clone)]
 pub struct SearchFilter {
     /// Restrict results to a single memory type, or `None` for all types.
     pub memory_type: Option<MemoryType>,
@@ -190,6 +207,9 @@ pub struct SearchFilter {
     pub include_superseded: bool,
     /// Add one-hop entity-relation neighbours of the top seeds.
     pub expand_relations: bool,
+    /// Date and metadata constraints (`created_*`, `event_*`, `source`, `tags`,
+    /// `aliases`). The default matches everything.
+    pub meta: super::filters::MetaFilter,
 }
 
 /// Search configuration knobs.
@@ -217,6 +237,33 @@ pub struct SearchConfig {
     /// Attach ranking diagnostics and cut reasons (query mode). Implies no access
     /// tracking, in both modes.
     pub explain: bool,
+    /// Retrieval channels for query mode.
+    pub mode: RetrievalMode,
+}
+
+/// Which retrieval channels a query uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RetrievalMode {
+    /// Vector KNN + BM25, merged with RRF. Needs a query embedding; never silently
+    /// falls back to lexical.
+    #[default]
+    Hybrid,
+    /// BM25 only, no query embedding: for identifiers, paths and numbers, and usable
+    /// without the embedding model.
+    Lexical,
+}
+
+impl std::str::FromStr for RetrievalMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "hybrid" => Ok(Self::Hybrid),
+            "lexical" => Ok(Self::Lexical),
+            other => Err(format!(
+                "invalid mode {other:?}: expected 'hybrid' or 'lexical'"
+            )),
+        }
+    }
 }
 
 impl SearchConfig {
@@ -240,6 +287,7 @@ impl Default for SearchConfig {
             candidate_limit: DEFAULT_CANDIDATE_LIMIT,
             track_access: true,
             explain: false,
+            mode: RetrievalMode::Hybrid,
         }
     }
 }
@@ -337,6 +385,10 @@ struct MemoryRow {
     superseded_by: Option<String>,
     created_at: String,
     metadata: Option<serde_json::Value>,
+    /// Derived UTC key of `created_at` (`''` if unparseable).
+    created_utc: String,
+    /// Derived UTC key of `metadata.event_at`, if it parses.
+    event_utc: Option<String>,
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -383,6 +435,8 @@ pub fn recall_by_query_at(
         Ok(SearchResult {
             via: vias.remove(&mem.id),
             successor_status: successor_status(conn, mem.superseded_by.as_deref(), &filter.group)?,
+            state: state_of(mem.superseded_by.as_deref()),
+            source: super::metadata::source_of(mem.metadata.as_ref()),
             id: mem.id,
             memory_type: mem.memory_type,
             content: mem.content,
@@ -435,6 +489,9 @@ pub fn recall_summary_by_query(
         Ok(SummaryResult {
             via: vias.remove(&mem.id),
             successor_status: successor_status(conn, mem.superseded_by.as_deref(), &filter.group)?,
+            state: state_of(mem.superseded_by.as_deref()),
+            source: super::metadata::source_of(mem.metadata.as_ref()),
+            created_at: mem.created_at,
             preview: truncate_preview(&mem.content, 80),
             id: mem.id,
             memory_type: mem.memory_type,
@@ -526,14 +583,35 @@ fn query_candidates(
         .max(config.candidate_limit)
         .min(MAX_CANDIDATE_LIMIT);
 
-    // 1. Vector KNN search
-    let vec_results = vector_search(conn, query_embedding, candidate_limit)?;
+    // 1. Vector KNN search (hybrid only)
+    let vec_results = match config.mode {
+        RetrievalMode::Lexical => Vec::new(),
+        RetrievalMode::Hybrid => {
+            if query_embedding.is_empty() {
+                anyhow::bail!("hybrid recall needs a query embedding");
+            }
+            vector_search(conn, query_embedding, candidate_limit)?
+        }
+    };
 
     // 2. FTS5 BM25 search
     let fts_results = fts_search(conn, query_text, candidate_limit)?;
 
     // 3. RRF merge
-    let merged = rrf_merge(&vec_results, &fts_results, config.rrf_k);
+    // 2b. Alias/tag index (entity names, aliases, tags), in both modes
+    // Any word may match: an alias or tag is usually one word of a longer query.
+    let term_results = super::terms::search(
+        conn,
+        &escape_fts_query(query_text)
+            .split(' ')
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" OR "),
+        candidate_limit,
+    )?;
+
+    // 3. RRF merge
+    let merged = rrf_merge(&[&vec_results, &fts_results, &term_results], config.rrf_k);
 
     // 4. Fetch full records for all candidate IDs
     let candidate_ids: Vec<&str> = merged.iter().map(|(id, _)| id.as_str()).collect();
@@ -547,10 +625,14 @@ fn query_candidates(
             .map(|(i, (id, v))| (id.clone(), (i + 1, *v)))
             .collect()
     };
-    let (vec_ranks, fts_ranks) = if config.explain {
-        (channel_ranks(&vec_results), channel_ranks(&fts_results))
+    let (vec_ranks, fts_ranks, term_ranks) = if config.explain {
+        (
+            channel_ranks(&vec_results),
+            channel_ranks(&fts_results),
+            channel_ranks(&term_results),
+        )
     } else {
-        (HashMap::new(), HashMap::new())
+        (HashMap::new(), HashMap::new(), HashMap::new())
     };
     let mut filtered: Vec<(MemoryRow, f64)> = Vec::new();
     let mut invalid_timestamps = 0usize;
@@ -584,6 +666,13 @@ fn query_candidates(
             && mem.memory_type != type_filter.as_str()
         {
             reason = Some("type_filter");
+        }
+        if reason.is_none() {
+            reason = filter.meta.exclusion(
+                &mem.created_utc,
+                mem.event_utc.as_deref(),
+                mem.metadata.as_ref(),
+            );
         }
         let eff = if reason.is_none() {
             // Confidence floor, on effective (decayed) confidence
@@ -621,6 +710,7 @@ fn query_candidates(
                     vector_rank: v.map(|x| x.0),
                     vector_distance: v.map(|x| x.1),
                     fts_rank: fts_ranks.get(id).map(|x| x.0),
+                    term_rank: term_ranks.get(id).map(|x| x.0),
                     rrf: Some(*rrf),
                     effective_confidence: eff,
                     score,
@@ -641,6 +731,8 @@ fn query_candidates(
                 superseded_by: mem.superseded_by.clone(),
                 created_at: mem.created_at.clone(),
                 metadata: mem.metadata.clone(),
+                created_utc: mem.created_utc.clone(),
+                event_utc: mem.event_utc.clone(),
             },
             score,
         ));
@@ -669,6 +761,7 @@ fn query_candidates(
                         vector_rank: None,
                         vector_distance: None,
                         fts_rank: None,
+                        term_rank: None,
                         rrf: None,
                         effective_confidence: m.effective_confidence,
                         score: *score,
@@ -714,6 +807,8 @@ pub fn recall_by_ids(
                 None
             };
             results.push(SearchResult {
+                state: state_of(mem.superseded_by.as_deref()),
+                source: super::metadata::source_of(mem.metadata.as_ref()),
                 id: mem.id.clone(),
                 memory_type: mem.memory_type.clone(),
                 content: mem.content.clone(),
@@ -768,6 +863,9 @@ pub fn to_summary(response: &RecallResponse) -> RecallSummaryResponse {
             via: r.via.clone(),
             truncated: false,
             explain: r.explain.clone(),
+            state: r.state,
+            created_at: r.created_at.clone(),
+            source: r.source.clone(),
         })
         .collect();
 
@@ -866,6 +964,15 @@ pub fn inspect_memory(
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
+
+/// Lifecycle state for a stored `superseded_by` value.
+fn state_of(superseded_by: Option<&str>) -> &'static str {
+    match superseded_by {
+        None => "active",
+        Some("forgotten") => "forgotten",
+        Some(_) => "superseded",
+    }
+}
 
 /// State of the memory a `superseded_by` pointer names, as seen from `group`. `None`
 /// for active rows and the `"forgotten"` marker. Only a status word is returned, never
@@ -1010,7 +1117,16 @@ fn expand(
             mem.last_accessed.as_deref(),
             &mem.created_at,
         );
-        if eff.value < filter.min_confidence {
+        if eff.value < filter.min_confidence
+            || filter
+                .meta
+                .exclusion(
+                    &mem.created_utc,
+                    mem.event_utc.as_deref(),
+                    mem.metadata.as_ref(),
+                )
+                .is_some()
+        {
             continue;
         }
         mem.effective_confidence = eff.value;
@@ -1274,19 +1390,13 @@ fn escape_fts_query(query: &str) -> String {
 ///
 /// Combines ranked lists from vector and FTS search. Documents appearing in
 /// both lists get additive scores; those in only one list get a single score.
-fn rrf_merge(
-    vec_results: &[(String, f64)],
-    fts_results: &[(String, f64)],
-    k: usize,
-) -> Vec<(String, f64)> {
+fn rrf_merge(channels: &[&[(String, f64)]], k: usize) -> Vec<(String, f64)> {
     let mut scores: HashMap<String, f64> = HashMap::new();
 
-    for (rank, (id, _distance)) in vec_results.iter().enumerate() {
-        *scores.entry(id.clone()).or_insert(0.0) += 1.0 / (k as f64 + rank as f64);
-    }
-
-    for (rank, (id, _rank_score)) in fts_results.iter().enumerate() {
-        *scores.entry(id.clone()).or_insert(0.0) += 1.0 / (k as f64 + rank as f64);
+    for list in channels {
+        for (rank, (id, _)) in list.iter().enumerate() {
+            *scores.entry(id.clone()).or_insert(0.0) += 1.0 / (k as f64 + rank as f64);
+        }
     }
 
     let mut merged: Vec<(String, f64)> = scores.into_iter().collect();
@@ -1320,7 +1430,7 @@ fn fetch_memories(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Mem
     let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
     let sql = format!(
         "SELECT id, type, content, source_group, scope, confidence, access_count, \
-         superseded_by, created_at, metadata, last_accessed \
+         superseded_by, created_at, metadata, last_accessed, created_utc, event_utc \
          FROM memories WHERE id IN ({})",
         placeholders.join(", ")
     );
@@ -1348,6 +1458,8 @@ fn fetch_memories(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Mem
                 superseded_by: row.get(7)?,
                 created_at: row.get(8)?,
                 metadata: metadata_str.and_then(|s| serde_json::from_str(&s).ok()),
+                created_utc: row.get(11)?,
+                event_utc: row.get(12)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1453,6 +1565,7 @@ mod tests {
             min_confidence: 0.1,
             include_superseded: false,
             expand_relations: false,
+            meta: Default::default(),
         }
     }
 
@@ -1467,6 +1580,7 @@ mod tests {
             candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
             track_access: true,
             explain: false,
+            mode: Default::default(),
         }
     }
 
@@ -1539,7 +1653,7 @@ mod tests {
             ("doc_d".to_string(), -1.0),
         ];
 
-        let merged = rrf_merge(&vec_results, &fts_results, 60);
+        let merged = rrf_merge(&[&vec_results, &fts_results], 60);
 
         // doc_a and doc_b appear in both lists, should score higher
         let scores: HashMap<String, f64> = merged.into_iter().collect();
@@ -1618,6 +1732,7 @@ mod tests {
             min_confidence: 0.1,
             include_superseded: false,
             expand_relations: false,
+            meta: Default::default(),
         };
 
         let response = recall_by_query(
@@ -1736,6 +1851,7 @@ mod tests {
             candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
             track_access: true,
             explain: false,
+            mode: Default::default(),
         };
 
         let response = recall_by_query(
@@ -1756,6 +1872,8 @@ mod tests {
     fn test_summary_only_mode() {
         let response = RecallResponse {
             results: vec![SearchResult {
+                state: "active",
+                source: None,
                 id: "test-id".to_string(),
                 memory_type: "semantic".to_string(),
                 content: "This is a fairly long piece of content that should be truncated to eighty characters when shown in summary mode for progressive disclosure".to_string(),
@@ -2081,6 +2199,8 @@ mod tests {
             superseded_by: None,
             created_at: created_at.into(),
             metadata: None,
+            created_utc: created_at.into(),
+            event_utc: None,
         }
     }
 

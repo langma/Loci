@@ -8,6 +8,7 @@ pub mod eval;
 pub mod export;
 pub mod import;
 pub mod inspect;
+pub mod list;
 pub mod maintenance;
 pub mod model_status;
 pub mod re_embed;

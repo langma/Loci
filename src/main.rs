@@ -38,6 +38,14 @@ enum Command {
         /// Don't update access stats of the returned memories (a read that changes no row)
         #[arg(long)]
         no_track_access: bool,
+        /// `hybrid` (default) or `lexical` (keywords only; needs no embedding model)
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+    },
+    /// List memories newest first, with filters and keyset pagination
+    List {
+        #[command(flatten)]
+        args: Box<cli::list::ListArgs>,
     },
     /// Display memory statistics
     Stats {
@@ -90,7 +98,11 @@ enum Command {
         dir: Option<PathBuf>,
     },
     /// Run database diagnostics and health check
-    Doctor,
+    Doctor {
+        /// Rebuild the local alias/tag index from stored metadata (repair only)
+        #[arg(long)]
+        rebuild_index: bool,
+    },
     /// Re-embed all memories with the currently configured model
     ReEmbed,
 }
@@ -148,8 +160,13 @@ async fn main() -> Result<()> {
             query,
             explain,
             no_track_access,
+            mode,
         } => {
-            cli::search::search(&config, &query, explain, !no_track_access).await?;
+            let mode = mode.parse().map_err(anyhow::Error::msg)?;
+            cli::search::search(&config, &query, explain, !no_track_access, mode).await?;
+        }
+        Command::List { args } => {
+            cli::list::list(&config, &args)?;
         }
         Command::Stats { group } => {
             cli::stats::stats(&config, group.as_deref())?;
@@ -182,7 +199,10 @@ async fn main() -> Result<()> {
         Command::Sync { dir } => {
             cli::sync::sync(&config, dir.as_deref())?;
         }
-        Command::Doctor => {
+        Command::Doctor { rebuild_index } => {
+            if rebuild_index {
+                cli::doctor::rebuild_index(&config)?;
+            }
             cli::doctor::doctor(&config)?;
         }
         Command::ReEmbed => {

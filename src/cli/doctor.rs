@@ -5,6 +5,14 @@ use anyhow::{Context, Result};
 use crate::config::LociConfig;
 use crate::db;
 
+/// Rebuild the alias/tag index (`memory_terms`) from stored metadata.
+pub fn rebuild_index(config: &LociConfig) -> Result<()> {
+    let mut conn = db::open_database(config.resolved_db_path())?;
+    let n = crate::memory::terms::rebuild(&mut conn)?;
+    println!("Rebuilt the alias/tag index: {n} memories indexed.\n");
+    Ok(())
+}
+
 /// Run database diagnostics and print a health report.
 pub fn doctor(config: &LociConfig) -> Result<()> {
     let db_path = config.resolved_db_path();

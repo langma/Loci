@@ -119,6 +119,7 @@ fn filter() -> SearchFilter {
         min_confidence: 0.1,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     }
 }
 
@@ -300,6 +301,8 @@ async fn the_tool_accepts_track_access_and_explain_in_both_modes() {
             expand_relations: None,
             track_access: track,
             explain,
+            mode: None,
+            filters: Default::default(),
         };
     for summary in [false, true] {
         let mut p = params(None, None, Some(true));
@@ -456,6 +459,7 @@ fn scope_filter_and_expanded_neighbours_are_explained_and_explain_changes_no_out
     let ef = SearchFilter {
         memory_type: Some(MemoryType::Entity),
         expand_relations: true,
+        meta: Default::default(),
         min_confidence: 0.0,
         ..filter()
     };

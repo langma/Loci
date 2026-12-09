@@ -307,6 +307,7 @@ impl LociConfig {
             candidate_limit: self.retrieval.candidate_limit,
             track_access: true,
             explain: false,
+            mode: Default::default(),
         }
     }
 

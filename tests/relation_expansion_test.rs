@@ -82,6 +82,7 @@ fn filter(expand: bool) -> SearchFilter {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: expand,
+        meta: Default::default(),
     }
 }
 

@@ -406,6 +406,7 @@ pub fn run_fixture(
                     min_confidence: min_confidence.unwrap_or(0.1),
                     include_superseded: *include_superseded,
                     expand_relations: false,
+                    meta: Default::default(),
                 };
                 let config = SearchConfig {
                     max_results: fixture.k,

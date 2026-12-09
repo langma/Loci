@@ -177,3 +177,7 @@ works: import preserves IDs, supersession chains and relation IDs, skips existin
 without re-embedding, emits ops for what it inserts, and is a no-op the second time. Note
 that an import made with a 0.2.3 binary assigned fresh IDs, so such a copy cannot be
 matched to the original and will appear as duplicates after syncing.
+
+Caller metadata conventions (`source`, `event_at`, `tags`, `aliases`) travel inside `memory.put` metadata like any other metadata. They are validated only where they are authored (the MCP store handler), never when an op is applied or a file imported, so an older or odd shape can't stall sync.
+
+The browsing and filter structures of schema v6 (`memories.created_utc`, `memories.event_utc` and the `memory_terms` alias/tag index) are local and derived from replicated columns. They never enter ops, exports or sync files; every machine computes its own.

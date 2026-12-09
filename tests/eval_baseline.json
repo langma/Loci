@@ -15,7 +15,7 @@
       "false_positive_rate": 1.0,
       "mrr": 0.9285714285714286,
       "recall_at_k": 1.0,
-      "tokens_returned": 3119,
+      "tokens_returned": 3311,
       "unanswerable_queries": 2
     },
     "queries": [
@@ -37,7 +37,7 @@
           "proc-release"
         ],
         "returned": 5,
-        "tokens": 348,
+        "tokens": 371,
         "top_score": 0.016170686109739076
       },
       {
@@ -58,7 +58,7 @@
           "pref-yarn"
         ],
         "returned": 5,
-        "tokens": 346,
+        "tokens": 367,
         "top_score": 0.03234129225539596
       },
       {
@@ -85,7 +85,7 @@
           "proc-release"
         ],
         "returned": 5,
-        "tokens": 361,
+        "tokens": 383,
         "top_score": 0.03234129225539596
       },
       {
@@ -106,7 +106,7 @@
           "pref-commits"
         ],
         "returned": 5,
-        "tokens": 345,
+        "tokens": 365,
         "top_score": 0.01617064612769798
       },
       {
@@ -127,7 +127,7 @@
           "fact-ci"
         ],
         "returned": 5,
-        "tokens": 343,
+        "tokens": 364,
         "top_score": 0.01602905794001583
       },
       {
@@ -148,7 +148,7 @@
           "fact-port-v2"
         ],
         "returned": 5,
-        "tokens": 347,
+        "tokens": 368,
         "top_score": 0.03205813131484789
       },
       {
@@ -169,7 +169,7 @@
           "pref-yarn"
         ],
         "returned": 5,
-        "tokens": 338,
+        "tokens": 359,
         "top_score": 0.032058054140921534
       },
       {
@@ -183,7 +183,7 @@
           "pref-yarn"
         ],
         "returned": 5,
-        "tokens": 348,
+        "tokens": 369,
         "top_score": 0.01576627131661261
       },
       {
@@ -197,7 +197,7 @@
           "gotcha-cp"
         ],
         "returned": 5,
-        "tokens": 343,
+        "tokens": 365,
         "top_score": 0.016170686109739076
       }
     ]
@@ -212,7 +212,7 @@
       "false_positive_rate": 1.0,
       "mrr": 0.6666666666666666,
       "recall_at_k": 0.9,
-      "tokens_returned": 1289,
+      "tokens_returned": 1371,
       "unanswerable_queries": 2
     },
     "queries": [
@@ -232,7 +232,7 @@
           "faint"
         ],
         "returned": 3,
-        "tokens": 185,
+        "tokens": 198,
         "top_score": 0.015238815632189873
       },
       {
@@ -251,7 +251,7 @@
           "trip"
         ],
         "returned": 3,
-        "tokens": 191,
+        "tokens": 203,
         "top_score": 0.01537371812627775
       },
       {
@@ -274,7 +274,7 @@
           "city-v2"
         ],
         "returned": 3,
-        "tokens": 213,
+        "tokens": 226,
         "top_score": 0.015536533973798203
       },
       {
@@ -293,7 +293,7 @@
           "trip"
         ],
         "returned": 3,
-        "tokens": 191,
+        "tokens": 203,
         "top_score": 0.01537371812627775
       },
       {
@@ -312,7 +312,7 @@
           "trip"
         ],
         "returned": 3,
-        "tokens": 191,
+        "tokens": 203,
         "top_score": 0.01569147092173855
       },
       {
@@ -324,7 +324,7 @@
           "trip"
         ],
         "returned": 3,
-        "tokens": 191,
+        "tokens": 203,
         "top_score": 0.016313360672488113
       },
       {
@@ -335,7 +335,7 @@
           "job-v2"
         ],
         "returned": 2,
-        "tokens": 127,
+        "tokens": 135,
         "top_score": 0.012232947667611321
       }
     ]

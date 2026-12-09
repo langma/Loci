@@ -22,7 +22,7 @@ Loci is a cognitive memory MCP server built in Rust. It gives AI agents persiste
 MCP Client (Claude Code, etc.)
   ↕ stdio
 Loci MCP Server
-  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation
+  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories
   ├── Memory Engine: write path (embed → dedup → store), read path (hybrid search → RRF → budget)
   ├── Storage: rusqlite (SQLite + FTS5 + sqlite-vec)
   └── Embeddings: ort (ONNX Runtime) + all-MiniLM-L6-v2
@@ -93,10 +93,12 @@ loci/
 │   ├── lib.rs                     # Library crate root (modules below)
 │   ├── server.rs                  # MCP server setup (stdio + Streamable HTTP/SSE)
 │   ├── config.rs                  # TOML config + env var loading
+│   ├── clock.rs                   # Clock/ID seam (pinned by loci eval)
+│   ├── eval.rs                    # loci eval harness
 │   ├── db/
 │   │   ├── mod.rs                 # DB init, sqlite-vec loading, health check
 │   │   ├── schema.rs              # SQL CREATE statements (v1 base schema)
-│   │   └── migrations.rs          # Schema versioning (v2–v5: model, sync tables, decay epoch)
+│   │   └── migrations.rs          # Schema versioning (v2–v6: model, sync tables, decay epoch, lookup index)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope enums/structs
@@ -106,6 +108,10 @@ loci/
 │   │   ├── relations.rs           # Entity relation CRUD
 │   │   ├── stats.rs               # memory_stats aggregation
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
+│   │   ├── metadata.rs            # source/event_at/tags/aliases conventions
+│   │   ├── filters.rs             # Date and metadata filters
+│   │   ├── list.rs                # Keyset-paginated browsing
+│   │   ├── terms.rs               # Alias/tag FTS index
 │   │   └── maintenance.rs         # Compaction, promotion, cleanup
 │   ├── embedding/
 │   │   ├── mod.rs                 # Trait + provider dispatch
@@ -125,10 +131,14 @@ loci/
 │   │   ├── forget_memory.rs
 │   │   ├── memory_stats.rs
 │   │   ├── memory_inspect.rs
-│   │   └── store_relation.rs
+│   │   ├── store_relation.rs
+│   │   ├── list_memories.rs
+│   │   └── filter_params.rs       # Filters shared by recall and list
 │   └── cli/
 │       ├── mod.rs                 # Model download
 │       ├── search.rs
+│       ├── list.rs
+│       ├── eval.rs
 │       ├── stats.rs
 │       ├── inspect.rs
 │       ├── export.rs

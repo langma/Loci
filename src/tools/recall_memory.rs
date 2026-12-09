@@ -79,4 +79,14 @@ pub struct RecallMemoryParams {
         description = "Diagnostics (query mode): each result gets `explain` (vector and keyword rank, vector distance, RRF score, effective confidence, final score), and the response gets `explain.excluded` (candidates visible to you that were cut, with the reason: forgotten, superseded, scope_filter, type_filter, min_confidence, max_results or token_budget) and `explain.hidden_candidates` (a count of candidates outside your group). Never includes content. Implies track_access false, in both modes. Defaults to false."
     )]
     pub explain: Option<bool>,
+
+    /// Retrieval mode for queries: `hybrid` (default) or `lexical`.
+    #[schemars(
+        description = "Query mode only: 'hybrid' (default; vector + keyword) or 'lexical' (keyword/BM25 only, no embedding: for identifiers, paths and numbers, and works when the embedding model is unavailable). A hybrid request never falls back to lexical; it fails if the model is unavailable."
+    )]
+    pub mode: Option<String>,
+
+    /// Date and metadata filters (both modes for queries; ignored for `ids`).
+    #[serde(flatten)]
+    pub filters: super::filter_params::FilterParams,
 }

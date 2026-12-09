@@ -177,7 +177,7 @@ CREATE TABLE schema_meta (
 
 ### Schema Versions and Replication Tables
 
-The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v5**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
+The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v6**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
 
 | Version | Change |
 |---------|--------|
@@ -185,6 +185,7 @@ The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations
 | v3 | Replication tables below, and a stable per-database `schema_meta.machine_id` (a generated UUID v7) |
 | v4 | `supersessions` table |
 | v5 | `schema_meta.decay_epoch` for wall-clock decay: the migration time if the database already holds memories (their stored confidences already include the old per-run decay), `0` (none) if it is empty, which includes every fresh database. Local; never replicated. |
+| v6 | Local lookup structures, derived from replicated columns and never replicated themselves. `memories.created_utc` and `memories.event_utc` are virtual generated columns: `created_at` and `metadata.event_at` normalized to UTC (`YYYY-MM-DDTHH:MM:SS.SSSZ`, `''`/NULL if SQLite can't parse them), indexed `(created_utc DESC, id DESC)` for browsing; stored timestamps are never rewritten. Both keys are computed only for date-shaped text (`YYYY-MM-DD…`), so a legacy value such as `now` never breaks an insert, a migration or a sync; it is simply not filterable. `memory_terms` is a content-storing FTS5 table of each memory's entity name (`metadata.name` on entities), `metadata.aliases` and `metadata.tags` (string members of arrays only), keyed by the memory's rowid. Triggers on `memories` maintain it on every insert, delete and metadata update, whatever the path (local store, compaction, import, sync apply, hard forget, cleanup, reset); the migration backfills it once, and `loci doctor --rebuild-index` rebuilds it for repair. |
 
 ```sql
 -- v3: locally originated ops, exported to <sync_dir>/<machine_id>.jsonl by `loci sync`.
@@ -264,7 +265,7 @@ CREATE TABLE supersessions (
 
 ### Type-Specific Metadata
 
-Stored in the `metadata` JSON column. Free-form: neither the schema nor the application validates it, so the shapes below are conventions for agents, not enforced types. Two keys are set by the system itself: `summary: true` on compaction summaries and `promoted_from: "episodic"` on promoted semantic memories.
+Stored in the `metadata` JSON column. Free-form: the schema does not validate it, and apart from the four conventional keys `source`, `event_at`, `tags` and `aliases` (validated by the MCP store handler, see `store_memory`), the shapes below are conventions for agents, not enforced types. `name`, `aliases` and `tags` feed the alias/tag index. Two keys are set by the system itself: `summary: true` on compaction summaries and `promoted_from: "episodic"` on promoted semantic memories.
 
 **Episodic:**
 ```json
@@ -309,7 +310,7 @@ Stored in the `metadata` JSON column. Free-form: neither the schema nor the appl
 
 ## MCP Tools
 
-Six tools, defined in `src/tools/` (parameter structs) and registered in `src/tools/mod.rs`. Enums are passed as strings. Errors are returned as tool errors with a message. The tools do not declare MCP tool annotations (`readOnlyHint` etc.).
+Seven tools, defined in `src/tools/` (parameter structs) and registered in `src/tools/mod.rs`. Enums are passed as strings. Errors are returned as tool errors with a message. The tools do not declare MCP tool annotations (`readOnlyHint` etc.).
 
 ### `store_memory`
 
@@ -324,6 +325,10 @@ Store a new memory or update an existing one.
 | `confidence` | float | no | 1.0 | Initial confidence, 0.0–1.0 |
 | `metadata` | object | no | none | Type-specific structured data (see above) |
 | `supersedes` | string | no | — | ID of an active memory this replaces. Old memory's `superseded_by` is set. Bypasses dedup; fails if the target is already superseded or forgotten. |
+
+**Metadata conventions.** Four optional `metadata` keys have a defined meaning: `source` (a locator: file path, URL, ticket or commit; never fetched), `event_at` (ISO 8601: when the thing happened, as opposed to `created_at`, when it was stored), `tags` and `aliases` (arrays of strings). They are set at creation and replicate in `memory.put` like any metadata, with no new op; to change one, supersede the memory. The MCP store handler validates them where they are authored: `source` is a string of at most 512 characters that must not look like a credential (URL userinfo with a password, `password=`/`token=`-style pairs, auth headers, private keys, well-known token prefixes); `event_at` parses as ISO 8601 (a date, or a date-time with minutes or seconds and `Z`, `±HH:MM` or no offset, taken as UTC; zero-padded fields, four-digit year); `tags` and `aliases` are arrays of strings. Import and remote apply do not validate, so older or odd shapes still replicate; a value that doesn't parse is simply not used.
+
+**Embedding model availability.** The MCP server loads the model on first use, not at startup. Without the model files it still starts: lexical recall, hydration, inspect, stats, forget and relations work, while store and hybrid recall fail with "model unavailable" until `loci model download` has run (no restart needed). `loci search --mode lexical` likewise needs no model.
 
 **Write path behavior** (embedding first, then one transaction):
 1. Embed content using local ONNX model
@@ -372,6 +377,8 @@ Search and retrieve memories using hybrid search.
 | `include_superseded` | boolean | no | false | Also return superseded memories (history); query mode only. Forgotten memories are never returned by a query. |
 | `expand_relations` | boolean | no | false | Also return entities one relation away from the top results; query mode only. See step 5 below. |
 | `track_access` | boolean | no | true | Update access stats of returned memories (recall step 7 below). `false` makes the read change no row, in either mode. |
+| `mode` | string | no | `hybrid` | `hybrid` (vector + keyword) or `lexical` (keyword/BM25 only, no query embedding: for identifiers, paths and numbers, and usable without the embedding model). Query mode only. A hybrid request never falls back to lexical; without the model it fails with "model unavailable". |
+| `created_after`, `created_before`, `event_after`, `event_before`, `source`, `tags`, `aliases` | | no | — | Date and metadata filters, as for `list_memories` (query mode). |
 | `explain` | boolean | no | false | Ranking diagnostics and cut reasons (query mode; see below). Implies `track_access: false` in both modes. |
 
 `retrieval.preload_token_budget` exists in the config but is not read by any code; summary mode uses the same `token_budget` as full mode.
@@ -379,15 +386,16 @@ Search and retrieve memories using hybrid search.
 **Read path behavior:**
 1. If `ids` provided: direct lookup, skip search, return full content in input order (hydration mode). Unknown IDs are omitted; `score` is 1.0. The requested memories are returned whatever their state or scope (a superseded or forgotten memory carries `superseded_by`, see below), and `type`, `scope`, `max_results`, `token_budget`, `min_confidence`, `include_superseded` and `expand_relations` are ignored.
 2. If `query` provided: run hybrid search
-   a. Vector search: embed query, KNN against `memories_vec` (top `max(3 × max_results, retrieval.candidate_limit)`, default limit 50, capped at 4096, sqlite-vec's KNN limit; `candidate_limit` must be in [1, 4096])
+   a. Vector search (hybrid only; `mode: lexical` skips it and never embeds): embed query, KNN against `memories_vec` (top `max(3 × max_results, retrieval.candidate_limit)`, default limit 50, capped at 4096, sqlite-vec's KNN limit; `candidate_limit` must be in [1, 4096])
    b. Keyword search: BM25 against `memories_fts` (same candidate limit; each query word is quoted, so words are ANDed)
-   c. Merge with Reciprocal Rank Fusion: `score(d) = Σ 1/(k + rank)` where k = `retrieval.rrf_k` (60) and rank starts at 0
-3. Post-merge filters: exclude forgotten, and superseded unless `include_superseded` is true; apply scope visibility (global, or group-scoped with `source_group = group`), apply the `scope` and `type` filters, apply `min_confidence` to effective confidence (computed once per row, before this recall's access tracking touches anything). Filtering happens after the candidate cap, so fewer than `max_results` may come back; the candidate limit keeps ineligible hits from crowding out eligible ones. `total_matched` counts the candidates left after filtering, plus expanded neighbours.
+   b2. Alias/tag search: BM25 against `memory_terms` (entity names, aliases, tags), same candidate limit; any query word may match (words are ORed, since an alias is usually one word of a longer query); in both modes
+   c. Merge with Reciprocal Rank Fusion over all channels: `score(d) = Σ 1/(k + rank)` where k = `retrieval.rrf_k` (60) and rank starts at 0
+3. Post-merge filters: exclude forgotten, and superseded unless `include_superseded` is true; apply the date and metadata filters (see `list_memories`); apply scope visibility (global, or group-scoped with `source_group = group`), apply the `scope` and `type` filters, apply `min_confidence` to effective confidence (computed once per row, before this recall's access tracking touches anything). Filtering happens after the candidate cap, so fewer than `max_results` may come back; the candidate limit keeps ineligible hits from crowding out eligible ones. `total_matched` counts the candidates left after filtering, plus expanded neighbours.
 4. Rank: `score = rrf × (1 − w + w × effective_confidence)` with `w = retrieval.confidence_weight` (default 0.5, must be in [0, 1]; 0 is pure RRF). Sort by score descending, then newer `created_at`, then `id`, so the order is deterministic. Ranking happens before both `max_results` and the token budget are applied. With `include_superseded`, history rows are ranked the same way as current ones, so an old version can outrank its successor.
 5. Relation expansion (only with `expand_relations`): the top 3 ranked results (seeds) expand one hop along `entity_relations` in both directions. Each seed fetches at most 10 neighbours, newest relation first. The limit is in SQL, applied after the lifecycle (active only), visibility, `type` and `scope` filters, so a hub with many edges returns at most 10 rows and hidden memories never take a slot. `min_confidence` is applied to those rows afterwards (it needs the decay clock), so faint neighbours can take slots and a seed may yield fewer than 10. Superseded memories are never expanded to, even with `include_superseded` (history seeds still expand). A neighbour scores `seed score × 0.5`; reached from several seeds or edges, it keeps its best score and that path's provenance (the higher-ranked seed, then the newer edge, on ties). A memory that is already a direct result stays one, and self-edges are skipped. Expanded results carry `via: { id, predicate, direction }`: the seed's ID, the relation's predicate, and `outgoing` (seed → result) or `incoming` (result → seed). Seeds and neighbours are merged and re-sorted before packing, so neighbours count toward `max_results` and the budget. With no relations, the output is identical to `expand_relations: false`.
 6. Pack: build each result in its final form (full or summary, with relation previews, `via` and history fields attached), estimate its tokens as serialized JSON bytes / 4 (rounded up), and include results in rank order until the next one would exceed the budget or `max_results` is reached. The first result is always included: if it alone exceeds the budget, its `content` (or summary `preview`) is cut on a character boundary until it fits, or to empty if even that does not fit (a zero budget), and it is marked `truncated: true`. `token_estimate` is the sum of these estimates. *Changed in 0.5.0:* the budget used to count only `content length / 4` of full content and let an oversized first result through whole; summary mode was budgeted on full content too. This is a deliberate fix.
 7. Unless `track_access` is false or `explain` is set: update `access_count` and `last_accessed` for returned memories (both modes, including `summary_only`, and history rows returned with `include_superseded`). This restarts their decay clock; stored confidence is not changed by recall. It runs after the response is built, so a recall that fails touches nothing.
-8. If `summary_only`: results are a compact index (id, type, `preview` = about the first 80 bytes (cut on a character boundary) plus `...` if cut, score, and `via`/history fields when present), packed as in step 6. Hydration by `ids` converts its results the same way. Its `token_estimate` (full or summary) uses the same serialized estimate, but no budget is applied.
+8. If `summary_only`: results are a compact index (id, type, `preview` = about the first 80 bytes (cut on a character boundary) plus `...` if cut, score, `state`, `created_at`, `source` when set, and `via`/history fields when present), packed as in step 6. Hydration by `ids` converts its results the same way. Its `token_estimate` (full or summary) uses the same serialized estimate, but no budget is applied.
 9. Entity results (full mode, query or `ids`) carry `relations`: outbound relation previews. Previews only show targets that are active and visible to the caller's group (global, or group-scoped in that group). They are capped at `retrieval.relation_preview_limit` (default 10), newest relation first, and are not filtered by `min_confidence`, because they are pointers rather than results. `ids` hydration returns the requested memories whatever their state; only their previews are filtered.
 
 **Response (full):**
@@ -397,6 +405,8 @@ Search and retrieve memories using hybrid search.
     {
       "id": "01953a2b-...",
       "type": "semantic",
+      "state": "active",
+      "source": "notes/preferences.md",
       "content": "User prefers Rust over Go for systems programming",
       "confidence": 0.95,
       "effective_confidence": 0.91,
@@ -410,7 +420,7 @@ Search and retrieve memories using hybrid search.
 }
 ```
 
-`confidence` is the stored base value, `effective_confidence` the decayed value (also present in hydration). `metadata` is omitted when absent.
+Every result (full and summary, query and hydration) carries `state`: `active`, `superseded` or `forgotten` (the last only in hydration by ID, which deliberately returns such rows). *Active* means not replaced or forgotten in Loci, not verified true. Results also carry `created_at`, and `source` when the memory's `metadata.source` is a string. `confidence` is the stored base value, `effective_confidence` the decayed value (also present in hydration). `metadata` is omitted when absent.
 
 A superseded result (with `include_superseded`, or hydrated by ID) adds `superseded_by`, the stored ID of its replacement, and `successor_status`, the replacement's current state on this machine: `active`, `superseded` (follow the chain by hydrating it), `forgotten`, or `missing` (hard-deleted, not yet synced here, or group-scoped in another group, so not visible to the caller). The pointer is kept even when the replacement is gone, so a historical row never looks current. A forgotten memory hydrated by ID shows `superseded_by: "forgotten"` and no `successor_status`. Both fields are omitted for active memories and appear in summary mode too. Expanded results add `via` (see step 5), and an oversized first result adds `truncated: true` (step 6); both are omitted otherwise. Computing `successor_status` reads only the successor's state; it does not count as an access. After a fork, `superseded_by` names the winning successor; the other successor stays active and is returned as an ordinary result. Entity results add `relations: [{ "predicate": "...", "object": { "id": "...", "type": "entity", "preview": "<about the first 100 bytes>" } }]` when there is at least one visible relation.
 
@@ -430,7 +440,7 @@ A superseded result (with `include_superseded`, or hydrated by ID) adds `superse
 }
 ```
 
-**Explain (`explain: true`, query mode).** Each result gets `explain: { vector_rank, vector_distance, fts_rank, rrf, effective_confidence, score }`: 1-based positions in each channel's raw candidate list, which counts every candidate the channel returned, including hidden ones (omitted if the channel did not return it; expanded neighbours have no ranks or `rrf`). The response gets `explain: { excluded, hidden_candidates }`. `excluded` lists candidates that were not returned, by ID with a reason: `forgotten`, `superseded`, `scope_filter`, `type_filter`, `min_confidence` (in candidate order: RRF descending, then ID), then `max_results` or `token_budget` (in rank order; packing stops at the first that doesn't fit). Its size is bounded by the candidates: at most 2 × max(3 × max_results, retrieval.candidate_limit) + 30 expanded neighbours (130 at the defaults). Only candidates visible to the caller's group are named; the rest are counted in `hidden_candidates`. Explain never includes content and is not counted in the token budget, so it explains the same cut a normal read makes. It is local only: nothing is logged or replicated. `loci search --explain` prints the same.
+**Explain (`explain: true`, query mode).** Each result gets `explain: { vector_rank, vector_distance, fts_rank, term_rank, rrf, effective_confidence, score }`: 1-based positions in each channel's raw candidate list, which counts every candidate the channel returned, including hidden ones (omitted if the channel did not return it; expanded neighbours have no ranks or `rrf`). The response gets `explain: { excluded, hidden_candidates }`. `excluded` lists candidates that were not returned, by ID with a reason: `forgotten`, `superseded`, `scope_filter`, `type_filter`, `date_filter`, `metadata_filter`, `min_confidence` (in candidate order: RRF descending, then ID), then `max_results` or `token_budget` (in rank order; packing stops at the first that doesn't fit). Its size is bounded by the candidates: at most 2 × max(3 × max_results, retrieval.candidate_limit) + 30 expanded neighbours (130 at the defaults). Only candidates visible to the caller's group are named; the rest are counted in `hidden_candidates`. Explain never includes content and is not counted in the token budget, so it explains the same cut a normal read makes. It is local only: nothing is logged or replicated. `loci search --explain` prints the same.
 
 **Progressive disclosure workflow (taught to agent via CLAUDE.md):**
 1. `recall_memory(query: "...", summary_only: true, max_results: 10)` → scan index
@@ -438,6 +448,25 @@ A superseded result (with `include_superseded`, or hydrated by ID) adds `superse
 3. `recall_memory(ids: ["id1", "id2"])` → hydrate full content for selected memories
 
 ---
+
+### `list_memories`
+
+Browse memories deterministically, without a query and without the embedding model.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `group` | string | no | `storage.default_group` | Caller's group: group-scoped memories of other groups are never listed, even when nothing else matches |
+| `type` | enum | no | — | Memory type |
+| `scope` | enum | no | — | `global` or `group` |
+| `state` | string | no | `active` | `active`, `superseded`, `forgotten` or `any` |
+| `created_after` / `created_before` | string | no | — | ISO 8601; after is inclusive, before exclusive; compared on the derived UTC key, so offsets don't matter. The agent resolves phrases like "last week" into dates. |
+| `event_after` / `event_before` | string | no | — | Same, on `metadata.event_at`; memories without a parseable `event_at` don't match |
+| `source` | string | no | — | Exact `metadata.source` |
+| `tags` / `aliases` | string[] | no | — | Matches if `metadata.tags` / `metadata.aliases` (an array) contains any of them |
+| `limit` | integer | no | 20 | Page size, clamped to 1–100 |
+| `cursor` | string | no | — | `next_cursor` from the previous page |
+
+Ordered by creation time (the derived UTC key) descending, then ID descending, with keyset pagination: the cursor encodes the last row's `(created_utc, id)` and a fingerprint of the filters, and a cursor reused with different filters is rejected. Keyset paging never drifts like an offset would, but it is not a frozen snapshot: a row inserted later that sorts after the cursor (for example a backdated import) appears on a later page; rows sorting before it don't. There are no duplicates or skips. Listing does not count as an access. Ordering and paging use the `created_utc` index; the `source`, `tags`, `aliases` and `event_*` filters are evaluated per row (JSON functions), which is fine at personal scale. Response: `{ "items": [{ id, type, state, scope, preview, created_at, source?, event_at?, superseded_by? }], "next_cursor"? }`. `loci list` is the CLI equivalent.
 
 ### `forget_memory`
 
@@ -821,6 +850,9 @@ loci cleanup                   # Delete low-confidence stale memories
 
 loci sync [<dir>]              # Replicate through a shared directory (default: [sync] dir)
 loci doctor                    # Schema version, model match, row counts, integrity check
+loci doctor --rebuild-index    # Rebuild the alias/tag index first (repair only)
+loci list [filters]            # Browse newest first: --type --scope --state --created-after/-before
+                               #   --event-after/-before --source --tag --alias --limit --cursor --json
 loci re-embed                  # Re-embed active memories with the configured model
 loci eval <fixture>...         # Replay evaluation fixtures; report retrieval quality
                                #   --real-model: ONNX instead of the hashing embedder
@@ -878,10 +910,12 @@ loci/
 │   ├── lib.rs                     # Library crate root
 │   ├── server.rs                  # MCP server setup, transports (stdio, Streamable HTTP)
 │   ├── config.rs                  # Config loading (toml file + env vars)
+│   ├── clock.rs                   # Clock and ID seam (pinned by loci eval)
+│   ├── eval.rs                    # loci eval: fixtures, metrics, reports
 │   ├── db/
 │   │   ├── mod.rs                 # DB init (WAL, busy_timeout, secure_delete), sqlite-vec, health check
 │   │   ├── schema.rs              # SQL schema definitions (v1)
-│   │   └── migrations.rs          # Schema versioning (v2–v5)
+│   │   └── migrations.rs          # Schema versioning (v2–v6)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API surface, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope, EntityRelation
@@ -891,6 +925,10 @@ loci/
 │   │   ├── relations.rs           # Entity relationship CRUD
 │   │   ├── stats.rs               # memory_stats
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
+│   │   ├── metadata.rs            # source/event_at/tags/aliases conventions and validation
+│   │   ├── filters.rs             # Date and metadata filters (list and recall)
+│   │   ├── list.rs                # list_memories: keyset-paginated browsing
+│   │   ├── terms.rs               # Alias/tag FTS index (memory_terms)
 │   │   └── maintenance.rs         # Compaction, promotion, cleanup
 │   ├── embedding/
 │   │   ├── mod.rs                 # Trait definition, provider dispatch
@@ -910,10 +948,14 @@ loci/
 │   │   ├── forget_memory.rs
 │   │   ├── memory_stats.rs
 │   │   ├── memory_inspect.rs
-│   │   └── store_relation.rs
+│   │   ├── store_relation.rs
+│   │   ├── list_memories.rs
+│   │   └── filter_params.rs       # Date/metadata filters shared by recall and list
 │   └── cli/
 │       ├── mod.rs                 # Model download
 │       ├── search.rs              # Terminal search command
+│       ├── list.rs                # loci list
+│       ├── eval.rs                # loci eval
 │       ├── stats.rs               # Stats display
 │       ├── inspect.rs             # Memory details
 │       ├── export.rs              # JSON export

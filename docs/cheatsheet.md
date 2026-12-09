@@ -49,7 +49,7 @@ Store a new memory or update an existing near-duplicate.
 | `type` | string | yes | | `episodic` `semantic` `procedural` `entity` |
 | `scope` | string | no | by type | `global` or `group` |
 | `group` | string | no | env/config | Project context |
-| `metadata` | object | no | `{}` | Arbitrary JSON |
+| `metadata` | object | no | `{}` | Arbitrary JSON. Conventions: `source` (locator, ≤512 chars, no secrets), `event_at` (ISO 8601), `tags`, `aliases` (string arrays); fixed at creation |
 | `supersedes` | string | no | | ID of memory this replaces |
 | `confidence` | float | no | 1.0 | 0.0–1.0 |
 
@@ -85,6 +85,7 @@ Search by query or hydrate by IDs.
 | `token_budget` | int | no | 4000 | Max estimated tokens of the serialized results; an oversized first result is cut and marked `truncated` |
 | `min_confidence` | float | no | 0.1 | Floor on effective confidence |
 | `track_access` | bool | no | true | `false`: a read that changes nothing |
+| `mode` | string | no | hybrid | `lexical`: keywords only, for IDs/paths/numbers; works without the model |
 | `explain` | bool | no | false | Ranks, scores and cut reasons; never touches access stats |
 | `include_superseded` | bool | no | false | Also return outdated (superseded) memories, with `superseded_by` and `successor_status` |
 | `expand_relations` | bool | no | false | Also return entities one relation away from the top 3 results, marked `via: {id, predicate, direction}` |
@@ -143,6 +144,18 @@ Returns: full content, metadata, confidence, access history, relations, and audi
 
 ---
 
+### list_memories
+
+Browse newest first, without a query or the embedding model.
+
+```json
+{ "type": "procedural", "tags": ["deploy"], "created_after": "2026-03-01", "limit": 20 }
+```
+
+Filters: `type`, `scope`, `state` (`active` default, `superseded`, `forgotten`, `any`), `created_after`/`created_before`, `event_after`/`event_before` (ISO 8601), `source`, `tags`, `aliases`. Pass `next_cursor` back as `cursor` with the same filters for the next page. The same date and metadata filters work on `recall_memory`.
+
+---
+
 ### store_relation
 
 Link two entity memories.
@@ -173,6 +186,9 @@ loci model download                 # Pre-download embedding model
 # Search
 loci search "rust async patterns"   # Hybrid search from terminal
 loci search "x" --explain           # ...with ranks, scores and why candidates were cut
+loci search --mode lexical E4096    # Keyword-only search; no embedding model needed
+loci list --tag deploy --limit 10   # Browse newest first; --cursor for the next page
+loci doctor --rebuild-index         # Repair the alias/tag index
 
 # Inspect
 loci stats                          # Global stats

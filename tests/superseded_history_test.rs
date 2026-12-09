@@ -110,6 +110,8 @@ fn params(ids: Option<Vec<String>>, summary: bool, flag: Option<bool>) -> Recall
         expand_relations: None,
         track_access: None,
         explain: None,
+        mode: None,
+        filters: Default::default(),
     }
 }
 

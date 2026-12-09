@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 use crate::config::LociConfig;
-use crate::memory::search::{RecallResponse, SearchFilter};
+use crate::memory::search::{RecallResponse, RetrievalMode, SearchFilter};
 
 /// Run an interactive search from the terminal. `explain` prints ranking diagnostics
 /// and cut reasons and never touches access stats; `track_access = false` alone makes
@@ -14,18 +14,22 @@ pub async fn search(
     query: &str,
     explain: bool,
     track_access: bool,
+    mode: RetrievalMode,
 ) -> Result<()> {
     let db_path = config.resolved_db_path();
     let conn = crate::db::open_database(&db_path)?;
 
-    // Create embedding provider
-    let provider = crate::embedding::create_provider(&config.embedding)?;
-    let embedding_provider: Arc<dyn crate::embedding::EmbeddingProvider> = Arc::from(provider);
-
-    // Embed the query
-    let query_text = query.to_string();
-    let ep = Arc::clone(&embedding_provider);
-    let query_embedding = tokio::task::spawn_blocking(move || ep.embed(&query_text)).await??;
+    // Only hybrid search needs the embedding model; lexical works without it.
+    let query_embedding = match mode {
+        RetrievalMode::Lexical => Vec::new(),
+        RetrievalMode::Hybrid => {
+            let provider: Arc<dyn crate::embedding::EmbeddingProvider> = Arc::new(
+                crate::embedding::LazyProvider::new(config.embedding.clone()),
+            );
+            let query_text = query.to_string();
+            tokio::task::spawn_blocking(move || provider.embed(&query_text)).await??
+        }
+    };
 
     let filter = SearchFilter {
         memory_type: None,
@@ -34,6 +38,7 @@ pub async fn search(
         min_confidence: 0.1,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     };
 
     let mut search_config = config.search_config(
@@ -42,6 +47,7 @@ pub async fn search(
     );
     search_config.track_access = track_access;
     search_config.explain = explain;
+    search_config.mode = mode;
 
     let response = crate::memory::search::recall_by_query(
         &conn,

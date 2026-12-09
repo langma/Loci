@@ -52,6 +52,7 @@ fn superseded_memory_excluded_from_search() {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     };
     let config = SearchConfig {
         max_results: 10,
@@ -63,6 +64,7 @@ fn superseded_memory_excluded_from_search() {
         candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
         track_access: true,
         explain: false,
+        mode: Default::default(),
     };
 
     let response = recall_by_query(&conn, &emb_a, "user prefers", &filter, &config).unwrap();

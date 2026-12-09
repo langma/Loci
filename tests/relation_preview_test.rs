@@ -40,6 +40,7 @@ fn filter(group: &str) -> SearchFilter {
         min_confidence: 0.0,
         include_superseded: false,
         expand_relations: false,
+        meta: Default::default(),
     }
 }
 
@@ -54,6 +55,7 @@ fn config() -> SearchConfig {
         candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
         track_access: true,
         explain: false,
+        mode: Default::default(),
     }
 }
 

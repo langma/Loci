@@ -5,12 +5,16 @@
 //! and lifecycle management ([`maintenance`]). Type definitions live in [`types`].
 
 pub mod decay;
+pub mod filters;
 pub mod forget;
+pub mod list;
 pub mod maintenance;
+pub mod metadata;
 pub mod relations;
 pub mod search;
 pub mod stats;
 pub mod store;
+pub mod terms;
 pub mod types;
 
 /// Convert an f32 embedding slice to raw bytes for sqlite-vec.

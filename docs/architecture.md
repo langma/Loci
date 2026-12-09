@@ -19,13 +19,14 @@ graph TB
         direction TB
         MCP["MCP Tool Interface<br/><i>rmcp · stdio · JSON-RPC</i>"]
 
-        subgraph Tools["6 MCP Tools"]
+        subgraph Tools["7 MCP Tools"]
             SM[store_memory]
             RM[recall_memory]
             FM[forget_memory]
             MS[memory_stats]
             MI[memory_inspect]
             SR[store_relation]
+            LM[list_memories]
         end
 
         subgraph Engine["Memory Engine"]
@@ -363,6 +364,7 @@ graph TB
         T4["memory_stats.rs"]
         T5["memory_inspect.rs"]
         T6["store_relation.rs"]
+        T7["list_memories.rs"]
     end
 
     subgraph CLI["cli/"]

@@ -4,7 +4,9 @@
 //! `JsonSchema` for MCP input validation). The [`LociTools`] struct holds shared
 //! state and exposes all tools via the `#[tool_router]` macro from `rmcp`.
 
+pub mod filter_params;
 pub mod forget_memory;
+pub mod list_memories;
 pub mod memory_inspect;
 pub mod memory_stats;
 pub mod recall_memory;
@@ -54,7 +56,7 @@ impl LociTools {
 
     /// Store a new memory in the cognitive memory system.
     #[tool(
-        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. If one of them is now outdated, store the new content again with `supersedes` set to its ID instead of keeping both."
+        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. If one of them is now outdated, store the new content again with `supersedes` set to its ID instead of keeping both. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory."
     )]
     pub async fn store_memory(
         &self,
@@ -75,6 +77,9 @@ impl LociTools {
 
         if params.content.is_empty() {
             return Err("content must not be empty".into());
+        }
+        if let Some(meta) = &params.metadata {
+            crate::memory::metadata::validate_caller_metadata(meta)?;
         }
 
         let group = params
@@ -144,7 +149,7 @@ impl LociTools {
 
     /// Search and retrieve memories using natural language queries.
     #[tool(
-        description = "Search memories by natural language query. Returns ranked results using hybrid vector + keyword search. Provide 'query' for search or 'ids' for direct hydration. A query returns only current memories unless include_superseded is set, and can add related entities with expand_relations; hydration by ids returns any existing memory, whatever its state."
+        description = "Search memories by natural language query. Returns ranked results using hybrid vector + keyword search. Provide 'query' for search or 'ids' for direct hydration. A query returns only current memories unless include_superseded is set, and can add related entities with expand_relations; mode \"lexical\" searches keywords only (identifiers, paths, numbers) and works without the embedding model. Each result has `state` (active, superseded or forgotten: active means not replaced or forgotten in Loci, not verified true), `created_at`, and `source` when the memory has one; hydration by ids returns any existing memory, whatever its state."
     )]
     pub async fn recall_memory(
         &self,
@@ -161,6 +166,14 @@ impl LociTools {
             .unwrap_or(&self.config.storage.default_group)
             .to_string();
         let summary_only = params.summary_only.unwrap_or(false);
+        // Parsed up front so an invalid value is rejected in either mode (it only
+        // affects queries).
+        let mode = params
+            .mode
+            .as_deref()
+            .map(str::parse::<crate::memory::search::RetrievalMode>)
+            .transpose()?
+            .unwrap_or_default();
         let track_access = params.track_access.unwrap_or(true);
         let explain = params.explain.unwrap_or(false);
 
@@ -193,16 +206,19 @@ impl LociTools {
 
         // Query search mode
         let query = params.query.unwrap(); // safe: validated above
-        tracing::info!(query = %query, "recall_memory: hybrid search");
+        tracing::info!(query = %query, ?mode, "recall_memory: search");
 
-        // Embed the query
-        let embedding_provider = Arc::clone(&self.embedding);
-        let query_for_embed = query.clone();
-        let query_embedding =
+        // Embed the query (hybrid only: lexical never needs the model)
+        let query_embedding = if mode == crate::memory::search::RetrievalMode::Lexical {
+            Vec::new()
+        } else {
+            let embedding_provider = Arc::clone(&self.embedding);
+            let query_for_embed = query.clone();
             tokio::task::spawn_blocking(move || embedding_provider.embed(&query_for_embed))
                 .await
                 .map_err(|e| format!("embedding task failed: {e}"))?
-                .map_err(|e| format!("embedding failed: {e}"))?;
+                .map_err(|e| format!("embedding failed: {e}"))?
+        };
 
         // Parse optional filters
         let memory_type = params
@@ -235,11 +251,13 @@ impl LociTools {
             min_confidence,
             include_superseded: params.include_superseded.unwrap_or(false),
             expand_relations: params.expand_relations.unwrap_or(false),
+            meta: params.filters.to_filter()?,
         };
 
         let mut search_config = self.config.search_config(max_results, token_budget);
         search_config.track_access = track_access;
         search_config.explain = explain;
+        search_config.mode = mode;
 
         // Run hybrid search. Summary mode packs the summaries themselves into the
         // budget, so it is a separate call rather than a conversion afterwards.
@@ -328,6 +346,54 @@ impl LociTools {
         );
 
         serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
+    }
+
+    /// Browse memories deterministically, newest first, with keyset pagination.
+    #[tool(
+        description = "List memories newest first (by creation time, then ID), one page at a time, without a query and without the embedding model. Filters: type, scope, state, created_after/created_before, event_after/event_before (ISO 8601; resolve phrases like 'last week' to dates yourself), source, tags, aliases. Returns items (id, type, state, scope, preview, created_at, source, event_at, superseded_by) and next_cursor. Listing does not count as access."
+    )]
+    pub async fn list_memories(
+        &self,
+        Parameters(params): Parameters<list_memories::ListMemoriesParams>,
+    ) -> Result<String, String> {
+        let filter = crate::memory::list::ListFilter {
+            group: params
+                .group
+                .clone()
+                .unwrap_or_else(|| self.config.storage.default_group.clone()),
+            memory_type: params
+                .r#type
+                .as_deref()
+                .map(|t| t.parse::<MemoryType>())
+                .transpose()?,
+            scope: params
+                .scope
+                .as_deref()
+                .map(|s| s.parse::<Scope>())
+                .transpose()?,
+            state: params
+                .state
+                .as_deref()
+                .map(str::parse)
+                .transpose()?
+                .unwrap_or_default(),
+            meta: params.filters.to_filter()?,
+        };
+        let limit = params
+            .limit
+            .unwrap_or(crate::memory::list::DEFAULT_LIST_LIMIT);
+        let cursor = params.cursor;
+        let db = Arc::clone(&self.db);
+        let page = tokio::task::spawn_blocking(move || {
+            let conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            crate::memory::list::list_memories(&conn, &filter, limit, cursor.as_deref())
+        })
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
+        .map_err(|e| format!("list failed: {e}"))?;
+        serde_json::to_string(&page).map_err(|e| format!("serialization failed: {e}"))
     }
 
     /// Get statistics about the memory store.
