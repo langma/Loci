@@ -311,9 +311,20 @@ Loci uses the `rmcp` crate (3.x) for the MCP server, over stdio (JSON-RPC over s
 
 ---
 
+## Push: Context From Client Hooks
+
+Pull (the MCP tools) depends on the model deciding to look; push doesn't. Client hooks call `loci hook <event>` (`src/cli/hook.rs`, logic in `src/memory/push.rs`), which reads the hook JSON and prints what to inject:
+
+- `session-start`: the working-set block (pins, then top facts and procedures); with `--guide`, the server instructions too.
+- `prompt`: up to 5 memories relevant to the prompt, as pointers (`[type, date] preview (id)`), above `push.min_similarity` (0.4), never twice per session, nothing for short or bare-assent prompts.
+- `subagent-start`: both, with novelty of its own.
+- `stop`: once per new tool failure since the last store, a request to record a procedural lesson.
+
+Pushing never touches access stats or emits ops. `push_log` (schema v8, local, never replicated) records what was pushed; hydrating a pushed memory marks a follow-up, and `loci hook stats` reports the rate. Errors never reach the client: the hook prints nothing and exits 0. Supported adapters for Claude Code, opencode and pi live in `examples/`.
+
 ## Configuration
 
-TOML config at `~/.loci/config.toml` with five sections:
+TOML config at `~/.loci/config.toml` with seven sections:
 
 | Section | Controls |
 |---------|----------|
@@ -322,6 +333,8 @@ TOML config at `~/.loci/config.toml` with five sections:
 | `[embedding]` | Model provider, cache directory |
 | `[retrieval]` | Max results, token budget, RRF k, dedup threshold, confidence weight, candidate limit, relevance floor |
 | `[maintenance]` | Decay half-lives, compaction/promotion/cleanup thresholds |
+| `[sync]` | Sync directory, machine ID override |
+| `[push]` | What `loci hook` pushes: per-prompt results and budget, session-start budget, minimum prompt words, relevance floor |
 
 Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`.
 

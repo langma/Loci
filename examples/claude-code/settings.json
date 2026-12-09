@@ -1,0 +1,17 @@
+{
+  "autoMemoryEnabled": false,
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "loci hook session-start", "timeout": 15 } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "loci hook prompt", "timeout": 15 } ] }
+    ],
+    "SubagentStart": [
+      { "hooks": [ { "type": "command", "command": "loci hook subagent-start", "timeout": 15 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "loci hook stop", "timeout": 15 } ] }
+    ]
+  }
+}

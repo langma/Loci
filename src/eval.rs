@@ -165,6 +165,16 @@ pub struct Metrics {
     pub correct_state_rate: f64,
     /// Unanswerable queries that returned anything, over unanswerable queries.
     pub false_positive_rate: f64,
+    /// Push, per answerable query: expected current keys pushed / expected current keys
+    /// (pushes never include superseded memories), averaged.
+    #[serde(default)]
+    pub push_recall: f64,
+    /// Push: pushed keys that were expected, over all keys pushed for answerable queries.
+    #[serde(default)]
+    pub push_precision: f64,
+    /// Push: unanswerable queries that pushed anything, over unanswerable queries.
+    #[serde(default)]
+    pub push_false_positive_rate: f64,
     /// Sum of `token_estimate` over all queries.
     pub tokens_returned: usize,
 }
@@ -190,6 +200,10 @@ pub struct QueryReport {
     pub expected: Vec<ExpectedReport>,
     /// Keys returned, in rank order (`?` for memories the fixture did not name).
     pub ranked_keys: Vec<String>,
+    /// Keys a `loci hook prompt` push would inject for this query, as a prompt in a
+    /// fresh session (`?` for unnamed memories).
+    #[serde(default)]
+    pub pushed_keys: Vec<String>,
 }
 
 /// One expected key's outcome.
@@ -439,6 +453,20 @@ pub fn run_fixture(
                     .iter()
                     .map(|x| by_id.get(x.id.as_str()).unwrap_or(&"?").to_string())
                     .collect();
+                let push = crate::memory::push::prompt_push(
+                    conn,
+                    &embedding,
+                    query,
+                    "eval",
+                    &filter.group,
+                    &SearchConfig::default(),
+                    &crate::memory::push::PushConfig::default(),
+                )?;
+                let pushed_keys = push
+                    .ids
+                    .iter()
+                    .map(|id| by_id.get(id.as_str()).unwrap_or(&"?").to_string())
+                    .collect();
                 let expected = expect
                     .iter()
                     .map(|e| {
@@ -465,6 +493,7 @@ pub fn run_fixture(
                     tokens: r.token_estimate,
                     expected,
                     ranked_keys,
+                    pushed_keys,
                 });
             }
         }
@@ -554,6 +583,35 @@ fn metrics(queries: &[QueryReport]) -> Metrics {
         .filter(|e| e.state == Some(e.expected_state))
         .count();
     let fp = unanswerable.iter().filter(|q| q.returned > 0).count();
+    let current = |q: &QueryReport| -> Vec<String> {
+        q.expected
+            .iter()
+            .filter(|e| e.expected_state == ExpectedState::Current)
+            .map(|e| e.key.clone())
+            .collect()
+    };
+    let push_recall = mean(
+        answerable
+            .iter()
+            .filter(|q| !current(q).is_empty())
+            .map(|q| {
+                let want = current(q);
+                let hit = want.iter().filter(|k| q.pushed_keys.contains(k)).count();
+                hit as f64 / want.len() as f64
+            })
+            .collect(),
+    );
+    let (pushed, relevant) = answerable.iter().fold((0usize, 0usize), |(p, r), q| {
+        let want: Vec<String> = q.expected.iter().map(|e| e.key.clone()).collect();
+        (
+            p + q.pushed_keys.len(),
+            r + q.pushed_keys.iter().filter(|k| want.contains(k)).count(),
+        )
+    });
+    let push_fp = unanswerable
+        .iter()
+        .filter(|q| !q.pushed_keys.is_empty())
+        .count();
     Metrics {
         answerable_queries: answerable.len(),
         unanswerable_queries: unanswerable.len(),
@@ -570,6 +628,17 @@ fn metrics(queries: &[QueryReport]) -> Metrics {
             fp as f64 / unanswerable.len() as f64
         },
         tokens_returned: queries.iter().map(|q| q.tokens).sum(),
+        push_recall,
+        push_precision: if pushed == 0 {
+            0.0
+        } else {
+            relevant as f64 / pushed as f64
+        },
+        push_false_positive_rate: if unanswerable.is_empty() {
+            0.0
+        } else {
+            push_fp as f64 / unanswerable.len() as f64
+        },
     }
 }
 
@@ -608,6 +677,11 @@ pub fn format_report(r: &Report) -> String {
         m.tokens_returned,
         r.latency_ms.p50,
         r.latency_ms.p95
+    );
+    let _ = writeln!(
+        out,
+        "  push (as a prompt hook): recall {:.3}   precision {:.3}   false positives {:.3}",
+        m.push_recall, m.push_precision, m.push_false_positive_rate
     );
     for q in &r.queries {
         let marks: Vec<String> = q

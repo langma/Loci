@@ -213,7 +213,9 @@ loci search "x" --min-similarity 0  # No relevance floor: always return the near
 loci list --tag deploy --limit 10   # Browse newest first; --cursor for the next page
 loci doctor --rebuild-index         # Repair the alias/tag index
 loci relation rm <id>               # Delete a relation (replicates)
-loci context --budget 1500          # Pins, then top facts/procedures (session-start hook)
+loci context --budget 1500          # Pins, then top facts/procedures
+echo '{"session_id":"s","prompt":"how do we deploy staging"}' | loci hook prompt   # What a prompt hook would push
+loci hook stats                     # Follow-up rate (usage proxy): pushed vs later opened
 loci pin add <id>                   # Pin a memory locally (rm, ls)
 
 # Inspect

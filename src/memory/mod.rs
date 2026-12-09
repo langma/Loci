@@ -12,6 +12,7 @@ pub mod forget;
 pub mod list;
 pub mod maintenance;
 pub mod metadata;
+pub mod push;
 pub mod relations;
 pub mod search;
 pub mod stats;

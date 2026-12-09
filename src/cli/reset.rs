@@ -9,7 +9,9 @@ use crate::config::LociConfig;
 pub fn reset(config: &LociConfig) -> Result<()> {
     let db_path = config.resolved_db_path();
 
-    println!("WARNING: This will permanently delete ALL memories, relations, pins and audit logs.");
+    println!(
+        "WARNING: This will permanently delete ALL memories, relations, pins, push history and audit logs."
+    );
     println!("Database: {}", db_path.display());
     print!("\nType YES to confirm: ");
     std::io::stdout().flush()?;
@@ -30,7 +32,9 @@ pub fn reset(config: &LociConfig) -> Result<()> {
          DELETE FROM memories_fts;
          DELETE FROM memories_vec;
          DELETE FROM memories;
-         DELETE FROM pins;",
+         DELETE FROM pins;
+         DELETE FROM push_log;
+         DELETE FROM hook_state;",
     )?;
     // Keep deleted content out of the replication log (and, on the next `loci sync`,
     // out of this machine's sync file).

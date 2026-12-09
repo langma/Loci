@@ -25,6 +25,49 @@ pub struct LociConfig {
     pub maintenance: MaintenanceConfig,
     /// Multi-machine replication settings (`loci sync`).
     pub sync: SyncConfig,
+    /// Context pushed by client hooks (`loci hook`).
+    pub push: PushSettings,
+}
+
+/// `[push]`: what `loci hook` injects. See [`crate::memory::push`].
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct PushSettings {
+    /// Memories pushed per prompt, at most (default 5).
+    pub max_results: usize,
+    /// Estimated tokens per prompt push (default 600).
+    pub token_budget: usize,
+    /// Estimated tokens for the session-start block (default 1500).
+    pub session_budget: usize,
+    /// Prompts with fewer words push nothing (default 3).
+    pub min_words: usize,
+    /// Relevance floor for pushed memories, `[0, 1]` (default 0.4).
+    pub min_similarity: f64,
+}
+
+impl Default for PushSettings {
+    fn default() -> Self {
+        let d = crate::memory::push::PushConfig::default();
+        Self {
+            max_results: d.max_results,
+            token_budget: d.token_budget,
+            session_budget: d.session_budget,
+            min_words: d.min_words,
+            min_similarity: d.min_similarity,
+        }
+    }
+}
+
+impl PushSettings {
+    pub fn config(&self) -> crate::memory::push::PushConfig {
+        crate::memory::push::PushConfig {
+            max_results: self.max_results,
+            token_budget: self.token_budget,
+            session_budget: self.session_budget,
+            min_words: self.min_words,
+            min_similarity: self.min_similarity,
+        }
+    }
 }
 
 /// Replication settings. Both fields are optional.
@@ -278,6 +321,16 @@ impl LociConfig {
                 "invalid config: retrieval.min_similarity must be a number in [0, 1] (got {m})"
             );
         }
+        let p = self.push.min_similarity;
+        if !(p.is_finite() && (0.0..=1.0).contains(&p)) {
+            anyhow::bail!("invalid config: push.min_similarity must be in [0, 1] (got {p})");
+        }
+        if !(1..=20).contains(&self.push.max_results) {
+            anyhow::bail!(
+                "invalid config: push.max_results must be in [1, 20] (got {})",
+                self.push.max_results
+            );
+        }
         let max = crate::memory::search::MAX_CANDIDATE_LIMIT;
         let n = self.retrieval.candidate_limit;
         if !(1..=max).contains(&n) {
@@ -319,6 +372,7 @@ impl LociConfig {
             explain: false,
             mode: Default::default(),
             min_similarity: self.retrieval.min_similarity,
+            any_word: false,
         }
     }
 

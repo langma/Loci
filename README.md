@@ -86,37 +86,25 @@ loci model download
 
 ## Quickstart
 
-### 1. Connect to Claude Code
+Loci supports **Claude Code**, **opencode** and **pi**. Each gets memory two ways, and both are recommended:
+
+- **Pull:** the MCP tools, plus a workflow guide in the server instructions (no CLAUDE.md snippet or skill needed).
+- **Push:** client hooks call `loci hook`, which injects relevant memories (short pointers, above a relevance floor, never twice in a session) so the model sees what it didn't think to ask for.
+
+Claude Code, in two steps:
 
 ```bash
-claude mcp add loci -- loci serve
+claude mcp add --scope user loci -- loci serve      # pull, in every project
 ```
 
-Or add manually to your `.mcp.json` (project or global `~/.claude/.mcp.json`):
+Then merge [`examples/claude-code/settings.json`](examples/claude-code/settings.json) into `~/.claude/settings.json` (push: session start, each prompt, subagents, and a lesson nudge after tool failures).
 
-```json
-{
-  "mcpServers": {
-    "loci": {
-      "command": "loci",
-      "args": ["serve"],
-      "env": {
-        "LOCI_GROUP": "${workspaceFolder}"
-      }
-    }
-  }
-}
-```
-
-### 2. That's it: no CLAUDE.md snippet or skill needed
-
-The server sends agents a workflow guide when they connect (the MCP `instructions` field): when to recall, what to store as which type, how to supersede outdated facts, and what an empty result means. Each tool's description covers its parameters. You can still add project rules of your own, and a `SessionStart` hook running `loci context` preloads pinned and top memories (see [getting started](docs/getting-started.md#4-agent-instructions)).
-
-### 3. Verify
+For opencode and pi (an MCP entry plus a plugin or extension), see [examples/README.md](examples/README.md). Then verify:
 
 ```bash
 loci stats
 loci search "deployment workflow"
+loci hook stats      # after a few sessions: how many pushed memories the agent opened
 ```
 
 > For the full setup guide, see [Getting Started](docs/getting-started.md).
@@ -151,7 +139,9 @@ loci model status                 Check model download & config status
 loci search <query>               Hybrid search from terminal (--explain, --no-track-access, --mode lexical, --min-similarity)
 loci list                         Browse memories newest first (filters, --cursor pagination)
 loci relation rm <id>             Delete a relation (replicates)
-loci context                      Working-set block for a session-start hook
+loci context                      Working-set block (pins, then top facts and procedures)
+loci hook <event>                 Push for client hooks: session-start, prompt, subagent-start, stop (--format claude|json)
+loci hook stats                   Follow-up rate (usage proxy): pushed vs later opened
 loci pin add|rm|ls <id>           Local pins for the context block
 loci stats [--group GROUP]        Memory statistics
 loci inspect <id>                 Full memory details

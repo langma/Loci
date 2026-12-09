@@ -177,7 +177,7 @@ CREATE TABLE schema_meta (
 
 ### Schema Versions and Replication Tables
 
-The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v7**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
+The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v8**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
 
 | Version | Change |
 |---------|--------|
@@ -187,6 +187,7 @@ The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations
 | v5 | `schema_meta.decay_epoch` for wall-clock decay: the migration time if the database already holds memories (their stored confidences already include the old per-run decay), `0` (none) if it is empty, which includes every fresh database. Local; never replicated. |
 | v6 | Local lookup structures, derived from replicated columns and never replicated themselves. `memories.created_utc` and `memories.event_utc` are virtual generated columns: `created_at` and `metadata.event_at` normalized to UTC (`YYYY-MM-DDTHH:MM:SS.SSSZ`, `''`/NULL if SQLite can't parse them), indexed `(created_utc DESC, id DESC)` for browsing; stored timestamps are never rewritten. Both keys are computed only for date-shaped text (`YYYY-MM-DD…`), so a legacy value such as `now` never breaks an insert, a migration or a sync; it is simply not filterable. `memory_terms` is a content-storing FTS5 table of each memory's entity name (`metadata.name` on entities), `metadata.aliases` and `metadata.tags` (string members of arrays only), keyed by the memory's rowid. Triggers on `memories` maintain it on every insert, delete and metadata update, whatever the path (local store, compaction, import, sync apply, hard forget, cleanup, reset); the migration backfills it once, and `loci doctor --rebuild-index` rebuilds it for repair. |
 | v7 | `pins (memory_id, pinned_at)`: local pins for the working-set context (`memory_context`, `loci context`, `loci pin`). Never replicated; no foreign key, since a pinned memory may later be superseded, forgotten or deleted. |
+| v8 | Push-hook state (`loci hook`): `push_log (session_key, memory_id, event, pushed_at, followed_up_at)` records which memories were pushed into which client session (novelty, and the follow-up rate), and `hook_state (session_key, stop_failures, updated_at)` holds the stop gate's counter. IDs only, local, never replicated or exported; pruned after 30 days; cleared by `loci reset`. |
 
 ```sql
 -- v3: locally originated ops, exported to <sync_dir>/<machine_id>.jsonl by `loci sync`.
@@ -356,7 +357,7 @@ Store a new memory or update an existing one.
 }
 ```
 
-`similar` is omitted when empty. It is a hint: the agent decides whether one of them is outdated and, if so, re-stores with `supersedes`.
+`similar` is omitted when empty. It is a hint: the agent decides whether one of them is outdated. The new memory is already stored, so storing it again with `supersedes` would leave two copies; instead, `consolidate_memories` with both IDs, the current text and `supersede_sources: true` leaves one active memory.
 
 ---
 
@@ -797,6 +798,13 @@ promotion_similarity = 0.88
 cleanup_confidence_floor = 0.05                 # Applied to effective confidence
 cleanup_no_access_days = 90
 
+[push]
+max_results = 5                                 # Memories pushed per prompt
+token_budget = 600                              # Estimated tokens per prompt push
+session_budget = 1500                           # Estimated tokens for the session-start block
+min_words = 3                                   # Shorter prompts push nothing
+min_similarity = 0.4                            # Relevance floor for pushed memories, [0, 1]
+
 [sync]
 # dir = "~/loci-sync"                           # Default directory for `loci sync`
 # machine_id = "laptop"                         # Optional override; letters, digits, '-', '_', '.'
@@ -833,11 +841,30 @@ Every key is optional; a missing file means all defaults. The config file is alw
 }
 ```
 
-**Session-start context (recipe).** Loci can't make a client read anything, but a client hook can. In Claude Code, a `SessionStart` hook that runs `loci context --group <project>` puts the pinned and top memories into the session:
+### Push and pull: equally supported
 
-```json
-{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "loci context --group my-project --budget 1500" } ] } ] } }
-```
+Loci reaches agents two ways, and supports both for Claude Code, opencode and pi (setup: `examples/README.md`):
+
+- **Pull:** the MCP tools, with the workflow guide in the server instructions (below). It carries mid-task lookups and workers without prompt hooks. Alone, it fails quietly whenever the model assumes it knows enough: in one harness's month of logs (175 interactive sessions), 44% never called a memory tool despite instructions to.
+- **Push:** client hooks call `loci hook <event>`, which injects memories without the model asking. Alone, it pays a relevance tax (a third of injected bytes were irrelevant in that sample) and misses mid-task needs.
+
+`loci hook` reads the hook's JSON (stdin, or `--input` for clients whose exec can't pass stdin) and prints Claude Code hook output (`--format claude`, the default) or `{"context", "ids", "guide"?}` (`--format json`, for adapters). Events:
+
+| Event | Injects |
+|---|---|
+| `session-start` | The working-set block within `push.session_budget`: pinned memories in full, then the top semantic and procedural memories as pointers, leaving out any already pushed in the session. |
+| `prompt` | Up to `push.max_results` memories relevant to the prompt, within `push.token_budget`, as pointers: `[type, date] 160-character preview (id)`, under a header telling the agent to hydrate before relying on one, since they can be stale. |
+| `subagent-start` | The session block, plus memories relevant to the subagent's task when the input carries one (Claude Code's SubagentStart doesn't, so there task lookups are pulls). A subagent has its own novelty (`session_id/agent_id`), since it doesn't see what its parent was given. |
+| (any, `--guide`) | Also the server instructions (a separate `guide` field in JSON, nothing recorded), for clients that don't show them (pi). Adapters send `session_start: true` with a session's first `prompt` to get the session block in the same call. |
+| `stop` | After tool failures since the last Loci store (from Claude Code's transcript, or `failures` from an adapter), once per new failure count: a request to store a procedural lesson (Claude Code `decision: block`; JSON `{"block", "reason"}`). Writes lag reads without a nudge. |
+
+Precision rules: a prompt pushes nothing if it has fewer than `push.min_words` words or only assent words ("ok, sounds good, do it"). Relevance uses recall's hybrid path with the stricter `push.min_similarity` floor (default 0.4). Keyword, alias and tag matches qualify regardless of the floor, as in recall. Calibration, in-sample: on a copy of the author's 1,357-memory store (2026-12-09), three sample prompts' relevant top results scored 0.56 and 0.65 and their unrelated results 0.33–0.38; the recall floor's broader sample (step 2d) saw unrelated in-domain results up to 0.48. Novelty drops memories already pushed in the session and never backfills with weaker ones; selecting and recording happen in one immediate transaction, so concurrent hooks can't push the same memory twice. Without the embedding model (or with `--lexical`, ~50 ms instead of ~0.8 s cold), push matches any significant prompt word (stopwords and words under three characters dropped) and keeps memories whose words include at least two distinct prompt keywords, or the only one if it is identifier-like (contains a digit, `_` or `-`). A push is not use: it never touches access stats or emits ops. A touching `recall_memory(ids)` that returns a pushed memory marks the latest unopened push of it in the last day as followed up (hydration carries no session, so one open credits one push); `loci hook stats` reports pushed, sessions and that follow-up rate per event: a usage proxy, not precision. `loci eval` also reports push recall, precision and false positives per fixture, as a prompt hook in a fresh session. A hook never fails the client: any error, a broken config included, prints nothing, exits 0 and logs to stderr.
+
+Adapters (shipped in `examples/`, tested against the real binary by `tests/adapters_test.rs`):
+
+- **Claude Code:** user-scope MCP (`claude mcp add --scope user`), and user hooks `SessionStart`, `UserPromptSubmit`, `SubagentStart`, `Stop` (`examples/claude-code/settings.json`, which also sets `autoMemoryEnabled: false` so Claude Code's own memory files don't compete). User hooks merge with project ones, so they apply in every project unless `disableAllHooks` or managed policy turns them off. The Stop gate reads the transcript's `tool_use`/`tool_result` blocks: failures since the last successful Loci store.
+- **opencode:** global MCP entry, plus a plugin (`examples/opencode/loci.js`) on `chat.message`, which fires once per user message, task subagents included; one `loci hook prompt` call per message, context added as a synthetic text part. The plugin enforces its own deadline (`LOCI_HOOK_TIMEOUT_MS`, default 15 s), killing a hung `loci` with SIGKILL. opencode shows the server instructions itself. No end-of-turn hook can stop the agent, so there is no stop nudge.
+- **pi:** MCP in `~/.pi/agent/mcp.json` with `exposure: "direct"` (the default hides tools from the model), plus an extension (`examples/pi/loci.ts`): the guide as a stable system-prompt section on every run (pi patches only changed sections, so the prompt cache holds), memories per user prompt as a custom message on `before_agent_start`, and the stop nudge on `agent_before_settle`, appended to earlier handlers' entries (returned entries replace the proposal). Only a successful `mcp__loci__store_memory` clears a pending failure. Subagents that run as child pi processes loading global extensions get the same; a worker hydrates only if its tool list allows the Loci tools.
 
 **Procedural lesson template.** A content convention for `procedural` memories (not a new type), so lessons are comparable and checkable:
 
@@ -889,6 +916,9 @@ loci doctor --rebuild-index    # Rebuild the alias/tag index first (repair only)
 loci relation rm <id>          # Delete a relation (replicates; the ID never comes back)
 loci context [--group G] [--budget N] [--json]  # Working-set block: pins, then top facts and procedures
 loci pin add|rm|ls <id>        # Local pins for the context block (never replicated)
+loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop
+                               #   --format claude|json, --input JSON (else stdin), --guide, --lexical
+loci hook stats [--json]       # Follow-up rate (usage proxy): pushed vs later opened
 loci list [filters]            # Browse newest first: --type --scope --state --created-after/-before
                                #   --event-after/-before --source --tag --alias --limit --cursor --json
 loci re-embed                  # Re-embed active memories with the configured model
@@ -944,6 +974,7 @@ loci/
 ├── LICENSE
 ├── config.example.toml
 ├── docs/                          # architecture, getting-started, cheatsheet, why, sync
+├── examples/                      # Supported client setups (pull + push): claude-code/, opencode/, pi/
 ├── src/
 │   ├── main.rs                    # CLI entry point (clap), dispatches to serve/commands
 │   ├── lib.rs                     # Library crate root
@@ -954,7 +985,7 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init (WAL, busy_timeout, secure_delete), sqlite-vec, health check
 │   │   ├── schema.rs              # SQL schema definitions (v1)
-│   │   └── migrations.rs          # Schema versioning (v2–v7)
+│   │   └── migrations.rs          # Schema versioning (v2–v8)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API surface, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope, EntityRelation
@@ -966,6 +997,7 @@ loci/
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
 │   │   ├── consolidate.rs         # consolidate_memories (caller-written consolidation)
 │   │   ├── context.rs             # Pins and the working-set context block
+│   │   ├── push.rs                # Push context for client hooks (loci hook)
 │   │   ├── metadata.rs            # source/event_at/tags/aliases conventions and validation
 │   │   ├── filters.rs             # Date and metadata filters (list and recall)
 │   │   ├── list.rs                # list_memories: keyset-paginated browsing
@@ -1000,6 +1032,7 @@ loci/
 │       ├── search.rs              # Terminal search command
 │       ├── list.rs                # loci list
 │       ├── eval.rs                # loci eval
+│       ├── hook.rs                # loci hook: push for Claude Code / opencode / pi
 │       ├── stats.rs               # Stats display
 │       ├── inspect.rs             # Memory details
 │       ├── export.rs              # JSON export

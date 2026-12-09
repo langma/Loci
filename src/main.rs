@@ -85,6 +85,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Push memory context from a client hook (Claude Code hooks, the opencode
+    /// plugin, the pi extension); reads the hook JSON from stdin or --input. Never
+    /// fails the client: errors print nothing. `loci hook stats` reports the follow-up rate.
+    Hook {
+        /// session-start, prompt, subagent-start, stop, or stats
+        #[arg(value_enum)]
+        event: cli::hook::HookEvent,
+        /// Output format: claude (hook JSON) or json (for adapters)
+        #[arg(long, value_enum, default_value = "claude")]
+        format: cli::hook::HookFormat,
+        /// Hook input JSON (default: read stdin)
+        #[arg(long)]
+        input: Option<String>,
+        /// Group (default: `[storage] default_group`)
+        #[arg(long)]
+        group: Option<String>,
+        /// Include the workflow guide at session start (for clients that don't show
+        /// MCP server instructions, such as pi)
+        #[arg(long)]
+        guide: bool,
+        /// Keyword recall only: no embedding model, ~50 ms instead of ~1 s
+        #[arg(long)]
+        lexical: bool,
+        /// With `stats`: print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage local pins for the working-set context
     Pin {
         #[command(subcommand)]
@@ -176,12 +203,23 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Load config (for log level)
-    let config = config::LociConfig::load()?;
+    let config = match config::LociConfig::load() {
+        Ok(c) => c,
+        // A hook must never fail its client, not even on a broken config.
+        Err(e) if matches!(cli.command, Command::Hook { .. }) => {
+            eprintln!("loci hook: {e:#}");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     // Initialize tracing with the configured log level.
     // Log to stderr so stdout stays clean for MCP JSON-RPC.
     let filter =
         EnvFilter::try_new(&config.server.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    // ONNX Runtime logs execution-provider capability notes at warn; they are noise
+    // (and land in hook output), so only its errors are shown.
+    let filter = filter.add_directive("ort=error".parse().expect("static directive"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -248,6 +286,31 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&block)?);
             } else {
                 print!("{}", loci::memory::context::format_context(&block));
+            }
+        }
+        Command::Hook {
+            event,
+            format,
+            input,
+            group,
+            guide,
+            lexical,
+            json,
+        } => {
+            if event == cli::hook::HookEvent::Stats {
+                cli::hook::stats(&config, json)?;
+            } else {
+                cli::hook::hook(
+                    &config,
+                    &cli::hook::HookArgs {
+                        event,
+                        format,
+                        input,
+                        group,
+                        guide,
+                        lexical,
+                    },
+                );
             }
         }
         Command::Pin { action } => {

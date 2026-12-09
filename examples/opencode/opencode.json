@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "loci": {
+      "type": "local",
+      "command": ["loci", "serve", "--transport", "stdio"],
+      "enabled": true,
+      "timeout": 30000
+    }
+  }
+}

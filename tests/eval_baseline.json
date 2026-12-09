@@ -14,6 +14,9 @@
       "correct_state_rate": 1.0,
       "false_positive_rate": 0.0,
       "mrr": 0.8571428571428571,
+      "push_false_positive_rate": 0.0,
+      "push_precision": 1.0,
+      "push_recall": 0.5714285714285714,
       "recall_at_k": 0.8571428571428571,
       "tokens_returned": 518,
       "unanswerable_queries": 2
@@ -30,6 +33,7 @@
           }
         ],
         "label": "package manager",
+        "pushed_keys": [],
         "ranked_keys": [
           "pref-yarn"
         ],
@@ -47,6 +51,9 @@
           }
         ],
         "label": "staging port",
+        "pushed_keys": [
+          "fact-port-v2"
+        ],
         "ranked_keys": [
           "fact-port-v2"
         ],
@@ -70,6 +77,9 @@
           }
         ],
         "label": "port history",
+        "pushed_keys": [
+          "fact-port-v2"
+        ],
         "ranked_keys": [
           "fact-port-v2",
           "fact-port-v1"
@@ -86,6 +96,7 @@
           }
         ],
         "label": "release steps",
+        "pushed_keys": [],
         "ranked_keys": [],
         "returned": 0,
         "tokens": 0
@@ -100,6 +111,7 @@
           }
         ],
         "label": "cp gotcha",
+        "pushed_keys": [],
         "ranked_keys": [
           "gotcha-cp"
         ],
@@ -117,6 +129,9 @@
           }
         ],
         "label": "knn limit",
+        "pushed_keys": [
+          "gotcha-vec-k"
+        ],
         "ranked_keys": [
           "gotcha-vec-k"
         ],
@@ -134,6 +149,9 @@
           }
         ],
         "label": "indentation",
+        "pushed_keys": [
+          "pref-tabs"
+        ],
         "ranked_keys": [
           "pref-tabs"
         ],
@@ -144,6 +162,7 @@
       {
         "expected": [],
         "label": "forgotten procedure",
+        "pushed_keys": [],
         "ranked_keys": [],
         "returned": 0,
         "tokens": 0
@@ -151,6 +170,7 @@
       {
         "expected": [],
         "label": "unknown topic",
+        "pushed_keys": [],
         "ranked_keys": [],
         "returned": 0,
         "tokens": 0
@@ -166,6 +186,9 @@
       "correct_state_rate": 1.0,
       "false_positive_rate": 0.0,
       "mrr": 0.6,
+      "push_false_positive_rate": 0.0,
+      "push_precision": 1.0,
+      "push_recall": 0.2,
       "recall_at_k": 0.6,
       "tokens_returned": 411,
       "unanswerable_queries": 2
@@ -180,6 +203,7 @@
           }
         ],
         "label": "recent trip",
+        "pushed_keys": [],
         "ranked_keys": [],
         "returned": 0,
         "tokens": 0
@@ -194,6 +218,7 @@
           }
         ],
         "label": "current city",
+        "pushed_keys": [],
         "ranked_keys": [
           "city-v2"
         ],
@@ -217,6 +242,9 @@
           }
         ],
         "label": "city history",
+        "pushed_keys": [
+          "city-v2"
+        ],
         "ranked_keys": [
           "city-v2",
           "city-v1"
@@ -233,6 +261,7 @@
           }
         ],
         "label": "job synced to a",
+        "pushed_keys": [],
         "ranked_keys": [
           "city-v2"
         ],
@@ -250,6 +279,7 @@
           }
         ],
         "label": "city synced to b",
+        "pushed_keys": [],
         "ranked_keys": [
           "city-v2",
           "faint"
@@ -261,6 +291,7 @@
       {
         "expected": [],
         "label": "never mentioned",
+        "pushed_keys": [],
         "ranked_keys": [],
         "returned": 0,
         "tokens": 0
@@ -268,6 +299,7 @@
       {
         "expected": [],
         "label": "faded memory",
+        "pushed_keys": [],
         "ranked_keys": [],
         "returned": 0,
         "tokens": 0

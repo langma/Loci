@@ -39,6 +39,13 @@ promotion_similarity = 0.88              # Cosine similarity threshold for promo
 cleanup_confidence_floor = 0.05           # Memories whose effective (decayed) confidence is below this are cleanup candidates
 cleanup_no_access_days = 90               # Days without access before cleanup eligibility
 
+[push]
+max_results = 5                           # Memories `loci hook prompt` pushes per prompt
+token_budget = 600                        # Estimated tokens per prompt push
+session_budget = 1500                     # Estimated tokens for the session-start block
+min_words = 3                             # Prompts with fewer words push nothing
+min_similarity = 0.4                      # Relevance floor for pushed memories (stricter than recall's)
+
 [sync]
 # dir = "~/loci-sync"                     # Directory shared between machines (rsync/unison), used by `loci sync`
 # machine_id = "laptop"                   # Optional stable name; default is a generated UUIDv7

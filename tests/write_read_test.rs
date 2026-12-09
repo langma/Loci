@@ -63,6 +63,7 @@ fn store_and_recall_by_query() {
         explain: false,
         mode: Default::default(),
         min_similarity: loci::memory::search::DEFAULT_MIN_SIMILARITY,
+        any_word: false,
     };
 
     let response = recall_by_query(&conn, &emb_a, "deployed friday", &filter, &config).unwrap();
@@ -149,6 +150,7 @@ fn recall_with_type_filter() {
         explain: false,
         mode: Default::default(),
         min_similarity: loci::memory::search::DEFAULT_MIN_SIMILARITY,
+        any_word: false,
     };
 
     let response =
@@ -196,6 +198,7 @@ fn summary_only_truncates_content() {
         explain: false,
         mode: Default::default(),
         min_similarity: loci::memory::search::DEFAULT_MIN_SIMILARITY,
+        any_word: false,
     };
 
     let response = recall_by_query(&conn, &emb, "test", &filter, &config).unwrap();

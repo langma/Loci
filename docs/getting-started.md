@@ -4,7 +4,7 @@
 
 ```mermaid
 graph LR
-    A["1. Install"] --> B["2. Download Model"] --> C["3. Configure MCP"] --> D["4. (Optional)<br/>session hook"] --> E["Ready"]
+    A["1. Install"] --> B["2. Download Model"] --> C["3. Connect agent<br/>(MCP + hooks)"] --> D["4. Check push<br/>follow-ups"] --> E["Ready"]
 
     style A fill:#e8f5e9,stroke:#2e7d32
     style E fill:#e3f2fd,stroke:#1565c0
@@ -30,41 +30,26 @@ loci model download
 
 Downloads all-MiniLM-L6-v2 (~30MB ONNX model + tokenizer) to `~/.loci/models/`. This happens automatically on first use, but pre-downloading avoids the initial delay.
 
-## 3. Connect to Claude Code
+## 3. Connect Your Agent
+
+Loci supports **Claude Code**, **opencode** and **pi**, each with two parts:
+
+- **Pull (MCP):** the memory tools, plus a short workflow guide in the server instructions (`src/tools/instructions.md`): when to recall, what to store as which type, superseding outdated facts, what an empty result means, never storing secrets. No CLAUDE.md snippet or skill is needed; earlier versions asked for a `## Memory` section in `CLAUDE.md`, which you can delete.
+- **Push (hooks):** `loci hook <event>` injects pinned and top memories at session start and memories relevant to each prompt, so the model sees them without asking. Prompt pushes are pointers (type, date, preview, ID) above a relevance floor; nothing repeats within a session, and prompts like "ok, sounds good" push nothing.
+
+For Claude Code:
 
 ```bash
-claude mcp add loci -- loci serve
+claude mcp add --scope user loci -- loci serve
 ```
 
-Or add manually to your `.mcp.json` (project-level or global `~/.claude/.mcp.json`):
+and merge [`examples/claude-code/settings.json`](../examples/claude-code/settings.json) into `~/.claude/settings.json`. For opencode and pi, see [examples/README.md](../examples/README.md).
 
-```json
-{
-  "mcpServers": {
-    "loci": {
-      "command": "loci",
-      "args": ["serve"],
-      "env": {
-        "LOCI_GROUP": "${workspaceFolder}"
-      }
-    }
-  }
-}
-```
+> `LOCI_GROUP` (or `[storage] default_group`) is the group (project) memories are stored in and read from. Episodic memories default to group scope; other types default to global unless stored with `scope: "group"`.
 
-> `LOCI_GROUP` scopes episodic memories to the current project. Global memories (semantic, procedural, entity) are visible everywhere.
+## 4. Check Push Follow-ups
 
-## 4. Agent Instructions
-
-Nothing to add. When an agent connects, Loci sends a short workflow guide in the MCP `instructions` field (the source is `src/tools/instructions.md`), and clients such as Claude Code load it into the model's context. It covers when to recall (at the start of a task and before assuming), progressive disclosure (summaries, then full content by ID), what to store as which memory type, superseding outdated facts instead of adding contradictions, and never storing secrets. Each tool's own description covers its parameters. Earlier versions asked you to paste a `## Memory` section into `CLAUDE.md`; that is no longer needed, and you can delete it.
-
-Optional: preload memories at session start with a Claude Code `SessionStart` hook (in `~/.claude/settings.json` or `.claude/settings.json`):
-
-```json
-{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "loci context --budget 1500" } ] } ] } }
-```
-
-It prints pinned memories, then the top facts and procedures, within the budget, without changing any memory.
+After a few sessions, `loci hook stats` reports how many pushed memories the agent later opened with `recall_memory(ids)`. It's a usage signal rather than a precision measure: a preview is sometimes enough, and opening one doesn't prove it was relevant. If few are opened, raising `[push] min_similarity` (default 0.4) trims weak semantic matches; keyword and tag matches and the session-start block aren't affected.
 
 ---
 

@@ -6,7 +6,7 @@
 use rusqlite::Connection;
 
 /// The schema version that the current binary expects.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Get the current schema version from the database.
 pub fn get_schema_version(conn: &Connection) -> rusqlite::Result<u32> {
@@ -74,6 +74,7 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
             5 => migrate_v4_to_v5(&tx)?,
             6 => migrate_v5_to_v6(&tx)?,
             7 => migrate_v6_to_v7(&tx)?,
+            8 => migrate_v7_to_v8(&tx)?,
             _ => {
                 tracing::error!(version = next, "unknown migration target");
                 break;
@@ -260,6 +261,29 @@ fn migrate_v6_to_v7(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS pins (\
            memory_id TEXT PRIMARY KEY, \
            pinned_at TEXT NOT NULL\
+         );",
+    )
+}
+
+/// Migration v7 → v8: local push-hook state (`loci hook`). `push_log` records which
+/// memories were injected into which client session (novelty gating, and the follow-up
+/// rate: how many pushed memories were later opened); `hook_state` holds per-session
+/// counters. Both hold IDs only, are local, and are never replicated, exported or synced.
+fn migrate_v7_to_v8(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS push_log (\
+           session_key TEXT NOT NULL, \
+           memory_id TEXT NOT NULL, \
+           event TEXT NOT NULL, \
+           pushed_at TEXT NOT NULL, \
+           followed_up_at TEXT, \
+           PRIMARY KEY (session_key, memory_id)\
+         );\
+         CREATE INDEX IF NOT EXISTS idx_push_log_memory ON push_log(memory_id);\
+         CREATE TABLE IF NOT EXISTS hook_state (\
+           session_key TEXT PRIMARY KEY, \
+           stop_failures INTEGER NOT NULL DEFAULT 0, \
+           updated_at TEXT NOT NULL\
          );",
     )
 }

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "loci": {
+      "command": "loci",
+      "args": ["serve", "--transport", "stdio"],
+      "exposure": "direct"
+    }
+  }
+}

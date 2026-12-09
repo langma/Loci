@@ -98,7 +98,7 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init, sqlite-vec loading, health check
 │   │   ├── schema.rs              # SQL CREATE statements (v1 base schema)
-│   │   └── migrations.rs          # Schema versioning (v2–v7: model, sync tables, decay epoch, lookup index, pins)
+│   │   └── migrations.rs          # Schema versioning (v2–v8: model, sync tables, decay epoch, lookup index, pins, push log)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope enums/structs
@@ -110,6 +110,7 @@ loci/
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
 │   │   ├── consolidate.rs         # Caller-written consolidation
 │   │   ├── context.rs             # Pins and the working-set context
+│   │   ├── push.rs                # Push context for client hooks (novelty, abstention, follow-up)
 │   │   ├── metadata.rs            # source/event_at/tags/aliases conventions
 │   │   ├── filters.rs             # Date and metadata filters
 │   │   ├── list.rs                # Keyset-paginated browsing
@@ -145,6 +146,7 @@ loci/
 │       ├── search.rs
 │       ├── list.rs
 │       ├── eval.rs
+│       ├── hook.rs                # `loci hook`: push for Claude Code / opencode / pi hooks
 │       ├── stats.rs
 │       ├── inspect.rs
 │       ├── export.rs
@@ -155,7 +157,8 @@ loci/
 │       ├── doctor.rs
 │       ├── re_embed.rs
 │       └── model_status.rs
-└── tests/                         # Integration tests, one file per area
+├── examples/                      # Supported client setups: claude-code/, opencode/, pi/ (pull + push)
+└── tests/                         # Integration tests, one file per area (tests/adapters/: Node harnesses)
     └── helpers/                   # Shared test helpers
 ```
 

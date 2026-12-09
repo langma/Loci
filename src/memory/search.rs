@@ -246,6 +246,9 @@ pub struct SearchConfig {
     /// neighbours, however unrelated, so without the floor every query returns
     /// something. `0` turns the floor off (every candidate is kept).
     pub min_similarity: f64,
+    /// Keyword channel matches any query word instead of all of them (push's lexical
+    /// fallback for natural-language prompts; recall keeps all-words matching).
+    pub any_word: bool,
 }
 
 /// Which retrieval channels a query uses.
@@ -296,6 +299,7 @@ impl Default for SearchConfig {
             explain: false,
             mode: RetrievalMode::Hybrid,
             min_similarity: DEFAULT_MIN_SIMILARITY,
+            any_word: false,
         }
     }
 }
@@ -605,7 +609,7 @@ fn query_candidates(
     };
 
     // 2. FTS5 BM25 search
-    let fts_results = fts_search(conn, query_text, candidate_limit)?;
+    let fts_results = fts_search(conn, query_text, candidate_limit, config.any_word)?;
 
     // 3. RRF merge
     // 2b. Alias/tag index (entity names, aliases, tags), in both modes
@@ -876,6 +880,10 @@ pub fn recall_by_ids(
     let token_estimate = results.iter().map(estimate_tokens).sum();
     if config.touches() {
         update_access(conn, &id_refs)?;
+        // Hydrating a memory a hook pushed is the follow-up that `loci hook stats`
+        // counts. Local only, and only on a touching read (no-touch reads change no row).
+        let returned: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+        super::push::mark_followed_up(conn, &returned)?;
     }
 
     Ok(RecallResponse {
@@ -1395,11 +1403,19 @@ fn vector_search(conn: &Connection, embedding: &[f32], limit: usize) -> Result<V
 ///
 /// Returns (id, rank) pairs. FTS5 rank is negative (more negative = better),
 /// so we negate it for consistent ordering.
-fn fts_search(conn: &Connection, query_text: &str, limit: usize) -> Result<Vec<(String, f64)>> {
+fn fts_search(
+    conn: &Connection,
+    query_text: &str,
+    limit: usize,
+    any_word: bool,
+) -> Result<Vec<(String, f64)>> {
     // Escape the query for FTS5: wrap each word in double quotes to avoid syntax errors
-    let escaped = escape_fts_query(query_text);
+    let mut escaped = escape_fts_query(query_text);
     if escaped.is_empty() {
         return Ok(Vec::new());
+    }
+    if any_word {
+        escaped = escaped.split(' ').collect::<Vec<_>>().join(" OR ");
     }
 
     let mut stmt = conn.prepare(
@@ -1627,6 +1643,7 @@ mod tests {
             explain: false,
             mode: Default::default(),
             min_similarity: DEFAULT_MIN_SIMILARITY,
+            any_word: false,
         }
     }
 
@@ -1681,7 +1698,7 @@ mod tests {
             &embedding_b(),
         );
 
-        let results = fts_search(&conn, "quantum computer", 10).unwrap();
+        let results = fts_search(&conn, "quantum computer", 10, false).unwrap();
         assert!(!results.is_empty());
         assert_eq!(results[0].0, id_a);
     }
@@ -1899,6 +1916,7 @@ mod tests {
             explain: false,
             mode: Default::default(),
             min_similarity: DEFAULT_MIN_SIMILARITY,
+            any_word: false,
         };
 
         let response = recall_by_query(
