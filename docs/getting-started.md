@@ -140,12 +140,13 @@ sequenceDiagram
 |---------|-------------|
 | `loci serve [--transport]` | Start MCP server (stdio or sse) |
 | `loci model download` | Pre-download the embedding model |
-| `loci search <query>` | Search memories from terminal |
+| `loci search <query>` | Search memories from terminal (`--explain` shows ranks and cut reasons) |
 | `loci stats [--group GROUP]` | Memory statistics |
 | `loci inspect <id>` | Full memory details |
 | `loci export` | Export all memories as JSON |
 | `loci import <file>` | Import memories from JSON |
-| `loci compact` | Run maintenance (decay + compact + promote) |
+| `loci compact` | Run maintenance (compact + promote; decay is computed at read time) |
+| `loci compact --dry-run` | Preview what compaction and promotion would do, without changing anything |
 | `loci cleanup [--dry-run]` | Preview or delete stale memories |
 | `loci doctor` | Database health check + diagnostics |
 | `loci re-embed` | Re-embed all memories (after model change) |
@@ -180,8 +181,8 @@ rrf_k = 60
 dedup_threshold = 0.92
 
 [maintenance]
-episodic_decay_factor = 0.95
-semantic_decay_factor = 0.99
+episodic_half_life_days = 95
+semantic_half_life_days = 480
 compaction_age_days = 30
 cleanup_confidence_floor = 0.05
 cleanup_no_access_days = 90
@@ -202,7 +203,10 @@ cleanup_no_access_days = 90
 Run periodically to keep the memory store healthy:
 
 ```bash
-# Full maintenance cycle: decay confidence, compact old episodics, promote to semantic
+# Preview the maintenance cycle without changing anything
+loci compact --dry-run
+
+# Maintenance cycle: compact old episodics, promote repeated patterns to semantic
 loci compact
 
 # Preview what would be cleaned up
@@ -214,8 +218,7 @@ loci cleanup
 
 ```mermaid
 graph LR
-    A["loci compact"] --> B["Decay<br/>confidence"]
-    B --> C["Compact old<br/>episodics"]
+    A["loci compact"] --> C["Compact old<br/>episodics"]
     C --> D["Promote repeated<br/>patterns"]
 
     E["loci cleanup<br/>--dry-run"] --> F["Preview<br/>candidates"]

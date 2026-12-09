@@ -2,7 +2,7 @@ mod helpers;
 
 use helpers::{insert_memory, test_db, test_embedding};
 use loci::memory::forget::forget_memory;
-use loci::memory::search::{inspect_memory, recall_by_ids};
+use loci::memory::search::{SearchConfig, inspect_memory, recall_by_ids};
 use loci::memory::types::{MemoryType, Scope};
 
 #[test]
@@ -22,7 +22,7 @@ fn soft_delete_marks_as_forgotten() {
     assert!(!result.hard_deleted);
 
     // Inspect should show superseded_by = "forgotten"
-    let inspect = inspect_memory(&conn, &id, false, false).unwrap();
+    let inspect = inspect_memory(&conn, &id, false, false, Default::default()).unwrap();
     assert_eq!(inspect.memory.superseded_by.as_deref(), Some("forgotten"));
 }
 
@@ -63,12 +63,6 @@ fn hard_delete_removes_completely() {
     assert_eq!(vec_count, 0, "hard delete should remove from vec table");
 
     // recall_by_ids should return empty
-    let response = recall_by_ids(
-        &conn,
-        &[id],
-        "default",
-        loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
-    )
-    .unwrap();
+    let response = recall_by_ids(&conn, &[id], "default", &SearchConfig::default()).unwrap();
     assert!(response.results.is_empty());
 }

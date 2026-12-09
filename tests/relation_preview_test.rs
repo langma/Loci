@@ -38,6 +38,8 @@ fn filter(group: &str) -> SearchFilter {
         scope: None,
         group: group.to_string(),
         min_confidence: 0.0,
+        include_superseded: false,
+        expand_relations: false,
     }
 }
 
@@ -47,6 +49,11 @@ fn config() -> SearchConfig {
         token_budget: 100_000,
         rrf_k: 60,
         relation_preview_limit: DEFAULT_RELATION_PREVIEW_LIMIT,
+        half_lives: Default::default(),
+        confidence_weight: loci::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+        candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
+        track_access: true,
+        explain: false,
     }
 }
 
@@ -179,7 +186,7 @@ fn id_hydration_previews_are_filtered_too() {
         &conn,
         std::slice::from_ref(&f.seed),
         "alpha",
-        DEFAULT_RELATION_PREVIEW_LIMIT,
+        &SearchConfig::default(),
     )
     .unwrap();
     assert_only_visible(&serde_json::to_string(&resp).unwrap(), &f);
@@ -195,7 +202,7 @@ fn other_group_sees_its_own_group_target_but_not_alphas() {
         &conn,
         std::slice::from_ref(&f.seed),
         "beta",
-        DEFAULT_RELATION_PREVIEW_LIMIT,
+        &SearchConfig::default(),
     )
     .unwrap();
     let json = serde_json::to_string(&resp).unwrap();
@@ -207,7 +214,7 @@ fn other_group_sees_its_own_group_target_but_not_alphas() {
 fn inspect_keeps_the_administrative_view() {
     let mut conn = test_db();
     let f = fixture(&mut conn);
-    let resp = inspect_memory(&conn, &f.seed, true, false).unwrap();
+    let resp = inspect_memory(&conn, &f.seed, true, false, Default::default()).unwrap();
     let rels = resp.relations.expect("relations");
     assert_eq!(rels.len(), 5, "inspect shows every relation");
 }
@@ -234,12 +241,21 @@ fn previews_are_capped_for_a_hub_entity() {
         &conn,
         std::slice::from_ref(&hub),
         "alpha",
-        DEFAULT_RELATION_PREVIEW_LIMIT,
+        &SearchConfig::default(),
     )
     .unwrap();
     let n = resp.results[0].relations.as_ref().map_or(0, Vec::len);
     assert_eq!(n, DEFAULT_RELATION_PREVIEW_LIMIT);
-    let resp = recall_by_ids(&conn, std::slice::from_ref(&hub), "alpha", 3).unwrap();
+    let resp = recall_by_ids(
+        &conn,
+        std::slice::from_ref(&hub),
+        "alpha",
+        &SearchConfig {
+            relation_preview_limit: 3,
+            ..SearchConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(resp.results[0].relations.as_ref().map_or(0, Vec::len), 3);
 }
 

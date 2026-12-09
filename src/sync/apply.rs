@@ -118,6 +118,9 @@ fn apply_put(
     new.created_at = Some(&m.created_at);
     new.updated_at = Some(&m.updated_at);
     new.emit = false;
+    // Arrival is a local touch: decay counts from now on this machine.
+    let arrived = crate::clock::now().to_rfc3339();
+    new.initial_last_accessed = Some(&arrived);
     store_new_memory_tx(tx, &new, &embedding, None)?;
 
     // A soft tombstone that arrived first: the memory exists, but forgotten.
@@ -202,7 +205,7 @@ fn apply_supersede(
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO supersede_forks (old_id, winner_id, other_id, detected_at) \
                  VALUES (?1, ?2, ?3, ?4)",
-                params![old_id, winner, other, chrono::Utc::now().to_rfc3339()],
+                params![old_id, winner, other, crate::clock::now().to_rfc3339()],
             )?;
             stats.forks += inserted as u64;
             Ok(Outcome::Applied)

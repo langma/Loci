@@ -22,17 +22,20 @@ recall_token_budget = 4000                # Token budget for recall responses
 rrf_k = 60                               # Reciprocal Rank Fusion k parameter
 dedup_threshold = 0.92                    # Cosine similarity threshold for deduplication
 relation_preview_limit = 10               # Max relation previews per entity result in recall
+confidence_weight = 0.5                   # Ranking: score = rrf * (1 - w + w * effective_confidence); 0 = pure RRF
+candidate_limit = 50                      # Min candidates per channel (vector, keyword) before filtering; 1-4096
+similar_threshold = 0.80                  # store_memory reports active near-duplicates in [this, dedup_threshold)
 
 [maintenance]
 enabled = false                           # Enable automatic maintenance (future M7)
 interval_days = 7                         # Days between maintenance cycles
-episodic_decay_factor = 0.95              # Confidence multiplier per cycle (episodic)
-semantic_decay_factor = 0.99              # Confidence multiplier per cycle (semantic/procedural/entity)
+episodic_half_life_days = 95              # Wall-clock half-life of episodic confidence since last local touch
+semantic_half_life_days = 480             # Same, for semantic/procedural/entity (defaults match the old weekly 0.95/0.99)
 compaction_age_days = 30                  # Episodic memories older than this are compaction candidates
 compaction_min_group_size = 5             # Minimum memories in a week+group to trigger compaction
 promotion_threshold = 3                   # Similar episodics needed to promote to semantic
 promotion_similarity = 0.88              # Cosine similarity threshold for promotion clustering
-cleanup_confidence_floor = 0.05           # Memories below this confidence are cleanup candidates
+cleanup_confidence_floor = 0.05           # Memories whose effective (decayed) confidence is below this are cleanup candidates
 cleanup_no_access_days = 90               # Days without access before cleanup eligibility
 
 [sync]

@@ -4,7 +4,7 @@
 //! and token budgeting) and [`recall_by_ids`] (direct hydration for progressive disclosure).
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -22,9 +22,13 @@ pub struct SearchResult {
     pub memory_type: String,
     /// Full text content.
     pub content: String,
-    /// Current confidence score.
+    /// Stored (base) confidence score.
     pub confidence: f64,
-    /// RRF-merged relevance score (higher is better).
+    /// Confidence after wall-clock decay since the last local touch, evaluated before
+    /// this recall touched the memory. This is what `min_confidence` filters on.
+    pub effective_confidence: f64,
+    /// Ranking score: RRF relevance scaled by effective confidence (higher is better).
+    /// `1.0` for direct hydration by ID.
     pub score: f64,
     /// ISO 8601 creation timestamp.
     pub created_at: String,
@@ -34,6 +38,83 @@ pub struct SearchResult {
     /// Outbound entity relations (only populated for entity-type memories).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relations: Option<Vec<RelationEntry>>,
+    /// The stored replacement pointer, for a superseded memory (history mode, or
+    /// hydration by ID). Kept even if the successor no longer exists; `"forgotten"`
+    /// marks a soft-forgotten memory (hydration only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// State of the successor named by `superseded_by`: `active`, `superseded`,
+    /// `forgotten` or `missing` (deleted, or never arrived on this machine). Absent for
+    /// active and forgotten memories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub successor_status: Option<&'static str>,
+    /// How this result was reached by relation expansion; absent for direct hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+    /// `true` if the content was cut to fit the token budget (only ever the first
+    /// result, when it alone is larger than the budget).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Ranking diagnostics, only with `explain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<ResultExplain>,
+}
+
+/// Why a result ranked where it did (`explain` only). Ranks are 1-based positions in
+/// each retrieval channel; absent if the channel did not return the memory (or, for an
+/// expanded neighbour, because neither channel did).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResultExplain {
+    /// Position in the vector (KNN) channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_rank: Option<usize>,
+    /// L2 distance to the query embedding (vector channel only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_distance: Option<f64>,
+    /// Position in the keyword (BM25) channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fts_rank: Option<usize>,
+    /// Reciprocal Rank Fusion score; absent for expanded neighbours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rrf: Option<f64>,
+    /// Effective confidence used for filtering and ranking.
+    pub effective_confidence: f64,
+    /// Final ranking score.
+    pub score: f64,
+}
+
+/// A candidate that was not returned, and why (`explain` only). Only candidates visible
+/// to the caller's group are named.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExcludedCandidate {
+    /// Memory ID.
+    pub id: String,
+    /// `forgotten`, `superseded`, `scope_filter`, `type_filter`, `min_confidence`,
+    /// `max_results` or `token_budget`.
+    pub reason: &'static str,
+}
+
+/// Response-level explain output.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RecallExplain {
+    /// Visible candidates that were not returned, in candidate order, then rank order.
+    pub excluded: Vec<ExcludedCandidate>,
+    /// Number of candidates outside the caller's group or scope visibility. They are
+    /// counted, never named.
+    pub hidden_candidates: usize,
+}
+
+/// Provenance of a result added by relation expansion: the seed it was reached from,
+/// the relation's predicate, and the edge direction relative to the seed (`outgoing`:
+/// seed → result; `incoming`: result → seed).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Via {
+    /// The seed result's ID.
+    pub id: String,
+    /// The relation's predicate.
+    pub predicate: String,
+    /// `outgoing` or `incoming`, relative to the seed.
+    pub direction: &'static str,
 }
 
 /// A compact summary result for progressive disclosure.
@@ -48,6 +129,21 @@ pub struct SummaryResult {
     pub preview: String,
     /// RRF-merged relevance score.
     pub score: f64,
+    /// See [`SearchResult::superseded_by`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// See [`SearchResult::successor_status`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub successor_status: Option<&'static str>,
+    /// See [`SearchResult::via`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+    /// `true` if the preview was cut further to fit the token budget.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// See [`SearchResult::explain`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<ResultExplain>,
 }
 
 /// Response from recall_by_query or recall_by_ids.
@@ -57,8 +153,12 @@ pub struct RecallResponse {
     pub results: Vec<SearchResult>,
     /// Total matches before token-budget truncation.
     pub total_matched: usize,
-    /// Estimated token count of the returned results (`chars / 4`).
+    /// Estimated token count of the returned results: serialized JSON bytes / 4,
+    /// rounded up, per result.
     pub token_estimate: usize,
+    /// Explain output (query mode with `explain` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<RecallExplain>,
 }
 
 /// Response with summary-only results (for progressive disclosure).
@@ -70,6 +170,9 @@ pub struct RecallSummaryResponse {
     pub total_matched: usize,
     /// Estimated token count of the summary results.
     pub token_estimate: usize,
+    /// See [`RecallResponse::explain`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<RecallExplain>,
 }
 
 /// Filters applied after RRF merge.
@@ -82,6 +185,11 @@ pub struct SearchFilter {
     pub group: String,
     /// Minimum confidence score to include in results.
     pub min_confidence: f64,
+    /// Also return superseded memories (history). Forgotten memories are never
+    /// returned by query recall.
+    pub include_superseded: bool,
+    /// Add one-hop entity-relation neighbours of the top seeds.
+    pub expand_relations: bool,
 }
 
 /// Search configuration knobs.
@@ -94,6 +202,46 @@ pub struct SearchConfig {
     pub rrf_k: usize,
     /// Maximum relation previews attached to each entity result (default 10).
     pub relation_preview_limit: usize,
+    /// Decay half-lives used to compute effective confidence.
+    pub half_lives: super::decay::HalfLives,
+    /// Weight `w` of effective confidence in ranking, in `[0, 1]`:
+    /// `score = rrf * (1 - w + w * effective_confidence)`. `0` is pure RRF.
+    pub confidence_weight: f64,
+    /// Minimum candidates fetched per retrieval channel before filtering (the actual
+    /// limit is `max(max_results * 3, candidate_limit)`), so ineligible hits can't
+    /// crowd out eligible ones.
+    pub candidate_limit: usize,
+    /// Update `access_count` / `last_accessed` on returned memories (the default).
+    /// `false` makes the read change no row.
+    pub track_access: bool,
+    /// Attach ranking diagnostics and cut reasons (query mode). Implies no access
+    /// tracking, in both modes.
+    pub explain: bool,
+}
+
+impl SearchConfig {
+    /// Whether this read may touch the returned rows.
+    fn touches(&self) -> bool {
+        self.track_access && !self.explain
+    }
+}
+
+impl Default for SearchConfig {
+    /// The built-in defaults (5 results, 4000-token budget, RRF k = 60, 10 relation
+    /// previews, default half-lives).
+    fn default() -> Self {
+        Self {
+            max_results: 5,
+            token_budget: 4000,
+            rrf_k: 60,
+            relation_preview_limit: DEFAULT_RELATION_PREVIEW_LIMIT,
+            half_lives: super::decay::HalfLives::default(),
+            confidence_weight: DEFAULT_CONFIDENCE_WEIGHT,
+            candidate_limit: DEFAULT_CANDIDATE_LIMIT,
+            track_access: true,
+            explain: false,
+        }
+    }
 }
 
 /// Full inspection response for a single memory.
@@ -119,11 +267,13 @@ pub struct InspectMemory {
     pub memory_type: String,
     /// Full text content.
     pub content: String,
-    /// Current confidence score.
+    /// Stored (base) confidence score.
     pub confidence: f64,
+    /// Confidence after wall-clock decay since the last local touch.
+    pub effective_confidence: f64,
     /// Number of times recalled.
     pub access_count: u32,
-    /// Last recall timestamp, or `None`.
+    /// Last local touch (recall, dedup hit or arrival), or `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_accessed: Option<String>,
     /// ISO 8601 creation timestamp.
@@ -180,7 +330,10 @@ struct MemoryRow {
     source_group: Option<String>,
     scope: String,
     confidence: f64,
+    /// Effective confidence; filled in by the caller (0 from `fetch_memories`).
+    effective_confidence: f64,
     access_count: u32,
+    last_accessed: Option<String>,
     superseded_by: Option<String>,
     created_at: String,
     metadata: Option<serde_json::Value>,
@@ -188,7 +341,8 @@ struct MemoryRow {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Hybrid search: vector KNN + FTS5 BM25 → RRF merge → filter → budget → track.
+/// Hybrid search: vector KNN + FTS5 BM25 → RRF merge → filter → rank → (optional
+/// one-hop relation expansion) → pack → track.
 pub fn recall_by_query(
     conn: &Connection,
     query_embedding: &[f32],
@@ -196,7 +350,181 @@ pub fn recall_by_query(
     filter: &SearchFilter,
     config: &SearchConfig,
 ) -> Result<RecallResponse> {
-    let candidate_limit = config.max_results * 3;
+    recall_by_query_at(
+        conn,
+        query_embedding,
+        query_text,
+        filter,
+        config,
+        crate::clock::now(),
+    )
+}
+
+/// [`recall_by_query`] at an explicit `now`. Effective confidence is computed once
+/// per row from this snapshot, before access tracking touches the returned rows.
+pub fn recall_by_query_at(
+    conn: &Connection,
+    query_embedding: &[f32],
+    query_text: &str,
+    filter: &SearchFilter,
+    config: &SearchConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RecallResponse> {
+    let ranked = query_candidates(conn, query_embedding, query_text, filter, config, now)?;
+    let total_matched = ranked.items.len();
+    let order = ranked.order();
+    let mut vias = ranked.vias;
+    let items = ranked.items.into_iter().map(|(mem, score)| {
+        let relations = if mem.memory_type == "entity" {
+            fetch_relation_previews(conn, &mem.id, &filter.group, config.relation_preview_limit)?
+        } else {
+            None
+        };
+        Ok(SearchResult {
+            via: vias.remove(&mem.id),
+            successor_status: successor_status(conn, mem.superseded_by.as_deref(), &filter.group)?,
+            id: mem.id,
+            memory_type: mem.memory_type,
+            content: mem.content,
+            confidence: mem.confidence,
+            effective_confidence: mem.effective_confidence,
+            score,
+            created_at: mem.created_at,
+            metadata: mem.metadata,
+            relations,
+            superseded_by: mem.superseded_by,
+            truncated: false,
+            explain: None,
+        })
+    });
+    let (mut results, token_estimate) = pack(items, config.max_results, config.token_budget)?;
+    let explain = ranked.explain.map(|mut state| {
+        for r in &mut results {
+            r.explain = state.per_result.remove(&r.id);
+        }
+        state.finish(&order, results.len(), config.max_results)
+    });
+    // Access tracking runs last, so a recall that fails touches nothing.
+    if config.touches() {
+        let returned: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+        update_access(conn, &returned)?;
+    }
+    Ok(RecallResponse {
+        results,
+        total_matched,
+        token_estimate,
+        explain,
+    })
+}
+
+/// [`recall_by_query`] returning compact summaries. The budget is applied to the
+/// summaries themselves, not to the full content they were cut from.
+pub fn recall_summary_by_query(
+    conn: &Connection,
+    query_embedding: &[f32],
+    query_text: &str,
+    filter: &SearchFilter,
+    config: &SearchConfig,
+) -> Result<RecallSummaryResponse> {
+    let now = crate::clock::now();
+    let ranked = query_candidates(conn, query_embedding, query_text, filter, config, now)?;
+    let total_matched = ranked.items.len();
+    let order = ranked.order();
+    let mut vias = ranked.vias;
+    let items = ranked.items.into_iter().map(|(mem, score)| {
+        Ok(SummaryResult {
+            via: vias.remove(&mem.id),
+            successor_status: successor_status(conn, mem.superseded_by.as_deref(), &filter.group)?,
+            preview: truncate_preview(&mem.content, 80),
+            id: mem.id,
+            memory_type: mem.memory_type,
+            score,
+            superseded_by: mem.superseded_by,
+            truncated: false,
+            explain: None,
+        })
+    });
+    let (mut results, token_estimate) = pack(items, config.max_results, config.token_budget)?;
+    let explain = ranked.explain.map(|mut state| {
+        for r in &mut results {
+            r.explain = state.per_result.remove(&r.id);
+        }
+        state.finish(&order, results.len(), config.max_results)
+    });
+    if config.touches() {
+        let returned: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
+        update_access(conn, &returned)?;
+    }
+    Ok(RecallSummaryResponse {
+        results,
+        total_matched,
+        token_estimate,
+        explain,
+    })
+}
+
+/// Ranked, filtered query candidates (seeds, plus expanded neighbours when asked),
+/// before packing.
+struct Ranked {
+    items: Vec<(MemoryRow, f64)>,
+    /// Provenance of expanded neighbours, keyed by ID.
+    vias: HashMap<String, Via>,
+    /// Diagnostics, only with `explain`.
+    explain: Option<ExplainState>,
+}
+
+impl Ranked {
+    /// Ranked IDs (only collected when explaining).
+    fn order(&self) -> Vec<String> {
+        if self.explain.is_some() {
+            self.items.iter().map(|(m, _)| m.id.clone()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExplainState {
+    per_result: HashMap<String, ResultExplain>,
+    excluded: Vec<ExcludedCandidate>,
+    hidden: usize,
+}
+
+impl ExplainState {
+    /// Add cut reasons for ranked candidates that packing did not return: the cap if it
+    /// was reached, otherwise the budget (packing stops at the first that doesn't fit).
+    fn finish(mut self, order: &[String], returned: usize, max_results: usize) -> RecallExplain {
+        let reason = if returned >= max_results {
+            "max_results"
+        } else {
+            "token_budget"
+        };
+        for id in order.iter().skip(returned) {
+            self.excluded.push(ExcludedCandidate {
+                id: id.clone(),
+                reason,
+            });
+        }
+        RecallExplain {
+            excluded: self.excluded,
+            hidden_candidates: self.hidden,
+        }
+    }
+}
+
+fn query_candidates(
+    conn: &Connection,
+    query_embedding: &[f32],
+    query_text: &str,
+    filter: &SearchFilter,
+    config: &SearchConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Ranked> {
+    let clock = super::decay::DecayClock::load(conn, config.half_lives, now);
+    let candidate_limit = (config.max_results.saturating_mul(3))
+        .max(config.candidate_limit)
+        .min(MAX_CANDIDATE_LIMIT);
 
     // 1. Vector KNN search
     let vec_results = vector_search(conn, query_embedding, candidate_limit)?;
@@ -212,97 +540,149 @@ pub fn recall_by_query(
     let memories = fetch_memories(conn, &candidate_ids)?;
 
     // 5. Post-filter and build ordered results
+    let mut explain = config.explain.then(ExplainState::default);
+    let channel_ranks = |list: &[(String, f64)]| -> HashMap<String, (usize, f64)> {
+        list.iter()
+            .enumerate()
+            .map(|(i, (id, v))| (id.clone(), (i + 1, *v)))
+            .collect()
+    };
+    let (vec_ranks, fts_ranks) = if config.explain {
+        (channel_ranks(&vec_results), channel_ranks(&fts_results))
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
     let mut filtered: Vec<(MemoryRow, f64)> = Vec::new();
-    for (id, score) in &merged {
-        if let Some(mem) = memories.get(id.as_str()) {
-            // Skip superseded
-            if mem.superseded_by.is_some() {
-                continue;
-            }
-            // Scope visibility: global, or group-scoped in the caller's group
-            if !visible_to_group(&mem.scope, mem.source_group.as_deref(), &filter.group) {
-                continue;
-            }
-            // If caller specified scope filter, enforce it
-            if let Some(ref scope_filter) = filter.scope
-                && mem.scope != scope_filter.as_str()
-            {
-                continue;
-            }
-            // Type filter
-            if let Some(ref type_filter) = filter.memory_type
-                && mem.memory_type != type_filter.as_str()
-            {
-                continue;
-            }
-            // Confidence floor
-            if mem.confidence < filter.min_confidence {
-                continue;
-            }
-            filtered.push((
-                MemoryRow {
-                    id: mem.id.clone(),
-                    memory_type: mem.memory_type.clone(),
-                    content: mem.content.clone(),
-                    source_group: mem.source_group.clone(),
-                    scope: mem.scope.clone(),
-                    confidence: mem.confidence,
-                    access_count: mem.access_count,
-                    superseded_by: mem.superseded_by.clone(),
-                    created_at: mem.created_at.clone(),
-                    metadata: mem.metadata.clone(),
-                },
-                *score,
-            ));
-        }
-    }
-
-    let total_matched = filtered.len();
-
-    // 6. Token budget enforcement
-    let mut token_sum = 0usize;
-    let mut budgeted: Vec<(MemoryRow, f64)> = Vec::new();
-    for (mem, score) in filtered {
-        let tokens = mem.content.len() / 4;
-        if !budgeted.is_empty() && token_sum + tokens > config.token_budget {
-            break;
-        }
-        token_sum += tokens;
-        budgeted.push((mem, score));
-        if budgeted.len() >= config.max_results {
-            break;
-        }
-    }
-
-    // 7. Access tracking
-    let returned_ids: Vec<&str> = budgeted.iter().map(|(m, _)| m.id.as_str()).collect();
-    update_access(conn, &returned_ids)?;
-
-    // 8. Build response with entity-aware relation fetching
-    let mut results: Vec<SearchResult> = Vec::with_capacity(budgeted.len());
-    for (mem, score) in budgeted {
-        let relations = if mem.memory_type == "entity" {
-            fetch_relation_previews(conn, &mem.id, &filter.group, config.relation_preview_limit)
-                .unwrap_or(None)
-        } else {
-            None
+    let mut invalid_timestamps = 0usize;
+    for (id, rrf) in &merged {
+        let Some(mem) = memories.get(id.as_str()) else {
+            continue;
         };
-        results.push(SearchResult {
-            id: mem.id,
-            memory_type: mem.memory_type,
-            content: mem.content,
-            confidence: mem.confidence,
+        // Visibility first: global, or group-scoped in the caller's group. A hidden
+        // candidate is only ever counted, never named.
+        if !visible_to_group(&mem.scope, mem.source_group.as_deref(), &filter.group) {
+            if let Some(e) = explain.as_mut() {
+                e.hidden += 1;
+            }
+            continue;
+        }
+        let mut reason = match mem.superseded_by.as_deref() {
+            None => None,
+            // Forgotten never; superseded only in history mode.
+            Some("forgotten") => Some("forgotten"),
+            Some(_) if filter.include_superseded => None,
+            Some(_) => Some("superseded"),
+        };
+        if reason.is_none()
+            && let Some(ref scope_filter) = filter.scope
+            && mem.scope != scope_filter.as_str()
+        {
+            reason = Some("scope_filter");
+        }
+        if reason.is_none()
+            && let Some(ref type_filter) = filter.memory_type
+            && mem.memory_type != type_filter.as_str()
+        {
+            reason = Some("type_filter");
+        }
+        let eff = if reason.is_none() {
+            // Confidence floor, on effective (decayed) confidence
+            let eff = clock.effective(
+                &mem.memory_type,
+                mem.confidence,
+                mem.last_accessed.as_deref(),
+                &mem.created_at,
+            );
+            if !eff.timestamps_valid {
+                invalid_timestamps += 1;
+            }
+            if eff.value < filter.min_confidence {
+                reason = Some("min_confidence");
+            }
+            eff.value
+        } else {
+            0.0
+        };
+        if let Some(reason) = reason {
+            if let Some(e) = explain.as_mut() {
+                e.excluded.push(ExcludedCandidate {
+                    id: id.clone(),
+                    reason,
+                });
+            }
+            continue;
+        }
+        let score = ranking_score(*rrf, eff, config.confidence_weight);
+        if let Some(e) = explain.as_mut() {
+            let v = vec_ranks.get(id);
+            e.per_result.insert(
+                id.clone(),
+                ResultExplain {
+                    vector_rank: v.map(|x| x.0),
+                    vector_distance: v.map(|x| x.1),
+                    fts_rank: fts_ranks.get(id).map(|x| x.0),
+                    rrf: Some(*rrf),
+                    effective_confidence: eff,
+                    score,
+                },
+            );
+        }
+        filtered.push((
+            MemoryRow {
+                id: mem.id.clone(),
+                memory_type: mem.memory_type.clone(),
+                content: mem.content.clone(),
+                source_group: mem.source_group.clone(),
+                scope: mem.scope.clone(),
+                confidence: mem.confidence,
+                effective_confidence: eff,
+                access_count: mem.access_count,
+                last_accessed: mem.last_accessed.clone(),
+                superseded_by: mem.superseded_by.clone(),
+                created_at: mem.created_at.clone(),
+                metadata: mem.metadata.clone(),
+            },
             score,
-            created_at: mem.created_at,
-            metadata: mem.metadata,
-            relations,
-        });
+        ));
+    }
+    // Rank on the final score before any cap or budget, so the right items survive
+    // truncation. Ties: newer first, then ID, so the order never depends on HashMap
+    // iteration.
+    sort_ranked(&mut filtered);
+    if invalid_timestamps > 0 {
+        tracing::warn!(
+            count = invalid_timestamps,
+            "recall: memories with unparseable timestamps (treated as undecayed)"
+        );
     }
 
-    Ok(RecallResponse {
-        results,
-        total_matched,
-        token_estimate: token_sum,
+    // 6. One-hop relation expansion from the top seeds
+    let mut vias = HashMap::new();
+    if filter.expand_relations {
+        let expanded = expand(conn, &filtered, filter, &clock)?;
+        vias = expanded.vias;
+        if let Some(e) = explain.as_mut() {
+            for (m, score) in &expanded.items {
+                e.per_result.insert(
+                    m.id.clone(),
+                    ResultExplain {
+                        vector_rank: None,
+                        vector_distance: None,
+                        fts_rank: None,
+                        rrf: None,
+                        effective_confidence: m.effective_confidence,
+                        score: *score,
+                    },
+                );
+            }
+        }
+        filtered.extend(expanded.items);
+        sort_ranked(&mut filtered);
+    }
+    Ok(Ranked {
+        items: filtered,
+        vias,
+        explain,
     })
 }
 
@@ -316,21 +696,20 @@ pub fn recall_by_ids(
     conn: &Connection,
     ids: &[String],
     group: &str,
-    relation_preview_limit: usize,
+    config: &SearchConfig,
 ) -> Result<RecallResponse> {
+    let relation_preview_limit = config.relation_preview_limit;
+    let clock = super::decay::DecayClock::load(conn, config.half_lives, crate::clock::now());
     let id_refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
     let memories = fetch_memories(conn, &id_refs)?;
 
     let mut results: Vec<SearchResult> = Vec::new();
-    let mut token_sum = 0usize;
 
     // Preserve input order
     for id in ids {
         if let Some(mem) = memories.get(id.as_str()) {
-            token_sum += mem.content.len() / 4;
             let relations = if mem.memory_type == "entity" {
-                fetch_relation_previews(conn, &mem.id, group, relation_preview_limit)
-                    .unwrap_or(None)
+                fetch_relation_previews(conn, &mem.id, group, relation_preview_limit)?
             } else {
                 None
             };
@@ -339,21 +718,38 @@ pub fn recall_by_ids(
                 memory_type: mem.memory_type.clone(),
                 content: mem.content.clone(),
                 confidence: mem.confidence,
+                effective_confidence: clock
+                    .effective(
+                        &mem.memory_type,
+                        mem.confidence,
+                        mem.last_accessed.as_deref(),
+                        &mem.created_at,
+                    )
+                    .value,
                 score: 1.0, // No search score for direct hydration
                 created_at: mem.created_at.clone(),
                 metadata: mem.metadata.clone(),
                 relations,
+                superseded_by: mem.superseded_by.clone(),
+                successor_status: successor_status(conn, mem.superseded_by.as_deref(), group)?,
+                via: None,
+                truncated: false,
+                explain: None,
             });
         }
     }
 
     let total = results.len();
-    update_access(conn, &id_refs)?;
+    let token_estimate = results.iter().map(estimate_tokens).sum();
+    if config.touches() {
+        update_access(conn, &id_refs)?;
+    }
 
     Ok(RecallResponse {
         results,
         total_matched: total,
-        token_estimate: token_sum,
+        token_estimate,
+        explain: None,
     })
 }
 
@@ -367,18 +763,21 @@ pub fn to_summary(response: &RecallResponse) -> RecallSummaryResponse {
             memory_type: r.memory_type.clone(),
             preview: truncate_preview(&r.content, 80),
             score: r.score,
+            superseded_by: r.superseded_by.clone(),
+            successor_status: r.successor_status,
+            via: r.via.clone(),
+            truncated: false,
+            explain: r.explain.clone(),
         })
         .collect();
 
-    let token_estimate = results
-        .iter()
-        .map(|r| r.preview.len() / 4 + 10) // preview + id/type/score overhead
-        .sum();
+    let token_estimate = results.iter().map(estimate_tokens).sum();
 
     RecallSummaryResponse {
         results,
         total_matched: response.total_matched,
         token_estimate,
+        explain: response.explain.clone(),
     }
 }
 
@@ -388,7 +787,9 @@ pub fn inspect_memory(
     memory_id: &str,
     include_relations: bool,
     include_log: bool,
+    half_lives: super::decay::HalfLives,
 ) -> Result<InspectResponse> {
+    let clock = super::decay::DecayClock::load(conn, half_lives, crate::clock::now());
     // Fetch the memory
     let memory = conn
         .query_row(
@@ -403,6 +804,7 @@ pub fn inspect_memory(
                     memory_type: row.get(1)?,
                     content: row.get(2)?,
                     confidence: row.get(5)?,
+                    effective_confidence: 0.0,
                     access_count: row.get(6)?,
                     last_accessed: row.get(7)?,
                     created_at: row.get(8)?,
@@ -418,6 +820,15 @@ pub fn inspect_memory(
             }
             other => anyhow::anyhow!("database error: {other}"),
         })?;
+    let mut memory = memory;
+    memory.effective_confidence = clock
+        .effective(
+            &memory.memory_type,
+            memory.confidence,
+            memory.last_accessed.as_deref(),
+            &memory.created_at,
+        )
+        .value;
 
     // Fetch relations
     let relations = if include_relations {
@@ -455,6 +866,265 @@ pub fn inspect_memory(
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
+
+/// State of the memory a `superseded_by` pointer names, as seen from `group`. `None`
+/// for active rows and the `"forgotten"` marker. Only a status word is returned, never
+/// the successor's content, and reading it is not an access. A successor the caller
+/// cannot see (group-scoped in another group) is reported as `missing`, like one that
+/// was deleted or has not synced here.
+fn successor_status(
+    conn: &Connection,
+    superseded_by: Option<&str>,
+    group: &str,
+) -> Result<Option<&'static str>> {
+    let successor = match superseded_by {
+        None | Some("forgotten") => return Ok(None),
+        Some(id) => id,
+    };
+    let row: Option<(Option<String>, String, Option<String>)> = conn
+        .query_row(SUCCESSOR_STATE_SQL, params![successor], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    Ok(Some(match row {
+        None => "missing",
+        Some((_, scope, source_group))
+            if !visible_to_group(&scope, source_group.as_deref(), group) =>
+        {
+            "missing"
+        }
+        Some((None, _, _)) => "active",
+        Some((Some(s), _, _)) if s == "forgotten" => "forgotten",
+        Some((Some(_), _, _)) => "superseded",
+    }))
+}
+
+const SUCCESSOR_STATE_SQL: &str =
+    "SELECT superseded_by, scope, source_group FROM memories WHERE id = ?1";
+
+// ── Relation expansion ───────────────────────────────────────────────────────
+
+/// Seeds (top-ranked direct results) that relation expansion starts from.
+pub const EXPANSION_SEEDS: usize = 3;
+/// Neighbours fetched per seed, both directions together, newest relation first.
+pub const EXPANSION_NEIGHBOURS: usize = 10;
+/// A neighbour scores this fraction of its seed's score.
+pub const EXPANSION_FACTOR: f64 = 0.5;
+
+/// One-hop neighbours of `seed`: active, visible to the filter's group, matching its
+/// type and scope filters, newest relation first, at most [`EXPANSION_NEIGHBOURS`]
+/// rows (the limit is in SQL, so a hub returns no more rows). Self-edges are
+/// skipped. Returns `(neighbour_id, predicate, direction)`. `min_confidence` is applied
+/// by the caller, which knows the decay clock.
+pub fn expansion_neighbours(
+    conn: &Connection,
+    seed: &str,
+    filter: &SearchFilter,
+) -> Result<Vec<(String, String, &'static str)>> {
+    let sql = format!(
+        "SELECT n.nb, n.predicate, n.dir FROM ( \
+           SELECT er.object_id AS nb, er.predicate, 'outgoing' AS dir, er.created_at, er.id AS rid \
+             FROM entity_relations er WHERE er.subject_id = ?1 AND er.object_id <> ?1 \
+           UNION ALL \
+           SELECT er.subject_id, er.predicate, 'incoming', er.created_at, er.id \
+             FROM entity_relations er WHERE er.object_id = ?1 AND er.subject_id <> ?1 \
+         ) n JOIN memories m ON m.id = n.nb \
+         WHERE m.superseded_by IS NULL \
+           AND {VISIBLE_TO_GROUP_SQL} \
+           AND (?3 IS NULL OR m.type = ?3) \
+           AND (?4 IS NULL OR m.scope = ?4) \
+         ORDER BY n.created_at DESC, n.rid \
+         LIMIT ?5"
+    );
+    let limit = i64::try_from(EXPANSION_NEIGHBOURS).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![
+                seed,
+                filter.group,
+                filter.memory_type.as_ref().map(|t| t.as_str()),
+                filter.scope.as_ref().map(|s| s.as_str()),
+                limit
+            ],
+            |r| {
+                let dir: String = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    if dir == "outgoing" {
+                        "outgoing"
+                    } else {
+                        "incoming"
+                    },
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Expand the top [`EXPANSION_SEEDS`] of `ranked` (already sorted) one hop. A
+/// neighbour scores `seed_score * EXPANSION_FACTOR`; reached from several seeds or
+/// edges, it keeps its best score and that path's provenance (the higher-ranked seed
+/// and newer edge on ties). A memory that is itself a direct result stays one.
+fn expand(
+    conn: &Connection,
+    ranked: &[(MemoryRow, f64)],
+    filter: &SearchFilter,
+    clock: &super::decay::DecayClock,
+) -> Result<Ranked> {
+    let direct: std::collections::HashSet<&str> =
+        ranked.iter().map(|(m, _)| m.id.as_str()).collect();
+    let mut best: HashMap<String, (f64, Via)> = HashMap::new();
+    for (seed, seed_score) in ranked.iter().take(EXPANSION_SEEDS) {
+        let score = seed_score * EXPANSION_FACTOR;
+        for (nb, predicate, direction) in expansion_neighbours(conn, &seed.id, filter)? {
+            if direct.contains(nb.as_str()) {
+                continue;
+            }
+            let via = Via {
+                id: seed.id.clone(),
+                predicate,
+                direction,
+            };
+            match best.get(&nb) {
+                Some((s, _)) if *s >= score => {}
+                _ => {
+                    best.insert(nb, (score, via));
+                }
+            }
+        }
+    }
+    let ids: Vec<&str> = best.keys().map(String::as_str).collect();
+    let mut rows = fetch_memories(conn, &ids)?;
+    let mut out = Vec::with_capacity(best.len());
+    let mut vias = HashMap::with_capacity(best.len());
+    for (id, (score, via)) in best {
+        let Some(mut mem) = rows.remove(&id) else {
+            continue;
+        };
+        let eff = clock.effective(
+            &mem.memory_type,
+            mem.confidence,
+            mem.last_accessed.as_deref(),
+            &mem.created_at,
+        );
+        if eff.value < filter.min_confidence {
+            continue;
+        }
+        mem.effective_confidence = eff.value;
+        vias.insert(id, via);
+        out.push((mem, score));
+    }
+    Ok(Ranked {
+        items: out,
+        vias,
+        explain: None,
+    })
+}
+
+// ── Packing ───────────────────────────────────────────────────────────────────
+
+/// A result representation that can be packed into a token budget.
+trait Packed: Serialize {
+    /// The text that is cut when the first result alone exceeds the budget.
+    fn text_mut(&mut self) -> &mut String;
+    fn mark_truncated(&mut self);
+}
+
+impl Packed for SearchResult {
+    fn text_mut(&mut self) -> &mut String {
+        &mut self.content
+    }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
+impl Packed for SummaryResult {
+    fn text_mut(&mut self) -> &mut String {
+        &mut self.preview
+    }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
+/// Estimated tokens of one serialized result (`bytes / 4`, rounded up).
+fn estimate_tokens<T: Serialize>(item: &T) -> usize {
+    serde_json::to_string(item).map_or(0, |s| s.len().div_ceil(4))
+}
+
+/// Take results in order until `max_results` or until the next one would exceed
+/// `budget`, counting each result as serialized (with every attached field). The
+/// first result is always returned: if it alone exceeds the budget, its text is cut
+/// on a character boundary until it fits (or is empty) and it is marked `truncated`.
+/// Items after the stopping point are never built. Returns the results and their
+/// total token estimate.
+fn pack<T: Packed>(
+    items: impl Iterator<Item = Result<T>>,
+    max_results: usize,
+    budget: usize,
+) -> Result<(Vec<T>, usize)> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let mut items = items;
+    while out.len() < max_results {
+        let Some(item) = items.next() else {
+            break;
+        };
+        let mut item = item?;
+        let mut tokens = estimate_tokens(&item);
+        if out.is_empty() && tokens > budget {
+            truncate_to_budget(&mut item, budget);
+            tokens = estimate_tokens(&item);
+        } else if used + tokens > budget {
+            break;
+        }
+        used += tokens;
+        out.push(item);
+    }
+    Ok((out, used))
+}
+
+/// Cut the item's text to the longest prefix (on a character boundary) whose
+/// serialized item fits `budget`, or to empty if nothing fits. Binary search, because
+/// JSON escaping makes serialized size grow faster than the text in places.
+fn truncate_to_budget<T: Packed>(item: &mut T, budget: usize) {
+    item.mark_truncated();
+    let text = std::mem::take(item.text_mut());
+    // No prefix longer than the budget in bytes can fit: serializing never shrinks it.
+    let max = budget.saturating_mul(4);
+    let cuts: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .take_while(|&i| i <= max)
+        .collect();
+    let fitting = cuts.partition_point(|&end| {
+        *item.text_mut() = text[..end].to_string();
+        estimate_tokens(item) <= budget
+    });
+    let end = fitting.checked_sub(1).map_or(0, |k| cuts[k]);
+    *item.text_mut() = text[..end].to_string();
+}
+
+/// Default weight of effective confidence in ranking.
+pub const DEFAULT_CONFIDENCE_WEIGHT: f64 = 0.5;
+
+/// Default minimum candidates per retrieval channel.
+pub const DEFAULT_CANDIDATE_LIMIT: usize = 50;
+
+/// Upper bound on candidates per retrieval channel. sqlite-vec rejects a KNN `k` above
+/// 4096, so a larger limit (from config or a large `max_results`) would fail every
+/// query.
+pub const MAX_CANDIDATE_LIMIT: usize = 4096;
+
+/// Final ranking score: RRF relevance scaled by effective confidence.
+pub fn ranking_score(rrf: f64, effective_confidence: f64, weight: f64) -> f64 {
+    rrf * (1.0 - weight + weight * effective_confidence)
+}
 
 /// Default cap on relation previews per entity result in recall.
 pub const DEFAULT_RELATION_PREVIEW_LIMIT: usize = 10;
@@ -620,8 +1290,24 @@ fn rrf_merge(
     }
 
     let mut merged: Vec<(String, f64)> = scores.into_iter().collect();
-    merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Ties (common: crossed ranks in the two channels give equal sums) break by ID, so
+    // the candidate order never depends on HashMap iteration.
+    merged.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
     merged
+}
+
+/// Sort by score descending, then newer `created_at` first, then `id` ascending.
+fn sort_ranked(items: &mut [(MemoryRow, f64)]) {
+    items.sort_by(|(a, sa), (b, sb)| {
+        sb.partial_cmp(sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Batch-fetch memory records by IDs.
@@ -634,7 +1320,7 @@ fn fetch_memories(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Mem
     let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
     let sql = format!(
         "SELECT id, type, content, source_group, scope, confidence, access_count, \
-         superseded_by, created_at, metadata \
+         superseded_by, created_at, metadata, last_accessed \
          FROM memories WHERE id IN ({})",
         placeholders.join(", ")
     );
@@ -656,7 +1342,9 @@ fn fetch_memories(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Mem
                 source_group: row.get(3)?,
                 scope: row.get(4)?,
                 confidence: row.get(5)?,
+                effective_confidence: 0.0,
                 access_count: row.get(6)?,
+                last_accessed: row.get(10)?,
                 superseded_by: row.get(7)?,
                 created_at: row.get(8)?,
                 metadata: metadata_str.and_then(|s| serde_json::from_str(&s).ok()),
@@ -676,7 +1364,7 @@ fn update_access(conn: &Connection, ids: &[&str]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let mut stmt = conn.prepare(
         "UPDATE memories SET access_count = access_count + 1, last_accessed = ?1 WHERE id = ?2",
     )?;
@@ -687,7 +1375,7 @@ fn update_access(conn: &Connection, ids: &[&str]) -> Result<()> {
 }
 
 /// Truncate content to max_chars, appending "..." if truncated.
-fn truncate_preview(content: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_preview(content: &str, max_chars: usize) -> String {
     if content.len() <= max_chars {
         content.to_string()
     } else {
@@ -763,6 +1451,8 @@ mod tests {
             scope: None,
             group: group.to_string(),
             min_confidence: 0.1,
+            include_superseded: false,
+            expand_relations: false,
         }
     }
 
@@ -772,6 +1462,11 @@ mod tests {
             token_budget: 4000,
             rrf_k: 60,
             relation_preview_limit: DEFAULT_RELATION_PREVIEW_LIMIT,
+            half_lives: Default::default(),
+            confidence_weight: crate::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+            candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
+            track_access: true,
+            explain: false,
         }
     }
 
@@ -921,6 +1616,8 @@ mod tests {
             scope: None,
             group: "default".to_string(),
             min_confidence: 0.1,
+            include_superseded: false,
+            expand_relations: false,
         };
 
         let response = recall_by_query(
@@ -1034,6 +1731,11 @@ mod tests {
             token_budget: 50, // Very tight budget — ~200 chars
             rrf_k: 60,
             relation_preview_limit: DEFAULT_RELATION_PREVIEW_LIMIT,
+            half_lives: Default::default(),
+            confidence_weight: crate::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+            candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
+            track_access: true,
+            explain: false,
         };
 
         let response = recall_by_query(
@@ -1058,13 +1760,20 @@ mod tests {
                 memory_type: "semantic".to_string(),
                 content: "This is a fairly long piece of content that should be truncated to eighty characters when shown in summary mode for progressive disclosure".to_string(),
                 confidence: 0.9,
+                effective_confidence: 0.9,
                 score: 0.03,
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 metadata: None,
                 relations: None,
+                superseded_by: None,
+                successor_status: None,
+                via: None,
+                truncated: false,
+                explain: None,
             }],
             total_matched: 1,
             token_estimate: 35,
+            explain: None,
         };
 
         let summary = to_summary(&response);
@@ -1099,7 +1808,7 @@ mod tests {
             &conn,
             &[id_b.clone(), id_a.clone()],
             "default",
-            DEFAULT_RELATION_PREVIEW_LIMIT,
+            &SearchConfig::default(),
         )
         .unwrap();
 
@@ -1193,7 +1902,7 @@ mod tests {
             &embedding_a(),
         );
 
-        let response = inspect_memory(&conn, &id, false, false).unwrap();
+        let response = inspect_memory(&conn, &id, false, false, Default::default()).unwrap();
         assert_eq!(response.memory.id, id);
         assert_eq!(response.memory.memory_type, "semantic");
         assert_eq!(response.memory.content, "Inspectable memory content");
@@ -1215,7 +1924,7 @@ mod tests {
             &embedding_a(),
         );
 
-        let response = inspect_memory(&conn, &id, false, true).unwrap();
+        let response = inspect_memory(&conn, &id, false, true, Default::default()).unwrap();
         assert!(response.log.is_some());
         let log = response.log.unwrap();
         assert!(!log.is_empty());
@@ -1225,7 +1934,7 @@ mod tests {
     #[test]
     fn test_inspect_memory_not_found() {
         let conn = test_db();
-        let result = inspect_memory(&conn, "nonexistent-id", false, false);
+        let result = inspect_memory(&conn, "nonexistent-id", false, false, Default::default());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("memory not found"));
     }
@@ -1356,5 +2065,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn row(id: &str, created_at: &str) -> MemoryRow {
+        MemoryRow {
+            id: id.into(),
+            memory_type: "semantic".into(),
+            content: String::new(),
+            source_group: None,
+            scope: "global".into(),
+            confidence: 1.0,
+            effective_confidence: 1.0,
+            access_count: 0,
+            last_accessed: None,
+            superseded_by: None,
+            created_at: created_at.into(),
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn ranking_ties_break_by_newer_then_id() {
+        let mut v = vec![
+            (row("b", "2026-01-01T00:00:00Z"), 0.5),
+            (row("a", "2026-01-01T00:00:00Z"), 0.5),
+            (row("c", "2026-02-01T00:00:00Z"), 0.5),
+            (row("d", "2025-01-01T00:00:00Z"), 0.9),
+        ];
+        sort_ranked(&mut v);
+        let ids: Vec<&str> = v.iter().map(|(r, _)| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["d", "c", "a", "b"]);
+    }
+
+    #[test]
+    fn ranking_score_weights() {
+        assert_eq!(ranking_score(0.02, 0.3, 0.0), 0.02);
+        assert!((ranking_score(0.02, 0.3, 1.0) - 0.006).abs() < 1e-12);
+        assert!((ranking_score(0.02, 0.3, 0.5) - 0.013).abs() < 1e-12);
     }
 }

@@ -26,7 +26,28 @@ pub struct StoreMemoryResult {
     /// existed; nothing was written. Internal only: never serialized to MCP clients.
     #[serde(skip)]
     pub already_exists: bool,
+    /// Active memories of the same type, visible to the storing group, that are similar
+    /// but below the dedup threshold (at most 3, most similar first). A hint to
+    /// re-store with `supersedes` if one of them is now outdated. Best-effort: only
+    /// the 20 nearest vectors are considered. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub similar: Vec<SimilarMemory>,
 }
+
+/// A near-duplicate reported by [`StoreMemoryResult::similar`].
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SimilarMemory {
+    pub id: String,
+    /// About the first 100 bytes of content, cut on a character boundary.
+    pub preview: String,
+    /// Cosine similarity to the stored content.
+    pub similarity: f64,
+}
+
+/// Maximum entries in [`StoreMemoryResult::similar`].
+pub const MAX_SIMILAR: usize = 3;
+/// Nearest vectors scanned for dedup and similar warnings.
+const NEIGHBOR_WINDOW: i64 = 20;
 
 /// A memory to insert. `id`, `created_at` and `updated_at` are normally generated;
 /// replication (import, sync) supplies them to preserve identity across machines.
@@ -49,6 +70,14 @@ pub struct NewMemory<'a> {
     /// Emit replication ops (`memory.put`, `memory.supersede`) for this insert. `true`
     /// for every local mutation; sync apply sets it to `false` so ops never echo.
     pub emit: bool,
+    /// Local `last_accessed` for the new row. Import and sync apply set it to the
+    /// arrival time, so a memory created long ago elsewhere doesn't arrive pre-aged
+    /// (wall-clock decay counts from the last local touch). Local only; never
+    /// replicated. Ignored when the ID already exists (nothing is written then).
+    pub initial_last_accessed: Option<&'a str>,
+    /// Report near-duplicates with cosine in `[similar_threshold, dedup_threshold)` in
+    /// the result. `None` (import, sync, maintenance) skips the check.
+    pub similar_threshold: Option<f64>,
 }
 
 impl<'a> NewMemory<'a> {
@@ -73,6 +102,8 @@ impl<'a> NewMemory<'a> {
             created_at: None,
             updated_at: None,
             emit: true,
+            initial_last_accessed: None,
+            similar_threshold: None,
         }
     }
 }
@@ -139,6 +170,7 @@ pub(crate) fn store_new_memory_tx(
                 deduplicated: false,
                 superseded: None,
                 already_exists: true,
+                similar: Vec::new(),
             });
         }
     }
@@ -150,10 +182,17 @@ pub(crate) fn store_new_memory_tx(
         validate_supersede_target(tx, old_id)?;
     }
 
-    // 2. Dedup gate (skipped for explicit replacements)
+    // 2. One KNN fetch serves both the dedup gate and the similar warnings.
+    let neighbors = if dedup_threshold.is_some() || new.similar_threshold.is_some() {
+        nearest_neighbors(tx, embedding)?
+    } else {
+        Vec::new()
+    };
+
+    // 3. Dedup gate (skipped for explicit replacements)
     if new.supersedes.is_none()
         && let Some(threshold) = dedup_threshold
-        && let Some(existing_id) = check_dedup(tx, memory_type, embedding, threshold)?
+        && let Some(existing_id) = dedup_match(&neighbors, memory_type, threshold)
     {
         update_dedup_match(tx, &existing_id)?;
         write_audit_log(
@@ -168,25 +207,39 @@ pub(crate) fn store_new_memory_tx(
             deduplicated: true,
             superseded: None,
             already_exists: false,
+            similar: Vec::new(),
         });
     }
 
-    // 3. UUID v7 unless supplied
-    let id = match new.id {
-        Some(id) => id.to_string(),
-        None => uuid::Uuid::now_v7().to_string(),
+    // 4. Similar-but-distinct warnings (local hint only; nothing is written)
+    let similar = match new.similar_threshold {
+        Some(lo) => similar_matches(
+            &neighbors,
+            memory_type,
+            new.group.unwrap_or_default(),
+            lo,
+            dedup_threshold.unwrap_or(1.0),
+            new.supersedes,
+        ),
+        None => Vec::new(),
     };
 
-    // 4. Insert into memories table
+    // 5. UUID v7 unless supplied
+    let id = match new.id {
+        Some(id) => id.to_string(),
+        None => crate::clock::new_id(),
+    };
+
+    // 6. Insert into memories table
     let rowid = insert_memory(tx, &id, new)?;
 
-    // 5. Sync FTS5 index
+    // 7. Sync FTS5 index
     insert_fts(tx, rowid, new.content, &id, memory_type)?;
 
-    // 6. Insert embedding vector
+    // 8. Insert embedding vector
     insert_vec(tx, &id, embedding)?;
 
-    // 7. Handle supersession
+    // 9. Handle supersession
     let superseded = if let Some(old_id) = new.supersedes {
         set_superseded(tx, old_id, &id)?;
         write_audit_log(
@@ -200,10 +253,10 @@ pub(crate) fn store_new_memory_tx(
         None
     };
 
-    // 8. Audit log for the new memory
+    // 10. Audit log for the new memory
     write_audit_log(tx, "create", &id, None)?;
 
-    // 9. Replication ops (same transaction as the state change)
+    // 11. Replication ops (same transaction as the state change)
     if new.emit {
         crate::sync::log::emit_put_for(tx, &id)?;
         if let Some(old_id) = new.supersedes {
@@ -223,63 +276,120 @@ pub(crate) fn store_new_memory_tx(
         deduplicated: false,
         superseded,
         already_exists: false,
+        similar,
     })
 }
 
-/// Check for duplicate memories of the same type with cosine similarity above threshold.
-///
-/// Uses sqlite-vec KNN to find nearest neighbors, then filters by type and threshold.
-/// Returns `Some(existing_id)` if a duplicate is found.
-fn check_dedup(
-    conn: &Transaction,
-    memory_type: MemoryType,
-    embedding: &[f32],
-    threshold: f64,
-) -> Result<Option<String>> {
-    let embedding_bytes = embedding_to_bytes(embedding);
-    let max_distance = super::cosine_threshold_to_l2(threshold);
-
-    let mut stmt = conn.prepare(
-        "SELECT id, distance FROM memories_vec WHERE embedding MATCH ?1 ORDER BY distance LIMIT 20",
-    )?;
-
-    let candidates: Vec<(String, f64)> = stmt
-        .query_map(params![embedding_bytes], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for (candidate_id, distance) in candidates {
-        // Results are ordered by distance — stop once we're past the threshold
-        if distance > max_distance {
-            break;
-        }
-
-        // Check if candidate has the same type and is not superseded
-        let row: Option<(String, Option<String>)> = conn
-            .query_row(
-                "SELECT type, superseded_by FROM memories WHERE id = ?1",
-                params![candidate_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-
-        if let Some((candidate_type, superseded_by)) = row
-            && candidate_type == memory_type.as_str()
-            && superseded_by.is_none()
-        {
-            return Ok(Some(candidate_id));
-        }
-    }
-
-    Ok(None)
+/// A neighbour of the stored embedding, with what dedup and warnings need.
+struct Neighbor {
+    id: String,
+    distance: f64,
+    memory_type: String,
+    active: bool,
+    scope: String,
+    source_group: Option<String>,
+    content: String,
 }
 
-/// Bump an existing memory's confidence and access count (dedup match).
+/// Read-only: the active memory the dedup gate would update instead of storing this
+/// embedding as a new memory of `memory_type`, if any, with its L2 distance. Used by
+/// previews; the same window and predicate as the gate.
+pub(crate) fn find_dedup_match(
+    conn: &Connection,
+    embedding: &[f32],
+    memory_type: MemoryType,
+    threshold: f64,
+) -> Result<Option<(String, f64)>> {
+    let neighbors = nearest_neighbors(conn, embedding)?;
+    Ok(
+        dedup_match(&neighbors, memory_type, threshold).and_then(|id| {
+            neighbors
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| (id.clone(), n.distance))
+        }),
+    )
+}
+
+/// The [`NEIGHBOR_WINDOW`] nearest vectors, nearest first, joined to their rows.
+fn nearest_neighbors(conn: &Connection, embedding: &[f32]) -> Result<Vec<Neighbor>> {
+    let embedding_bytes = embedding_to_bytes(embedding);
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.distance, m.type, m.superseded_by IS NULL, m.scope, m.source_group, m.content \
+         FROM (SELECT id, distance FROM memories_vec WHERE embedding MATCH ?1 \
+               ORDER BY distance LIMIT ?2) v \
+         JOIN memories m ON m.id = v.id \
+         ORDER BY v.distance",
+    )?;
+    let rows = stmt
+        .query_map(params![embedding_bytes, NEIGHBOR_WINDOW], |row| {
+            Ok(Neighbor {
+                id: row.get(0)?,
+                distance: row.get(1)?,
+                memory_type: row.get(2)?,
+                active: row.get(3)?,
+                scope: row.get(4)?,
+                source_group: row.get(5)?,
+                content: row.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// L2 distance between unit vectors to cosine similarity: `cos = 1 - d² / 2`.
+fn l2_to_cosine(distance: f64) -> f64 {
+    1.0 - distance * distance / 2.0
+}
+
+/// Dedup: the nearest active memory of the same type with cosine ≥ `threshold`
+/// (any group). Unchanged policy.
+fn dedup_match(neighbors: &[Neighbor], memory_type: MemoryType, threshold: f64) -> Option<String> {
+    let max_distance = super::cosine_threshold_to_l2(threshold);
+    neighbors
+        .iter()
+        .take_while(|n| n.distance <= max_distance)
+        .find(|n| n.active && n.memory_type == memory_type.as_str())
+        .map(|n| n.id.clone())
+}
+
+/// Warnings: active memories of the same type, visible to `group`, with cosine in
+/// `[lo, hi)`, excluding the memory being superseded. Nearest first, at most
+/// [`MAX_SIMILAR`].
+fn similar_matches(
+    neighbors: &[Neighbor],
+    memory_type: MemoryType,
+    group: &str,
+    lo: f64,
+    hi: f64,
+    exclude: Option<&str>,
+) -> Vec<SimilarMemory> {
+    neighbors
+        .iter()
+        .filter(|n| n.active && n.memory_type == memory_type.as_str())
+        .filter(|n| Some(n.id.as_str()) != exclude)
+        .filter(|n| {
+            crate::memory::search::visible_to_group(&n.scope, n.source_group.as_deref(), group)
+        })
+        .map(|n| (n, l2_to_cosine(n.distance)))
+        .filter(|(_, cos)| *cos >= lo && *cos < hi)
+        .take(MAX_SIMILAR)
+        .map(|(n, cos)| SimilarMemory {
+            id: n.id.clone(),
+            preview: crate::memory::search::truncate_preview(&n.content, 100),
+            similarity: cos,
+        })
+        .collect()
+}
+
+/// Bump an existing memory's confidence and access count (dedup match). A dedup hit
+/// is a local touch, so it also restarts the decay clock (`last_accessed`); without
+/// that, re-storing a faded memory would raise its base but leave it effectively
+/// decayed and eligible for cleanup. Local only: dedup emits no op.
 fn update_dedup_match(conn: &Transaction, memory_id: &str) -> Result<()> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     conn.execute(
-        "UPDATE memories SET updated_at = ?1, confidence = MIN(confidence + 0.1, 1.0), access_count = access_count + 1 WHERE id = ?2",
+        "UPDATE memories SET updated_at = ?1, last_accessed = ?1, confidence = MIN(confidence + 0.1, 1.0), access_count = access_count + 1 WHERE id = ?2",
         params![now, memory_id],
     )?;
     Ok(())
@@ -287,14 +397,14 @@ fn update_dedup_match(conn: &Transaction, memory_id: &str) -> Result<()> {
 
 /// Insert a new memory row. Returns the SQLite rowid for FTS5 sync.
 fn insert_memory(conn: &Transaction, id: &str, new: &NewMemory<'_>) -> Result<i64> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let created_at = new.created_at.unwrap_or(&now);
     let updated_at = new.updated_at.unwrap_or(created_at);
     let metadata_json = new.metadata.map(serde_json::to_string).transpose()?;
 
     conn.execute(
-        "INSERT INTO memories (id, type, content, source_group, scope, confidence, access_count, created_at, updated_at, metadata) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)",
+        "INSERT INTO memories (id, type, content, source_group, scope, confidence, access_count, created_at, updated_at, metadata, last_accessed) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
         params![
             id,
             new.memory_type.as_str(),
@@ -305,6 +415,7 @@ fn insert_memory(conn: &Transaction, id: &str, new: &NewMemory<'_>) -> Result<i6
             created_at,
             updated_at,
             metadata_json,
+            new.initial_last_accessed,
         ],
     )?;
 
@@ -389,7 +500,7 @@ pub(crate) fn write_audit_log(
     memory_id: &str,
     details: Option<&serde_json::Value>,
 ) -> Result<()> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     let details_json = details.map(|d| d.to_string());
     conn.execute(
         "INSERT INTO memory_log (operation, memory_id, details, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -402,9 +513,6 @@ pub(crate) fn write_audit_log(
 fn embedding_to_bytes(embedding: &[f32]) -> &[u8] {
     super::embedding_to_bytes(embedding)
 }
-
-// Import the optional extension for rusqlite
-use rusqlite::OptionalExtension;
 
 #[cfg(test)]
 mod tests {

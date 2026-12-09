@@ -50,12 +50,19 @@ fn superseded_memory_excluded_from_search() {
         scope: None,
         group: "default".to_string(),
         min_confidence: 0.0,
+        include_superseded: false,
+        expand_relations: false,
     };
     let config = SearchConfig {
         max_results: 10,
         token_budget: 10000,
         rrf_k: 60,
         relation_preview_limit: loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+        half_lives: Default::default(),
+        confidence_weight: loci::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+        candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
+        track_access: true,
+        explain: false,
     };
 
     let response = recall_by_query(&conn, &emb_a, "user prefers", &filter, &config).unwrap();

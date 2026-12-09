@@ -103,6 +103,12 @@ never runs similarity dedup.
 maintenance; replicating them would make the stores thrash. `confidence` is replicated
 only as its value at creation.
 
+- **Decay** is computed at read time from wall-clock half-lives and the memory's last
+  *local* touch (`last_accessed`: a recall, a dedup hit, or arrival), never written back. A memory that arrives through sync
+  or import gets `last_accessed` = its arrival time on this machine, so it doesn't arrive
+  pre-aged; that value stays local. The `decay_epoch` in `schema_meta` (set when an
+  existing database was upgraded to schema v5) is local too.
+
 - **Compaction** *is* replicated, expressed as the ordinary ops it consists of: a
   `memory.put` for the summary plus one `memory.supersede` per original. If both machines
   compact the same originals, the result is a fork you can consolidate.

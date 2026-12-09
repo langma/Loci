@@ -19,12 +19,12 @@ flowchart TD
     style EN fill:#f3e5f5,stroke:#7b1fa2
 ```
 
-| Type | Use When | Default Scope | Decay Rate |
+| Type | Use When | Default Scope | Decay (half-life since last local touch) |
 |------|----------|---------------|------------|
-| `episodic` | Something happened | `group` | 0.95×/cycle, compacts after 30d |
-| `semantic` | A fact is known | `global` | 0.99×/cycle, stable |
-| `procedural` | A process is learned | `global` | 0.99×/cycle, stable |
-| `entity` | A person/thing exists | `global` | 0.99×/cycle, has relations |
+| `episodic` | Something happened | `group` | 95 days, compacts after 30d |
+| `semantic` | A fact is known | `global` | 480 days, stable |
+| `procedural` | A process is learned | `global` | 480 days, stable |
+| `entity` | A person/thing exists | `global` | 480 days, has relations |
 
 ---
 
@@ -53,7 +53,9 @@ Store a new memory or update an existing near-duplicate.
 | `supersedes` | string | no | | ID of memory this replaces |
 | `confidence` | float | no | 1.0 | 0.0–1.0 |
 
-> **Dedup:** If content is >0.92 cosine similar to an existing same-type memory, the existing one is updated (confidence boosted, timestamp bumped) instead of creating a duplicate.
+> **Dedup:** If content is ≥0.92 cosine similar to an existing same-type memory, the existing one is updated (confidence boosted, timestamp bumped) instead of creating a duplicate. Skipped when `supersedes` is set.
+
+> **Similar:** Active same-type memories visible to your group with cosine in `[0.80, 0.92)` come back as `similar: [{id, preview, similarity}]` (at most 3). If one is outdated, store again with `supersedes`. Omitted when empty.
 
 ---
 
@@ -80,8 +82,12 @@ Search by query or hydrate by IDs.
 | `group` | string | no | env/config | Group for scope filtering |
 | `max_results` | int | no | 5 | Range: 1–20 |
 | `summary_only` | bool | no | false | Compact index mode |
-| `token_budget` | int | no | 4000 | Max estimated tokens |
-| `min_confidence` | float | no | 0.1 | Floor filter |
+| `token_budget` | int | no | 4000 | Max estimated tokens of the serialized results; an oversized first result is cut and marked `truncated` |
+| `min_confidence` | float | no | 0.1 | Floor on effective confidence |
+| `track_access` | bool | no | true | `false`: a read that changes nothing |
+| `explain` | bool | no | false | Ranks, scores and cut reasons; never touches access stats |
+| `include_superseded` | bool | no | false | Also return outdated (superseded) memories, with `superseded_by` and `successor_status` |
+| `expand_relations` | bool | no | false | Also return entities one relation away from the top 3 results, marked `via: {id, predicate, direction}` |
 
 **Recommended two-step pattern:**
 
@@ -166,6 +172,7 @@ loci model download                 # Pre-download embedding model
 
 # Search
 loci search "rust async patterns"   # Hybrid search from terminal
+loci search "x" --explain           # ...with ranks, scores and why candidates were cut
 
 # Inspect
 loci stats                          # Global stats
@@ -178,7 +185,9 @@ loci import backup.json             # Import (re-embeds)
 loci reset                          # Delete everything (confirms)
 
 # Maintenance
-loci compact                        # Decay + compact + promote
+loci compact                        # Compact + promote (decay is computed at read time)
+loci compact --dry-run              # Preview what compact would do; change nothing
+LOCI_LOG_LEVEL=warn loci eval tests/fixtures/eval/*.json  # Retrieval quality on fixtures (--real-model, --json)
 loci cleanup --dry-run              # Preview stale candidates
 loci cleanup                        # Hard-delete stale memories
 ```
@@ -217,10 +226,11 @@ default_max_results = 5        # Results per recall
 recall_token_budget = 4000     # Max tokens in response
 rrf_k = 60                     # RRF merge constant
 dedup_threshold = 0.92         # Cosine sim for dedup gate
+similar_threshold = 0.80       # store_memory reports [this, dedup) as `similar`
 
 [maintenance]
-episodic_decay_factor = 0.95   # Per-cycle episodic decay
-semantic_decay_factor = 0.99   # Per-cycle semantic/procedural/entity decay
+episodic_half_life_days = 95   # Wall-clock half-life of episodic confidence
+semantic_half_life_days = 480  # Semantic/procedural/entity
 compaction_age_days = 30       # Compact episodics older than this
 compaction_min_group_size = 5  # Min group size to trigger compaction
 promotion_threshold = 3        # Similar episodics needed for promotion

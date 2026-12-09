@@ -43,6 +43,8 @@ pub fn import_data(
     embed: &mut dyn FnMut(&str) -> Result<Vec<f32>>,
 ) -> Result<ImportSummary> {
     let mut summary = ImportSummary::default();
+    // One arrival time for the whole import.
+    let arrived = crate::clock::now().to_rfc3339();
     // Chains are applied after every put so a target may appear later in the file.
     let mut pending_supersession: HashMap<&str, &str> = HashMap::new();
 
@@ -80,6 +82,8 @@ pub fn import_data(
         new.id = Some(&memory.id);
         new.created_at = Some(&memory.created_at);
         new.updated_at = Some(&memory.updated_at);
+        // Arrival is a local touch: decay counts from now on this machine.
+        new.initial_last_accessed = Some(&arrived);
         // Dedup off: import preserves identity, it never merges.
         store_new_memory(conn, &new, &embedding, None)?;
         summary.imported += 1;
@@ -100,7 +104,7 @@ pub fn import_data(
                 conn,
                 id,
                 false,
-                &chrono::Utc::now().to_rfc3339(),
+                &crate::clock::now().to_rfc3339(),
                 None,
                 None,
             )?;

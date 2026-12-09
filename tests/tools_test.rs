@@ -149,6 +149,10 @@ async fn recall_memory_missing_query_and_ids_rejected() {
         summary_only: None,
         token_budget: None,
         min_confidence: None,
+        include_superseded: None,
+        expand_relations: None,
+        track_access: None,
+        explain: None,
     };
 
     let result = tools.recall_memory(Parameters(params)).await;
@@ -183,6 +187,10 @@ async fn recall_memory_by_query() {
         summary_only: None,
         token_budget: None,
         min_confidence: None,
+        include_superseded: None,
+        expand_relations: None,
+        track_access: None,
+        explain: None,
     };
 
     let result = tools.recall_memory(Parameters(recall_params)).await;
@@ -221,6 +229,10 @@ async fn recall_memory_by_ids() {
         summary_only: None,
         token_budget: None,
         min_confidence: None,
+        include_superseded: None,
+        expand_relations: None,
+        track_access: None,
+        explain: None,
     };
 
     let result = tools.recall_memory(Parameters(recall_params)).await;
@@ -259,6 +271,10 @@ async fn recall_memory_summary_only() {
         summary_only: Some(true),
         token_budget: None,
         min_confidence: None,
+        include_superseded: None,
+        expand_relations: None,
+        track_access: None,
+        explain: None,
     };
 
     let result = tools.recall_memory(Parameters(recall_params)).await;
@@ -544,6 +560,10 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         summary_only: None,
         token_budget: None,
         min_confidence: None,
+        include_superseded: None,
+        expand_relations: None,
+        track_access: None,
+        explain: None,
     };
     let recalled: serde_json::Value = serde_json::from_str(
         &tools
@@ -594,6 +614,10 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         summary_only: None,
         token_budget: None,
         min_confidence: None,
+        include_superseded: None,
+        expand_relations: None,
+        track_access: None,
+        explain: None,
     };
     let after_forget: serde_json::Value = serde_json::from_str(
         &tools

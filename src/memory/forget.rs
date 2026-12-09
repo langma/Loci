@@ -56,7 +56,7 @@ fn soft_delete_memory(
     // Set superseded_by to "forgotten"
     tx.execute(
         "UPDATE memories SET superseded_by = 'forgotten', updated_at = ?1 WHERE id = ?2",
-        params![chrono::Utc::now().to_rfc3339(), memory_id],
+        params![crate::clock::now().to_rfc3339(), memory_id],
     )?;
 
     // Audit log
@@ -67,7 +67,7 @@ fn soft_delete_memory(
     write_audit_log(&tx, "delete", memory_id, Some(&details))?;
 
     // Replication: tombstone + op (the op never carries the reason)
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     crate::sync::log::record_tombstone(&tx, memory_id, false, &now, None, None)?;
     crate::sync::log::emit(
         &tx,
@@ -127,7 +127,7 @@ fn hard_delete_memory(
     tx.execute("DELETE FROM memories WHERE id = ?1", params![memory_id])?;
 
     // 5. Replication: hard tombstone, scrub content from the op log, emit an ID-only op
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
     crate::sync::log::record_tombstone(&tx, memory_id, true, &now, None, None)?;
     crate::sync::log::scrub_memory_ops(&tx, memory_id)?;
     crate::sync::log::emit(

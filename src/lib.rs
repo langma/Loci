@@ -35,9 +35,11 @@
 //! - [`memory`] — Core memory engine: store, search, forget, relations, and maintenance
 
 pub mod cli;
+pub(crate) mod clock;
 pub mod config;
 pub mod db;
 pub mod embedding;
+pub mod eval;
 pub mod memory;
 pub mod server;
 pub mod sync;

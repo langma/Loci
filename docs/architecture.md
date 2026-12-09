@@ -31,7 +31,7 @@ graph TB
         subgraph Engine["Memory Engine"]
             WP["Write Path<br/><small>embed → dedup → store → FTS → vec → audit</small>"]
             RP["Read Path<br/><small>embed → KNN + BM25 → RRF → filter → budget</small>"]
-            MT["Maintenance<br/><small>decay → compact → promote → cleanup</small>"]
+            MT["Maintenance<br/><small>compact → promote → cleanup</small>"]
         end
 
         subgraph Storage["SQLite Storage"]
@@ -68,11 +68,11 @@ graph LR
         EN["🟣 Entity<br/><i>'I know who/what X is'</i>"]
     end
 
-    EP -->|"decays fast<br/>0.95×/cycle"| COMPACT["Compacts into<br/>weekly summaries"]
+    EP -->|"decays fast<br/>95-day half-life"| COMPACT["Compacts into<br/>weekly summaries"]
     COMPACT -->|"repeated patterns"| PROMOTE["Promotes to<br/>semantic"]
-    SE -->|"decays slow<br/>0.99×/cycle"| STABLE1["Long-lived<br/>reinforced by access"]
-    PR -->|"decays slow<br/>0.99×/cycle"| STABLE2["Stable<br/>versioned via supersession"]
-    EN -->|"decays slow<br/>0.99×/cycle"| GRAPH["Relationship graph<br/>via entity_relations"]
+    SE -->|"decays slow<br/>480-day half-life"| STABLE1["Long-lived<br/>recall restarts the clock"]
+    PR -->|"decays slow<br/>480-day half-life"| STABLE2["Stable<br/>versioned via supersession"]
+    EN -->|"decays slow<br/>480-day half-life"| GRAPH["Relationship graph<br/>via entity_relations"]
 ```
 
 | Type | Stores | Default Scope | Lifecycle |
@@ -154,7 +154,7 @@ A `vec0` virtual table (`memories_vec`) stores 384-dimensional float embeddings.
 A lightweight triple store (`entity_relations`) links entity memories: `(subject_id, predicate, object_id)`. Foreign keys cascade deletes. Deduplicated on the full triple.
 
 ### Audit Log
-Every mutation (create, update, supersede, decay, compact, delete) is logged in `memory_log` with a JSON details blob.
+Memory mutations (create, update, supersede, compact, delete) are logged in `memory_log` with a JSON details blob. `decay` rows exist only in databases from before 0.5, when decay was a per-run pass.
 
 ---
 
@@ -197,8 +197,10 @@ graph TB
 
     RRF --> F1["Filter superseded"]
     F1 --> F2["Apply scope rules<br/><small>global + current group</small>"]
-    F2 --> F3["Type & confidence filters"]
-    F3 --> F4["Token budget<br/><small>content.len() / 4</small>"]
+    F2 --> F3["Type & effective-confidence filters"]
+    F3 --> RK["Rank<br/><code>rrf × (1 − w + w × effective)</code>"]
+    RK --> EX["Relation expansion (optional)<br/><small>top 3 seeds, ≤10 neighbours each, score × 0.5</small>"]
+    EX --> F4["Pack: max_results + token budget<br/><small>serialized bytes / 4</small>"]
     F4 --> R["Ranked Results"]
     R --> AT["Track access<br/><small>bump access_count, set last_accessed</small>"]
 
@@ -208,6 +210,8 @@ graph TB
 ```
 
 Documents appearing in **both** lists get higher combined scores. The RRF constant `k=60` controls how quickly rank-based scores diminish.
+
+Each channel fetches `max(3 × max_results, retrieval.candidate_limit)` candidates (default 50, at most 4096) before filtering, so ineligible hits can't crowd out eligible ones. The surviving candidates are then re-ranked by `rrf × (1 − w + w × effective_confidence)` with `w = retrieval.confidence_weight` (default 0.5; 0 is pure RRF), ties broken by newer `created_at`, then ID. Confidence only re-orders this candidate set; it cannot pull in a memory that neither channel returned.
 
 ### Progressive Disclosure
 
@@ -259,25 +263,25 @@ flowchart TB
 
 ## Maintenance Engine
 
-Four operations for memory lifecycle management, run via `loci compact` and `loci cleanup`:
+Confidence decay is not a maintenance pass: effective confidence is computed at read time as `confidence × 0.5^(age / half-life)`, where age is the time since the memory was last touched on this machine (a recall, a dedup hit, or its arrival through import or sync). Half-lives are 95 days for episodic and 480 for the other types (`maintenance.*_half_life_days`). Recall's `min_confidence` and cleanup use effective confidence.
+
+Three operations for memory lifecycle management, run via `loci compact` and `loci cleanup`:
 
 ```mermaid
 graph TB
     subgraph Cycle["Maintenance Cycle (loci compact)"]
         direction TB
-        DECAY["1. Confidence Decay<br/><small>Episodic: ×0.95 · Others: ×0.99</small>"]
-        COMPACT["2. Episodic Compaction<br/><small>Group by (project, week)<br/>5+ members → summary</small>"]
-        PROMOTE["3. Promotion<br/><small>3+ similar episodics<br/>→ create semantic memory</small>"]
+        COMPACT["1. Episodic Compaction<br/><small>Group by (project, week)<br/>5+ members → summary</small>"]
+        PROMOTE["2. Promotion<br/><small>3+ similar episodics<br/>→ create semantic memory</small>"]
     end
 
     subgraph Cleanup["Cleanup (loci cleanup)"]
-        STALE["4. Stale Cleanup<br/><small>confidence &lt; 0.05<br/>no access in 90+ days<br/>→ hard delete</small>"]
+        STALE["3. Stale Cleanup<br/><small>effective confidence &lt; 0.05<br/>no access in 90+ days<br/>→ hard delete</small>"]
     end
 
-    DECAY --> COMPACT --> PROMOTE
+    COMPACT --> PROMOTE
     STALE -.->|"--dry-run for preview"| STALE
 
-    style DECAY fill:#fff3cd,stroke:#333
     style COMPACT fill:#d4edda,stroke:#333
     style PROMOTE fill:#e8f4fd,stroke:#333
     style STALE fill:#fce4ec,stroke:#333
@@ -285,10 +289,9 @@ graph TB
 
 | Operation | Trigger | What Happens |
 |-----------|---------|--------------|
-| **Decay** | Every cycle | Multiply confidence by per-type factor. Skips superseded memories. |
-| **Compaction** | Episodics > 30 days | Group by `(source_group, ISO week)`. 5+ group → concatenate into summary, supersede originals. |
+| **Compaction** | Episodics > 30 days | Group by `(source_group, calendar week)` (`strftime('%Y-W%W')`, weeks start Monday). 5+ group → concatenate into summary, supersede originals. `loci compact --dry-run` previews it. |
 | **Promotion** | 3+ similar episodics | KNN cluster (cosine > 0.88). Create semantic from most-accessed. Does NOT supersede sources. |
-| **Cleanup** | On demand | Hard-delete memories with confidence < 0.05 AND no access in 90+ days. |
+| **Cleanup** | On demand | Hard-delete memories with *effective* confidence < 0.05 AND no local touch in 90+ days. Rows with unreadable timestamps are skipped. |
 
 ---
 
@@ -311,8 +314,8 @@ TOML config at `~/.loci/config.toml` with five sections:
 | `[server]` | Transport mode, log level |
 | `[storage]` | Database path, default group |
 | `[embedding]` | Model provider, cache directory |
-| `[retrieval]` | Max results, token budget, RRF k, dedup threshold |
-| `[maintenance]` | Decay factors, compaction/promotion/cleanup thresholds |
+| `[retrieval]` | Max results, token budget, RRF k, dedup threshold, confidence weight, candidate limit |
+| `[maintenance]` | Decay half-lives, compaction/promotion/cleanup thresholds |
 
 Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`.
 
@@ -344,7 +347,7 @@ graph TB
         RELS["relations.rs<br/><small>entity graph</small>"]
         FORGET["forget.rs<br/><small>soft/hard delete</small>"]
         STATS["stats.rs<br/><small>aggregations</small>"]
-        MAINT["maintenance.rs<br/><small>decay, compact, promote</small>"]
+        MAINT["maintenance.rs<br/><small>compact, promote, cleanup</small>"]
     end
 
     subgraph Embedding["embedding/"]

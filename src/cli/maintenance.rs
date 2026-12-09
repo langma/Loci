@@ -5,35 +5,33 @@ use anyhow::Result;
 use crate::config::LociConfig;
 use crate::memory::maintenance;
 
-/// Run full compaction cycle: decay + compact + promote.
+/// Run the compaction cycle: compact + promote. (Decay is computed at read time from
+/// wall-clock half-lives; there is no decay pass.) With `dry_run`, print a snapshot of
+/// what each pass would do and change nothing.
 ///
 /// Async because compaction and promotion need the embedding provider.
-pub async fn compact(config: &LociConfig) -> Result<()> {
+pub async fn compact(config: &LociConfig, dry_run: bool) -> Result<()> {
     let db_path = config.resolved_db_path();
     let mut conn = crate::db::open_database(&db_path)?;
     let embedding = crate::embedding::create_provider(&config.embedding)?;
 
-    // 1. Confidence decay
-    println!("Applying confidence decay...");
-    let decay_result = maintenance::apply_decay(&conn, &config.maintenance)?;
-
-    let total_decayed: usize = decay_result.affected_by_type.values().sum();
-    if total_decayed > 0 {
-        println!("  Decayed {total_decayed} memories:");
-        for (mem_type, count) in &decay_result.affected_by_type {
-            if *count > 0 {
-                println!("    {mem_type}: {count}");
-            }
-        }
-    } else {
-        println!("  No memories to decay.");
+    if dry_run {
+        let preview = maintenance::preview_compact(&conn, embedding.as_ref(), &config.maintenance)?;
+        print!("{}", format_preview(&preview));
+        return Ok(());
     }
 
-    // 2. Episodic compaction
+    // 1. Episodic compaction
     println!("Running episodic compaction...");
     let compact_result =
         maintenance::compact_episodic(&mut conn, embedding.as_ref(), &config.maintenance)?;
 
+    if compact_result.groups_skipped > 0 {
+        println!(
+            "  Skipped {} group(s) whose originals changed during the run (retried next run).",
+            compact_result.groups_skipped
+        );
+    }
     if compact_result.summaries_created > 0 {
         println!(
             "  Compacted {} memories across {} groups into {} summaries.",
@@ -45,7 +43,7 @@ pub async fn compact(config: &LociConfig) -> Result<()> {
         println!("  No episodic groups eligible for compaction.");
     }
 
-    // 3. Episodic-to-semantic promotion
+    // 2. Episodic-to-semantic promotion
     println!("Checking for episodic-to-semantic promotions...");
     let promote_result = maintenance::promote_episodic_to_semantic(
         &mut conn,
@@ -73,6 +71,15 @@ pub fn cleanup(config: &LociConfig, dry_run: bool) -> Result<()> {
 
     let result = maintenance::cleanup_stale(&mut conn, &config.maintenance, dry_run)?;
 
+    if !result.skipped_invalid_timestamps.is_empty() {
+        println!(
+            "Skipped {} memories with unparseable timestamps (never deleted):",
+            result.skipped_invalid_timestamps.len()
+        );
+        for id in &result.skipped_invalid_timestamps {
+            println!("  skipped: invalid timestamp  {id}");
+        }
+    }
     if result.candidates.is_empty() {
         println!("No stale memories found.");
         return Ok(());
@@ -83,12 +90,15 @@ pub fn cleanup(config: &LociConfig, dry_run: bool) -> Result<()> {
             "Found {} candidate(s) for cleanup (dry run — nothing deleted):\n",
             result.candidates.len()
         );
-        println!("{:<38} {:<12} {:<10} Preview", "ID", "Type", "Confidence");
-        println!("{}", "-".repeat(90));
+        println!(
+            "{:<38} {:<12} {:<10} {:<10} Preview",
+            "ID", "Type", "Effective", "Stored"
+        );
+        println!("{}", "-".repeat(100));
         for c in &result.candidates {
             println!(
-                "{:<38} {:<12} {:<10.4} {}",
-                c.id, c.memory_type, c.confidence, c.content_preview
+                "{:<38} {:<12} {:<10.4} {:<10.4} {}",
+                c.id, c.memory_type, c.effective_confidence, c.confidence, c.content_preview
             );
         }
     } else {
@@ -96,4 +106,53 @@ pub fn cleanup(config: &LociConfig, dry_run: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Render a compaction preview as stable plain text.
+pub fn format_preview(p: &maintenance::CompactPreview) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Dry run: a snapshot of each pass against the current database. Nothing is changed.\n\
+         Promotion is previewed before compaction runs, so a real run may differ."
+    );
+    let _ = writeln!(out, "\nCompaction: {} group(s)", p.compaction.len());
+    for g in &p.compaction {
+        let _ = writeln!(
+            out,
+            "  group {} week {}: {} memories would be superseded",
+            g.source_group.as_deref().unwrap_or("(none)"),
+            g.week,
+            g.member_ids.len()
+        );
+        for id in &g.member_ids {
+            let _ = writeln!(out, "    - {id}");
+        }
+        let _ = writeln!(out, "    summary ({} bytes):", g.summary.len());
+        for line in g.summary.lines() {
+            let _ = writeln!(out, "      | {line}");
+        }
+    }
+    let _ = writeln!(out, "\nPromotion: {} cluster(s)", p.promotion.len());
+    for (i, c) in p.promotion.iter().enumerate() {
+        let outcome = match (&c.dedup_hit, c.dedup_hit_cluster) {
+            (Some(id), _) => format!("would update existing semantic memory {id} (dedup)"),
+            (None, Some(n)) => {
+                format!("would update the semantic memory created by cluster {n} (dedup)")
+            }
+            (None, None) => "would create a new semantic memory".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "  cluster {}: {} memories, content from {}; {outcome}",
+            i + 1,
+            c.cluster.member_ids.len(),
+            c.cluster.source_id
+        );
+        for id in &c.cluster.member_ids {
+            let _ = writeln!(out, "    - {id}");
+        }
+    }
+    out
 }

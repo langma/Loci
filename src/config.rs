@@ -89,6 +89,13 @@ pub struct RetrievalConfig {
     pub dedup_threshold: f64,
     /// Maximum relation previews attached to each entity result in recall (default 10).
     pub relation_preview_limit: usize,
+    /// Weight of effective confidence in ranking, `[0, 1]` (default 0.5; 0 = pure RRF).
+    pub confidence_weight: f64,
+    /// Minimum candidates per retrieval channel before filtering (default 50).
+    pub candidate_limit: usize,
+    /// `store_memory` reports active memories with cosine in
+    /// `[similar_threshold, dedup_threshold)` as `similar` (default 0.80).
+    pub similar_threshold: f64,
 }
 
 /// Memory lifecycle management settings.
@@ -99,10 +106,18 @@ pub struct MaintenanceConfig {
     pub enabled: bool,
     /// Days between automatic maintenance runs (default 7).
     pub interval_days: u64,
-    /// Per-cycle decay multiplier for episodic memories (default 0.95).
-    pub episodic_decay_factor: f64,
-    /// Per-cycle decay multiplier for semantic/procedural/entity memories (default 0.99).
-    pub semantic_decay_factor: f64,
+    /// Half-life in days of episodic confidence since the last local touch (default 95,
+    /// which matches the old weekly 0.95 per-run factor).
+    pub episodic_half_life_days: f64,
+    /// Half-life in days for semantic, procedural and entity memories (default 480,
+    /// matching the old weekly 0.99 factor).
+    pub semantic_half_life_days: f64,
+    /// Removed in 0.5: decay no longer runs per cycle. Read only to warn.
+    #[serde(default, rename = "episodic_decay_factor")]
+    pub deprecated_episodic_decay_factor: Option<toml::Value>,
+    /// Removed in 0.5: decay no longer runs per cycle. Read only to warn.
+    #[serde(default, rename = "semantic_decay_factor")]
+    pub deprecated_semantic_decay_factor: Option<toml::Value>,
     /// Minimum age in days before episodic memories are eligible for compaction (default 30).
     pub compaction_age_days: u64,
     /// Minimum group size for episodic compaction (default 5).
@@ -164,6 +179,9 @@ impl Default for RetrievalConfig {
             rrf_k: 60,
             dedup_threshold: 0.92,
             relation_preview_limit: crate::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+            confidence_weight: crate::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+            candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
+            similar_threshold: 0.80,
         }
     }
 }
@@ -173,8 +191,10 @@ impl Default for MaintenanceConfig {
         Self {
             enabled: false,
             interval_days: 7,
-            episodic_decay_factor: 0.95,
-            semantic_decay_factor: 0.99,
+            episodic_half_life_days: 95.0,
+            semantic_half_life_days: 480.0,
+            deprecated_episodic_decay_factor: None,
+            deprecated_semantic_decay_factor: None,
             compaction_age_days: 30,
             compaction_min_group_size: 5,
             promotion_threshold: 3,
@@ -215,7 +235,84 @@ impl LociConfig {
         };
 
         config.apply_env_overrides();
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Reject values that would make decay or ranking meaningless (NaN, infinity,
+    /// zero or negative half-lives). The error names the key.
+    pub fn validate(&self) -> Result<()> {
+        for (key, v) in [
+            (
+                "maintenance.episodic_half_life_days",
+                self.maintenance.episodic_half_life_days,
+            ),
+            (
+                "maintenance.semantic_half_life_days",
+                self.maintenance.semantic_half_life_days,
+            ),
+        ] {
+            if !(v.is_finite() && v > 0.0) {
+                anyhow::bail!("invalid config: {key} must be a finite number > 0 (got {v})");
+            }
+        }
+        let t = self.retrieval.similar_threshold;
+        if !(t.is_finite() && t > 0.0 && t <= 1.0) {
+            anyhow::bail!(
+                "invalid config: retrieval.similar_threshold must be a number in (0, 1] (got {t})"
+            );
+        }
+        let w = self.retrieval.confidence_weight;
+        if !(w.is_finite() && (0.0..=1.0).contains(&w)) {
+            anyhow::bail!(
+                "invalid config: retrieval.confidence_weight must be a number in [0, 1] (got {w})"
+            );
+        }
+        let max = crate::memory::search::MAX_CANDIDATE_LIMIT;
+        let n = self.retrieval.candidate_limit;
+        if !(1..=max).contains(&n) {
+            anyhow::bail!(
+                "invalid config: retrieval.candidate_limit must be in [1, {max}] (got {n})"
+            );
+        }
+        Ok(())
+    }
+
+    /// Config keys that are still accepted but ignored. Call after tracing is set up so
+    /// the warning is actually visible.
+    pub fn deprecated_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if self.maintenance.deprecated_episodic_decay_factor.is_some() {
+            keys.push("maintenance.episodic_decay_factor");
+        }
+        if self.maintenance.deprecated_semantic_decay_factor.is_some() {
+            keys.push("maintenance.semantic_decay_factor");
+        }
+        keys
+    }
+
+    /// Search settings shared by the MCP tool and the CLI.
+    pub fn search_config(
+        &self,
+        max_results: usize,
+        token_budget: usize,
+    ) -> crate::memory::search::SearchConfig {
+        crate::memory::search::SearchConfig {
+            max_results,
+            token_budget,
+            rrf_k: self.retrieval.rrf_k,
+            relation_preview_limit: self.retrieval.relation_preview_limit,
+            half_lives: self.half_lives(),
+            confidence_weight: self.retrieval.confidence_weight,
+            candidate_limit: self.retrieval.candidate_limit,
+            track_access: true,
+            explain: false,
+        }
+    }
+
+    /// Decay half-lives from the maintenance config.
+    pub fn half_lives(&self) -> crate::memory::decay::HalfLives {
+        crate::memory::decay::HalfLives::from(&self.maintenance)
     }
 
     /// Apply environment variable overrides (LOCI_DB, LOCI_GROUP, LOCI_LOG_LEVEL).

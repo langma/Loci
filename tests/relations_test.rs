@@ -47,7 +47,7 @@ fn store_and_inspect_relation() {
     assert!(!rel.deduplicated);
 
     // Inspect should show relations
-    let inspect = inspect_memory(&conn, &alice_id, true, false).unwrap();
+    let inspect = inspect_memory(&conn, &alice_id, true, false, Default::default()).unwrap();
     let relations = inspect.relations.unwrap();
     assert_eq!(relations.len(), 1);
     assert_eq!(relations[0].predicate, "works_at");

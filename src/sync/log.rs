@@ -14,8 +14,8 @@ pub fn emit(conn: &Connection, op: Op) -> Result<()> {
     let origin = crate::db::migrations::get_machine_id(conn)?;
     let env = OpEnvelope {
         v: OP_VERSION,
-        op_id: uuid::Uuid::now_v7().to_string(),
-        ts: chrono::Utc::now().to_rfc3339(),
+        op_id: crate::clock::new_id(),
+        ts: crate::clock::now().to_rfc3339(),
         origin,
         op,
     };

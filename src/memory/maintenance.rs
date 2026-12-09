@@ -1,27 +1,22 @@
 //! Memory lifecycle management — decay, compaction, promotion, and cleanup.
 //!
-//! - [`apply_decay`]: Reduce confidence scores over time (episodic decays faster)
 //! - [`compact_episodic`]: Group old episodic memories by week into summaries
 //! - [`promote_episodic_to_semantic`]: Cluster similar episodics into semantic knowledge
-//! - [`cleanup_stale`]: Remove low-confidence, long-unaccessed memories
+//! - [`cleanup_stale`]: Remove memories whose *effective* (wall-clock decayed)
+//!   confidence is below the floor and that haven't been touched locally for a while
+//!
+//! Decay itself is not a maintenance pass any more: see [`super::decay`].
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::store::write_audit_log;
 use crate::config::MaintenanceConfig;
 use crate::embedding::EmbeddingProvider;
 
 // ── Result types ─────────────────────────────────────────────────────────────
-
-/// Result of a confidence decay pass.
-#[derive(Debug, Serialize)]
-pub struct DecayResult {
-    /// Number of memories affected, keyed by type (e.g. `"episodic"` → 12).
-    pub affected_by_type: HashMap<String, usize>,
-}
 
 /// Result of episodic compaction.
 #[derive(Debug, Serialize)]
@@ -55,6 +50,9 @@ pub struct CleanupResult {
     pub deleted: usize,
     /// `true` if this was a dry run (no deletions performed).
     pub dry_run: bool,
+    /// IDs of old rows that were skipped because their timestamps don't parse. They are
+    /// never deleted: an unreadable age is not evidence of staleness.
+    pub skipped_invalid_timestamps: Vec<String>,
 }
 
 /// A memory identified as a candidate for cleanup.
@@ -65,11 +63,13 @@ pub struct CleanupCandidate {
     /// Memory type.
     #[serde(rename = "type")]
     pub memory_type: String,
-    /// Current confidence score (below the cleanup floor).
+    /// Stored (base) confidence.
     pub confidence: f64,
+    /// Effective confidence after wall-clock decay (below the cleanup floor).
+    pub effective_confidence: f64,
     /// Truncated content preview (up to 80 chars).
     pub content_preview: String,
-    /// Last recall timestamp, or `None` if never accessed.
+    /// Last local touch (recall, dedup hit or arrival), or `None` if never touched.
     pub last_accessed: Option<String>,
     /// ISO 8601 creation timestamp.
     pub created_at: String,
@@ -107,76 +107,34 @@ fn truncate(content: &str, max_chars: usize) -> String {
     }
 }
 
-// ── Confidence Decay ─────────────────────────────────────────────────────────
-
-/// Apply confidence decay to all active memories, per-type.
-///
-/// Episodic memories decay faster (default 0.95) than semantic/procedural/entity (0.99).
-/// Only non-superseded memories with confidence > 0 are affected.
-pub fn apply_decay(conn: &Connection, config: &MaintenanceConfig) -> Result<DecayResult> {
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut affected_by_type = HashMap::new();
-
-    let type_factors = [
-        ("episodic", config.episodic_decay_factor),
-        ("semantic", config.semantic_decay_factor),
-        ("procedural", config.semantic_decay_factor),
-        ("entity", config.semantic_decay_factor),
-    ];
-
-    for (memory_type, factor) in &type_factors {
-        let affected = conn.execute(
-            "UPDATE memories SET confidence = confidence * ?1, updated_at = ?2 \
-             WHERE type = ?3 AND superseded_by IS NULL AND confidence > 0.0",
-            params![factor, now, memory_type],
-        )?;
-
-        if affected > 0 {
-            // Use a synthetic memory_id for decay audit entries (batch operation)
-            write_audit_log(
-                conn,
-                "decay",
-                &format!("batch:{memory_type}"),
-                Some(&serde_json::json!({
-                    "type": memory_type,
-                    "factor": factor,
-                    "affected": affected,
-                })),
-            )?;
-        }
-
-        affected_by_type.insert(memory_type.to_string(), affected);
-    }
-
-    Ok(DecayResult { affected_by_type })
-}
-
 // ── Episodic Compaction ──────────────────────────────────────────────────────
 
-/// Compact old episodic memories by grouping them by week + source_group,
-/// concatenating their content, and creating a summary memory.
-///
-/// Originals are superseded by the new summary.
-pub fn compact_episodic(
-    conn: &mut Connection,
-    embedding_provider: &dyn EmbeddingProvider,
-    config: &MaintenanceConfig,
-) -> Result<CompactResult> {
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(config.compaction_age_days as i64);
-    let cutoff_str = cutoff.to_rfc3339();
+/// One (source_group, week) group that compaction would roll up.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactionGroup {
+    /// Source group of the members (`None` for ungrouped memories).
+    pub source_group: Option<String>,
+    /// Year-week key, e.g. `"2026-W08"`.
+    pub week: String,
+    /// The originals that would be superseded, oldest first.
+    pub member_ids: Vec<String>,
+    /// Content of the summary memory that would be created.
+    pub summary: String,
+    /// Scope of the summary (taken from the first member).
+    #[serde(skip)]
+    scope: String,
+}
 
-    // Fetch qualifying episodic memories (scoped to drop stmt before mutable ops)
+/// Read-only: the groups compaction would roll up now, ordered by source group
+/// (ungrouped first), then week. Shared by [`compact_episodic`] and the dry run.
+pub fn select_compaction_groups(
+    conn: &Connection,
+    config: &MaintenanceConfig,
+) -> Result<Vec<CompactionGroup>> {
+    let cutoff = crate::clock::now() - chrono::Duration::days(config.compaction_age_days as i64);
     let rows: Vec<EpisodicRow> = {
-        let mut stmt = conn.prepare(
-            "SELECT id, content, source_group, scope, \
-             strftime('%Y-W%W', created_at) as week_key \
-             FROM memories \
-             WHERE type = 'episodic' \
-               AND superseded_by IS NULL \
-               AND created_at < ?1 \
-             ORDER BY source_group, week_key, created_at",
-        )?;
-        stmt.query_map(params![cutoff_str], |row| {
+        let mut stmt = conn.prepare(COMPACTION_CANDIDATES_SQL)?;
+        stmt.query_map(params![cutoff.to_rfc3339()], |row| {
             Ok(EpisodicRow {
                 id: row.get(0)?,
                 content: row.get(1)?,
@@ -188,13 +146,58 @@ pub fn compact_episodic(
         .collect::<Result<Vec<_>, _>>()?
     };
 
-    // Group by (source_group, week_key)
-    let mut groups: HashMap<(Option<String>, String), Vec<EpisodicRow>> = HashMap::new();
+    // Rows arrive sorted by (source_group, week, created_at, id), so consecutive rows
+    // with the same key form a group and the output order is stable.
+    let mut groups: Vec<CompactionGroup> = Vec::new();
+    let mut members: Vec<EpisodicRow> = Vec::new();
+    let mut flush = |members: &mut Vec<EpisodicRow>| {
+        if members.len() >= config.compaction_min_group_size {
+            let combined = members
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n---\n");
+            groups.push(CompactionGroup {
+                source_group: members[0].source_group.clone(),
+                week: members[0].week_key.clone(),
+                member_ids: members.iter().map(|m| m.id.clone()).collect(),
+                summary: truncate(&combined, 4000),
+                scope: members[0].scope.clone(),
+            });
+        }
+        members.clear();
+    };
     for row in rows {
-        let key = (row.source_group.clone(), row.week_key.clone());
-        groups.entry(key).or_default().push(row);
+        if let Some(last) = members.last()
+            && (last.source_group != row.source_group || last.week_key != row.week_key)
+        {
+            flush(&mut members);
+        }
+        members.push(row);
     }
+    flush(&mut members);
+    Ok(groups)
+}
 
+const COMPACTION_CANDIDATES_SQL: &str = "SELECT id, content, source_group, scope, \
+     strftime('%Y-W%W', created_at) as week_key \
+     FROM memories \
+     WHERE type = 'episodic' \
+       AND superseded_by IS NULL \
+       AND created_at < ?1 \
+     ORDER BY source_group, week_key, created_at, id";
+
+/// Compact old episodic memories by grouping them by week + source_group,
+/// concatenating their content, and creating a summary memory.
+///
+/// Originals are superseded by the new summary. Groups are selected afresh on every
+/// run (never taken from an earlier preview).
+pub fn compact_episodic(
+    conn: &mut Connection,
+    embedding_provider: &dyn EmbeddingProvider,
+    config: &MaintenanceConfig,
+) -> Result<CompactResult> {
+    let groups = select_compaction_groups(conn, config)?;
     let mut result = CompactResult {
         groups_compacted: 0,
         memories_compacted: 0,
@@ -202,29 +205,12 @@ pub fn compact_episodic(
         groups_skipped: 0,
     };
 
-    for ((_group, _week), members) in &groups {
-        if members.len() < config.compaction_min_group_size {
-            continue;
-        }
-
-        // Concatenate content
-        let combined: String = members
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n---\n");
-        let summary_content = truncate(&combined, 4000);
-
-        // Embed the summary
-        let embedding = embedding_provider.embed(&summary_content)?;
-
-        // Determine group/scope from first member
-        let group = members[0].source_group.as_deref();
-        let scope = match members[0].scope.as_str() {
+    for g in &groups {
+        let embedding = embedding_provider.embed(&g.summary)?;
+        let scope = match g.scope.as_str() {
             "group" => crate::memory::types::Scope::Group,
             _ => crate::memory::types::Scope::Global,
         };
-
         let metadata = serde_json::json!({"summary": true});
 
         // Store the summary and supersede every original in one transaction. Dedup is
@@ -234,38 +220,39 @@ pub fn compact_episodic(
         let tx = conn.transaction()?;
         // Rows were selected before this transaction; if one has since been forgotten or
         // superseded (by the MCP server or a sync), skip this group and keep going.
-        if let Some(stale) = members
+        if let Some(stale) = g
+            .member_ids
             .iter()
-            .find(|m| super::store::validate_supersede_target(&tx, &m.id).is_err())
+            .find(|id| super::store::validate_supersede_target(&tx, id).is_err())
         {
             tracing::warn!(
-                memory_id = %stale.id,
+                memory_id = %stale,
                 "compaction: original is no longer active; skipping its group"
             );
             result.groups_skipped += 1;
             continue;
         }
         let new = super::store::NewMemory::new(
-            &summary_content,
+            &g.summary,
             crate::memory::types::MemoryType::Episodic,
             scope,
-            group,
+            g.source_group.as_deref(),
             1.0,
             Some(&metadata),
         );
         let store_result = super::store::store_new_memory_tx(&tx, &new, &embedding, None)?;
-        let now = chrono::Utc::now().to_rfc3339();
-        for member in members {
+        let now = crate::clock::now().to_rfc3339();
+        for member in &g.member_ids {
             // Same rule as any local supersession: the original must still be active.
-            super::store::set_superseded(&tx, &member.id, &store_result.id)?;
+            super::store::set_superseded(&tx, member, &store_result.id)?;
             tx.execute(
                 "UPDATE memories SET updated_at = ?1 WHERE id = ?2",
-                params![now, member.id],
+                params![now, member],
             )?;
             crate::sync::log::emit(
                 &tx,
                 crate::sync::ops::Op::MemorySupersede {
-                    old_id: member.id.clone(),
+                    old_id: member.clone(),
                     new_id: store_result.id.clone(),
                 },
             )?;
@@ -275,14 +262,14 @@ pub fn compact_episodic(
             "compact",
             &store_result.id,
             Some(&serde_json::json!({
-                "source_count": members.len(),
+                "source_count": g.member_ids.len(),
                 "summary_id": store_result.id,
             })),
         )?;
         tx.commit()?;
 
         result.groups_compacted += 1;
-        result.memories_compacted += members.len();
+        result.memories_compacted += g.member_ids.len();
         result.summaries_created += 1;
     }
 
@@ -291,16 +278,25 @@ pub fn compact_episodic(
 
 // ── Episodic-to-Semantic Promotion ───────────────────────────────────────────
 
-/// Find clusters of similar episodic memories and promote them to semantic.
-///
-/// Episodic memories with cosine similarity > promotion_similarity that appear
-/// in clusters of >= promotion_threshold are distilled into a semantic memory.
-/// The episodic sources are NOT superseded (they retain event context).
-pub fn promote_episodic_to_semantic(
-    conn: &mut Connection,
-    embedding_provider: &dyn EmbeddingProvider,
+/// One cluster of similar episodic memories that promotion would turn into a
+/// semantic memory.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionCluster {
+    /// Cluster members, nearest to the seed first.
+    pub member_ids: Vec<String>,
+    /// The member whose content would be copied (the most accessed).
+    pub source_id: String,
+    /// The content that would be stored.
+    pub content: String,
+}
+
+/// Read-only: the clusters promotion would act on now. Candidates are visited in ID
+/// order (time order, for UUID v7) and each memory joins at most one cluster, so the
+/// result is stable. Shared by [`promote_episodic_to_semantic`] and the dry run.
+pub fn select_promotion_clusters(
+    conn: &Connection,
     config: &MaintenanceConfig,
-) -> Result<PromoteResult> {
+) -> Result<Vec<PromotionCluster>> {
     struct EpisodicCandidate {
         id: String,
         content: String,
@@ -308,102 +304,108 @@ pub fn promote_episodic_to_semantic(
         embedding: Vec<f32>,
     }
 
-    // Fetch all non-superseded episodic memories (scoped to drop stmt)
     let candidates: Vec<EpisodicCandidate> = {
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.content, m.access_count, v.embedding \
-             FROM memories m \
-             JOIN memories_vec v ON m.id = v.id \
-             WHERE m.type = 'episodic' AND m.superseded_by IS NULL",
-        )?;
+        let mut stmt = conn.prepare(PROMOTION_CANDIDATES_SQL)?;
         stmt.query_map([], |row| {
             let embedding_bytes: Vec<u8> = row.get(3)?;
-            let embedding = bytes_to_embedding(&embedding_bytes);
             Ok(EpisodicCandidate {
                 id: row.get(0)?,
                 content: row.get(1)?,
                 access_count: row.get(2)?,
-                embedding,
+                embedding: bytes_to_embedding(&embedding_bytes),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut processed: HashSet<String> = HashSet::new();
-    let mut result = PromoteResult {
-        clusters_found: 0,
-        semantics_created: 0,
-    };
-
     let max_distance = cosine_threshold_to_l2(config.promotion_similarity);
+    let mut knn_stmt = conn.prepare(
+        "SELECT id, distance FROM memories_vec \
+         WHERE embedding MATCH ?1 ORDER BY distance LIMIT 50",
+    )?;
+    let mut eligible_stmt = conn.prepare(
+        "SELECT type = 'episodic' AND superseded_by IS NULL FROM memories WHERE id = ?1",
+    )?;
+    let mut processed: HashSet<String> = HashSet::new();
+    let mut clusters = Vec::new();
 
     for candidate in &candidates {
         if processed.contains(&candidate.id) {
             continue;
         }
+        let embedding_bytes = super::embedding_to_bytes(&candidate.embedding);
+        let neighbors: Vec<(String, f64)> = knn_stmt
+            .query_map(params![embedding_bytes], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
 
-        // Find similar episodic memories and build cluster (scoped to drop stmts)
-        let cluster_ids: Vec<String> = {
-            let embedding_bytes = super::embedding_to_bytes(&candidate.embedding);
-            let mut knn_stmt = conn.prepare(
-                "SELECT id, distance FROM memories_vec \
-                 WHERE embedding MATCH ?1 ORDER BY distance LIMIT 50",
-            )?;
-            let neighbors: Vec<(String, f64)> = knn_stmt
-                .query_map(params![embedding_bytes], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-
-            // Collect neighbor IDs within similarity threshold
-            let mut neighbor_ids: Vec<String> = Vec::new();
-            for (neighbor_id, distance) in &neighbors {
-                if *distance > max_distance {
-                    break;
-                }
-                if !processed.contains(neighbor_id) {
-                    neighbor_ids.push(neighbor_id.clone());
-                }
-            }
-            neighbor_ids
-        };
-
-        // Filter to episodic, non-superseded
         let mut eligible_ids: Vec<String> = Vec::new();
-        for neighbor_id in &cluster_ids {
-            let is_eligible: bool = conn
-                .query_row(
-                    "SELECT type = 'episodic' AND superseded_by IS NULL \
-                     FROM memories WHERE id = ?1",
-                    params![neighbor_id],
-                    |row| row.get(0),
-                )
+        for (neighbor_id, distance) in &neighbors {
+            if *distance > max_distance {
+                break;
+            }
+            if processed.contains(neighbor_id) {
+                continue;
+            }
+            let is_eligible: bool = eligible_stmt
+                .query_row(params![neighbor_id], |row| row.get(0))
                 .unwrap_or(false);
             if is_eligible {
                 eligible_ids.push(neighbor_id.clone());
             }
         }
-
         if eligible_ids.len() < config.promotion_threshold {
             continue;
         }
 
-        result.clusters_found += 1;
-
-        // Pick the most-accessed memory's content as the distilled fact
+        // The most-accessed member's content is the distilled fact (first on ties).
         let best = candidates
             .iter()
             .filter(|c| eligible_ids.contains(&c.id))
-            .max_by_key(|c| c.access_count)
+            .fold(None::<&EpisodicCandidate>, |acc, c| match acc {
+                Some(a) if a.access_count >= c.access_count => Some(a),
+                _ => Some(c),
+            })
             .unwrap_or(candidate);
+        processed.extend(eligible_ids.iter().cloned());
+        clusters.push(PromotionCluster {
+            member_ids: eligible_ids,
+            source_id: best.id.clone(),
+            content: best.content.clone(),
+        });
+    }
+    Ok(clusters)
+}
 
-        // Embed the distilled fact
-        let embedding = embedding_provider.embed(&best.content)?;
+const PROMOTION_CANDIDATES_SQL: &str = "SELECT m.id, m.content, m.access_count, v.embedding \
+     FROM memories m \
+     JOIN memories_vec v ON m.id = v.id \
+     WHERE m.type = 'episodic' AND m.superseded_by IS NULL \
+     ORDER BY m.id";
 
+/// Find clusters of similar episodic memories and promote them to semantic.
+///
+/// Episodic memories with cosine similarity > promotion_similarity that appear
+/// in clusters of >= promotion_threshold are distilled into a semantic memory.
+/// The episodic sources are NOT superseded (they retain event context). Clusters are
+/// selected afresh on every run.
+pub fn promote_episodic_to_semantic(
+    conn: &mut Connection,
+    embedding_provider: &dyn EmbeddingProvider,
+    config: &MaintenanceConfig,
+) -> Result<PromoteResult> {
+    let clusters = select_promotion_clusters(conn, config)?;
+    let mut result = PromoteResult {
+        clusters_found: clusters.len(),
+        semantics_created: 0,
+    };
+    for cluster in &clusters {
+        let embedding = embedding_provider.embed(&cluster.content)?;
         // Store as semantic memory (dedup gate will catch existing similar semantics)
         let store_result = super::store::store_memory(
             conn,
-            &best.content,
+            &cluster.content,
             crate::memory::types::MemoryType::Semantic,
             crate::memory::types::Scope::Global,
             None,
@@ -413,7 +415,6 @@ pub fn promote_episodic_to_semantic(
             &embedding,
             config.promotion_similarity,
         )?;
-
         if !store_result.deduplicated {
             write_audit_log(
                 conn,
@@ -421,20 +422,100 @@ pub fn promote_episodic_to_semantic(
                 &store_result.id,
                 Some(&serde_json::json!({
                     "action": "promote",
-                    "source_count": eligible_ids.len(),
+                    "source_count": cluster.member_ids.len(),
                     "semantic_id": store_result.id,
                 })),
             )?;
             result.semantics_created += 1;
         }
-
-        // Mark all cluster members as processed (don't re-promote)
-        for id in &eligible_ids {
-            processed.insert(id.clone());
-        }
     }
-
     Ok(result)
+}
+
+// ── Dry run ──────────────────────────────────────────────────────────────────
+
+/// What promotion would do with one cluster.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromotionPreview {
+    /// The cluster.
+    #[serde(flatten)]
+    pub cluster: PromotionCluster,
+    /// The existing semantic memory the dedup gate would update instead of creating a
+    /// new one, or `None` if a new semantic memory would be created (or an earlier
+    /// cluster's, see `dedup_hit_cluster`).
+    pub dedup_hit: Option<String>,
+    /// The earlier cluster (1-based, in this preview) whose newly created semantic
+    /// memory this one would update through dedup, if that is the nearest match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_hit_cluster: Option<usize>,
+}
+
+/// A read-only snapshot of what `loci compact` would do now. Each pass is previewed
+/// against the current database: the promotion preview does not account for the
+/// summaries compaction would create first, so it is not an exact prediction of a
+/// full run. It does account for semantic memories created by earlier clusters of the
+/// same promotion pass.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactPreview {
+    /// Compaction groups, ordered by source group then week.
+    pub compaction: Vec<CompactionGroup>,
+    /// Promotion clusters, in selection order.
+    pub promotion: Vec<PromotionPreview>,
+}
+
+/// Build a [`CompactPreview`]. Writes nothing and emits no ops; it embeds each
+/// cluster's content to check the dedup gate, without storing anything.
+pub fn preview_compact(
+    conn: &Connection,
+    embedding_provider: &dyn EmbeddingProvider,
+    config: &MaintenanceConfig,
+) -> Result<CompactPreview> {
+    let compaction = select_compaction_groups(conn, config)?;
+    let max_distance = cosine_threshold_to_l2(config.promotion_similarity);
+    let mut promotion: Vec<PromotionPreview> = Vec::new();
+    // Embeddings of the semantic memories earlier clusters would create: the real run
+    // stores clusters one at a time, so a later cluster can dedup into one of them.
+    let mut created: Vec<(usize, Vec<f32>)> = Vec::new();
+    for cluster in select_promotion_clusters(conn, config)? {
+        let embedding = embedding_provider.embed(&cluster.content)?;
+        let existing = super::store::find_dedup_match(
+            conn,
+            &embedding,
+            crate::memory::types::MemoryType::Semantic,
+            config.promotion_similarity,
+        )?;
+        let earlier = created
+            .iter()
+            .map(|(n, e)| (*n, l2(e, &embedding)))
+            .filter(|(_, d)| *d <= max_distance)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let (dedup_hit, dedup_hit_cluster) = match (existing, earlier) {
+            (Some((_, d_existing)), Some((n, d))) if d < d_existing => (None, Some(n)),
+            (Some((id, _)), _) => (Some(id), None),
+            (None, Some((n, _))) => (None, Some(n)),
+            (None, None) => (None, None),
+        };
+        if dedup_hit.is_none() && dedup_hit_cluster.is_none() {
+            created.push((promotion.len() + 1, embedding));
+        }
+        promotion.push(PromotionPreview {
+            cluster,
+            dedup_hit,
+            dedup_hit_cluster,
+        });
+    }
+    Ok(CompactPreview {
+        compaction,
+        promotion,
+    })
+}
+
+fn l2(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(x - y).powi(2))
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// Convert raw bytes back to f32 embedding.
@@ -451,50 +532,108 @@ fn bytes_to_embedding(bytes: &[u8]) -> Vec<f32> {
 
 /// Find and optionally delete stale, low-confidence memories.
 ///
-/// Candidates: confidence < floor AND (never accessed and old, OR last accessed long ago).
-/// In dry_run mode, returns candidates without deleting.
+/// Candidates are active memories not touched locally for `cleanup_no_access_days`
+/// (SQL prefilter on age only) whose *effective* confidence, after wall-clock decay,
+/// is below `cleanup_confidence_floor`. Rows with unparseable timestamps are never
+/// candidates. In dry_run mode, returns candidates without deleting.
 pub fn cleanup_stale(
     conn: &mut Connection,
     config: &MaintenanceConfig,
     dry_run: bool,
 ) -> Result<CleanupResult> {
-    let threshold =
-        chrono::Utc::now() - chrono::Duration::days(config.cleanup_no_access_days as i64);
-    let threshold_str = threshold.to_rfc3339();
+    cleanup_stale_at(conn, config, dry_run, crate::clock::now())
+}
 
-    let candidates: Vec<CleanupCandidate> = {
+/// [`cleanup_stale`] at an explicit `now` (tests and evaluation).
+pub fn cleanup_stale_at(
+    conn: &mut Connection,
+    config: &MaintenanceConfig,
+    dry_run: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<CleanupResult> {
+    let threshold = now - chrono::Duration::days(config.cleanup_no_access_days as i64);
+    let threshold_str = threshold.to_rfc3339();
+    let clock = super::decay::DecayClock::load(conn, super::decay::HalfLives::from(config), now);
+
+    struct Row {
+        id: String,
+        memory_type: String,
+        confidence: f64,
+        content: String,
+        last_accessed: Option<String>,
+        created_at: String,
+    }
+    // Coarse prefilter on age only. The floor is applied to effective confidence in
+    // Rust: a stored confidence above the floor can still be effectively below it.
+    let rows: Vec<Row> = {
         let mut stmt = conn.prepare(
             "SELECT id, type, confidence, content, last_accessed, created_at \
              FROM memories \
              WHERE superseded_by IS NULL \
-               AND confidence < ?1 \
                AND ( \
-                   (last_accessed IS NULL AND created_at < ?2) \
-                   OR (last_accessed IS NOT NULL AND last_accessed < ?2) \
+                   (last_accessed IS NULL AND created_at < ?1) \
+                   OR (last_accessed IS NOT NULL AND last_accessed < ?1) \
                )",
         )?;
-        stmt.query_map(
-            params![config.cleanup_confidence_floor, threshold_str],
-            |row| {
-                let content: String = row.get(3)?;
-                Ok(CleanupCandidate {
-                    id: row.get(0)?,
-                    memory_type: row.get(1)?,
-                    confidence: row.get(2)?,
-                    content_preview: truncate(&content, 80),
-                    last_accessed: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            },
-        )?
+        stmt.query_map(params![threshold_str], |row| {
+            Ok(Row {
+                id: row.get(0)?,
+                memory_type: row.get(1)?,
+                confidence: row.get(2)?,
+                content: row.get(3)?,
+                last_accessed: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?
     };
+
+    let mut candidates = Vec::new();
+    let mut skipped_invalid_timestamps = Vec::new();
+    for r in rows {
+        let eff = clock.effective(
+            &r.memory_type,
+            r.confidence,
+            r.last_accessed.as_deref(),
+            &r.created_at,
+        );
+        if !eff.timestamps_valid {
+            skipped_invalid_timestamps.push(r.id);
+            continue;
+        }
+        // The SQL prefilter compares RFC 3339 text, which is only exact for identical
+        // offsets; re-check the age on parsed instants.
+        let touch = r.last_accessed.as_deref().unwrap_or(&r.created_at);
+        match super::decay::parse_ts(touch) {
+            Some(t) if t < threshold => {}
+            _ => continue,
+        }
+        if eff.value >= config.cleanup_confidence_floor {
+            continue;
+        }
+        candidates.push(CleanupCandidate {
+            id: r.id,
+            memory_type: r.memory_type,
+            confidence: r.confidence,
+            effective_confidence: eff.value,
+            content_preview: truncate(&r.content, 80),
+            last_accessed: r.last_accessed,
+            created_at: r.created_at,
+        });
+    }
+    if !skipped_invalid_timestamps.is_empty() {
+        tracing::warn!(
+            count = skipped_invalid_timestamps.len(),
+            "cleanup: skipped memories with unparseable timestamps"
+        );
+    }
 
     if dry_run {
         return Ok(CleanupResult {
             deleted: 0,
             dry_run: true,
             candidates,
+            skipped_invalid_timestamps,
         });
     }
 
@@ -508,6 +647,7 @@ pub fn cleanup_stale(
         deleted,
         dry_run: false,
         candidates,
+        skipped_invalid_timestamps,
     })
 }
 
@@ -553,7 +693,7 @@ fn hard_delete_memory(conn: &mut Connection, memory_id: &str) -> Result<()> {
         &tx,
         memory_id,
         true,
-        &chrono::Utc::now().to_rfc3339(),
+        &crate::clock::now().to_rfc3339(),
         None,
         None,
     )?;
@@ -586,12 +726,6 @@ mod tests {
     fn embedding_a() -> Vec<f32> {
         let mut v = vec![0.0f32; 384];
         v[0] = 1.0;
-        v
-    }
-
-    fn embedding_b() -> Vec<f32> {
-        let mut v = vec![0.0f32; 384];
-        v[100] = 1.0;
         v
     }
 
@@ -639,125 +773,13 @@ mod tests {
             confidence,
             embedding,
         );
-        let old_date = (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339();
+        let old_date = (crate::clock::now() - chrono::Duration::days(days_ago)).to_rfc3339();
         conn.execute(
             "UPDATE memories SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![old_date, id],
         )
         .unwrap();
         id
-    }
-
-    // ── Decay tests ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_decay_applies_per_type() {
-        let mut conn = test_db();
-        let config = default_config();
-
-        let id_epi = insert_memory(
-            &mut conn,
-            "Episodic event",
-            MemoryType::Episodic,
-            Scope::Group,
-            "default",
-            1.0,
-            &embedding_a(),
-        );
-        let id_sem = insert_memory(
-            &mut conn,
-            "Semantic fact",
-            MemoryType::Semantic,
-            Scope::Global,
-            "default",
-            1.0,
-            &embedding_b(),
-        );
-
-        apply_decay(&conn, &config).unwrap();
-
-        let epi_conf: f64 = conn
-            .query_row(
-                "SELECT confidence FROM memories WHERE id = ?1",
-                params![id_epi],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let sem_conf: f64 = conn
-            .query_row(
-                "SELECT confidence FROM memories WHERE id = ?1",
-                params![id_sem],
-                |row| row.get(0),
-            )
-            .unwrap();
-
-        // Episodic decays by 0.95, semantic by 0.99
-        assert!((epi_conf - 0.95).abs() < 0.001);
-        assert!((sem_conf - 0.99).abs() < 0.001);
-        // Episodic decayed more
-        assert!(epi_conf < sem_conf);
-    }
-
-    #[test]
-    fn test_decay_skips_superseded() {
-        let mut conn = test_db();
-        let config = default_config();
-
-        let id = insert_memory(
-            &mut conn,
-            "Superseded memory",
-            MemoryType::Semantic,
-            Scope::Global,
-            "default",
-            0.8,
-            &embedding_a(),
-        );
-
-        // Mark as superseded
-        conn.execute(
-            "UPDATE memories SET superseded_by = 'some-id' WHERE id = ?1",
-            params![id],
-        )
-        .unwrap();
-
-        apply_decay(&conn, &config).unwrap();
-
-        let conf: f64 = conn
-            .query_row(
-                "SELECT confidence FROM memories WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        // Should not have changed
-        assert!((conf - 0.8).abs() < 0.001);
-    }
-
-    #[test]
-    fn test_decay_audit_log() {
-        let mut conn = test_db();
-        let config = default_config();
-
-        insert_memory(
-            &mut conn,
-            "Memory for audit",
-            MemoryType::Episodic,
-            Scope::Group,
-            "default",
-            1.0,
-            &embedding_a(),
-        );
-
-        apply_decay(&conn, &config).unwrap();
-
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM memory_log WHERE operation = 'decay'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(count > 0);
     }
 
     // ── Cleanup tests ────────────────────────────────────────────────────────

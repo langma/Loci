@@ -45,10 +45,38 @@ pub struct RecallMemoryParams {
     pub summary_only: Option<bool>,
 
     /// Token budget limit for the response. Defaults to 4000.
-    #[schemars(description = "Token budget limit for the response. Defaults to 4000.")]
+    #[schemars(
+        description = "Token budget for the results, estimated as serialized JSON bytes / 4 (full or summary form, all fields included). The first result is always returned; if it alone exceeds the budget, its text is cut and it is marked `truncated: true`. Defaults to 4000."
+    )]
     pub token_budget: Option<usize>,
 
-    /// Minimum confidence threshold (0.0–1.0). Defaults to 0.1.
-    #[schemars(description = "Minimum confidence threshold (0.0-1.0). Defaults to 0.1.")]
+    /// Minimum effective confidence (0.0–1.0). Defaults to 0.1.
+    #[schemars(
+        description = "Minimum effective confidence (0.0-1.0): the stored confidence decayed by wall-clock time since the memory was last touched on this machine (a recall, a dedup hit on store_memory, or its arrival via import or sync). Results carry both `confidence` (stored) and `effective_confidence`. Defaults to 0.1."
+    )]
     pub min_confidence: Option<f64>,
+
+    /// Also return superseded memories (query mode only). Defaults to `false`.
+    #[schemars(
+        description = "Query mode only: also return superseded (outdated) memories, each with `superseded_by` (its replacement's ID, kept even if that replacement is gone) and `successor_status` (active, superseded, forgotten or missing). Forgotten memories are never returned by a query. Hydration by `ids` always returns the requested memories, whatever their state, with the same two fields (a forgotten memory shows superseded_by \"forgotten\"). Defaults to false."
+    )]
+    pub include_superseded: Option<bool>,
+
+    /// Add one-hop entity-relation neighbours of the top results (query mode only).
+    #[schemars(
+        description = "Query mode only: also return entities one relation away (either direction) from the top 3 results, each marked with `via: {id, predicate, direction}` naming the result it was reached from. At most 10 neighbours per result, newest relation first, current memories only, with the same group, type and scope filters (min_confidence is applied after that limit); neighbours score half their seed's score and count toward max_results and token_budget. Defaults to false."
+    )]
+    pub expand_relations: Option<bool>,
+
+    /// Update access stats of the returned memories. Defaults to `true`.
+    #[schemars(
+        description = "Update access stats (access_count, last_accessed) of the returned memories, which restarts their decay clock. Set false for a read that changes nothing, in either mode. Defaults to true."
+    )]
+    pub track_access: Option<bool>,
+
+    /// Attach ranking diagnostics (query mode). Implies `track_access: false`.
+    #[schemars(
+        description = "Diagnostics (query mode): each result gets `explain` (vector and keyword rank, vector distance, RRF score, effective confidence, final score), and the response gets `explain.excluded` (candidates visible to you that were cut, with the reason: forgotten, superseded, scope_filter, type_filter, min_confidence, max_results or token_budget) and `explain.hidden_candidates` (a count of candidates outside your group). Never includes content. Implies track_access false, in both modes. Defaults to false."
+    )]
+    pub explain: Option<bool>,
 }

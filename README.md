@@ -52,7 +52,7 @@ Each type has different scoping, decay rates, and lifecycle behaviors — episod
 - **Hybrid search** — vector similarity (KNN) + keyword (BM25), merged with Reciprocal Rank Fusion
 - **Local embeddings** — all-MiniLM-L6-v2 via ONNX Runtime, ~5ms per query, no API key needed
 - **Deduplication gate** — near-duplicate memories (cosine > 0.92) are merged, not accumulated
-- **Confidence decay** — unused memories fade; accessed memories are reinforced
+- **Confidence decay** — wall-clock half-lives per type: unused memories fade, and each recall restarts a memory's clock
 - **Automatic compaction** — old episodic memories summarize into weekly digests
 - **Progressive disclosure** — summary-first retrieval respects token budgets
 - **Entity graph** — lightweight triple store for relationships between entities
@@ -171,13 +171,15 @@ loci search "deployment workflow"
 loci serve [--transport stdio|sse] Start MCP server
 loci model download               Pre-download embedding model
 loci model status                 Check model download & config status
-loci search <query>               Hybrid search from terminal
+loci search <query>               Hybrid search from terminal (--explain, --no-track-access)
 loci stats [--group GROUP]        Memory statistics
 loci inspect <id>                 Full memory details
 loci export > backup.json         Export all memories (JSON)
 loci import backup.json           Import memories (ID-preserving, idempotent)
 loci sync [DIR]                   Replicate with other machines via a shared directory
-loci compact                      Run maintenance (decay + compact + promote)
+loci compact                      Run maintenance (compact + promote; decay is computed at read time)
+loci compact --dry-run            Preview compaction and promotion without changing anything
+loci eval <fixture>               Replay an evaluation fixture; report Recall@k, MRR and more
 loci cleanup [--dry-run]          Preview or delete stale memories
 loci doctor                       Database health check + diagnostics
 loci re-embed                     Re-embed all memories (after model change)
@@ -195,8 +197,8 @@ Loci MCP Server
   ├─ 6 MCP Tools
   ├─ Memory Engine
   │   ├─ Write: embed → dedup → store → FTS sync → vec insert → audit
-  │   └─ Read:  embed → KNN + BM25 → RRF merge → filter → token budget
-  ├─ Maintenance: decay → compact → promote → cleanup
+  │   └─ Read:  embed → KNN + BM25 → RRF merge → filter → confidence rank → token budget
+  ├─ Maintenance: compact → promote → cleanup (decay computed at read time)
   ├─ Storage: SQLite + FTS5 + sqlite-vec (single file)
   └─ Embeddings: ONNX Runtime + all-MiniLM-L6-v2 (local, 384-dim)
 ```
@@ -221,8 +223,8 @@ dedup_threshold = 0.92
 # machine_id = "laptop"
 
 [maintenance]
-episodic_decay_factor = 0.95
-semantic_decay_factor = 0.99
+episodic_half_life_days = 95
+semantic_half_life_days = 480
 compaction_age_days = 30
 cleanup_confidence_floor = 0.05
 cleanup_no_access_days = 90

@@ -61,7 +61,7 @@ text → HuggingFace tokenizer (tokenizers crate) → token IDs → ONNX model (
 The model file is `model.onnx` (~90MB) from the `sentence-transformers/all-MiniLM-L6-v2` repo. Download it from HuggingFace with `loci model download`, which caches it to `~/.loci/models/`. The tokenizer JSON file ships alongside the ONNX model.
 
 ### Deduplication Gate
-Before storing any memory, embed the content and check the 20 nearest existing memories (any group) of the same type for cosine similarity ≥ 0.92. If a match is found, update the existing memory (bump `updated_at`, boost confidence by 0.1, increment `access_count`) instead of creating a duplicate. The gate is skipped when `supersedes` is set: an explicit replacement is always stored.
+Before storing any memory, embed the content and check the 20 nearest existing memories (any group) of the same type for cosine similarity ≥ 0.92. If a match is found, update the existing memory (bump `updated_at` and `last_accessed`, boost confidence by 0.1, increment `access_count`) instead of creating a duplicate. The gate is skipped when `supersedes` is set: an explicit replacement is always stored.
 
 ### Token Budget
 Token estimation uses `chars / 4` — no tokenizer dependency needed. The ~20% error margin is managed by budgeting conservatively. `recall_memory` stops adding results once the estimated token count exceeds the configured budget.
@@ -96,7 +96,7 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init, sqlite-vec loading, health check
 │   │   ├── schema.rs              # SQL CREATE statements (v1 base schema)
-│   │   └── migrations.rs          # Schema versioning (v2–v4: model, sync tables)
+│   │   └── migrations.rs          # Schema versioning (v2–v5: model, sync tables, decay epoch)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope enums/structs
@@ -105,7 +105,8 @@ loci/
 │   │   ├── forget.rs              # Soft and hard forget
 │   │   ├── relations.rs           # Entity relation CRUD
 │   │   ├── stats.rs               # memory_stats aggregation
-│   │   └── maintenance.rs         # Decay, compaction, promotion, cleanup
+│   │   ├── decay.rs               # Wall-clock decay (effective confidence)
+│   │   └── maintenance.rs         # Compaction, promotion, cleanup
 │   ├── embedding/
 │   │   ├── mod.rs                 # Trait + provider dispatch
 │   │   └── local.rs               # ONNX Runtime pipeline (only provider)

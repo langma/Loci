@@ -51,8 +51,8 @@ pub fn store_relation(
     }
 
     // Insert new relation
-    let id = uuid::Uuid::now_v7().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
+    let id = crate::clock::new_id();
+    let now = crate::clock::now().to_rfc3339();
 
     let tx = conn.unchecked_transaction()?;
     tx.execute(

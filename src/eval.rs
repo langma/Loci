@@ -1,0 +1,618 @@
+//! `loci eval`: replay a JSON fixture of timestamped operations and queries against
+//! temporary databases with a pinned clock, and report retrieval quality.
+//!
+//! A fixture is a list of steps, each at a fixed RFC 3339 time:
+//!
+//! - `store`: store a memory under a fixture `key` (optionally superseding another key)
+//! - `forget`: soft- or hard-forget a key
+//! - `sync`: sync the named databases through a shared directory (two full rounds)
+//! - `query`: recall on one database, with the keys expected in the top `k` and the
+//!   state each should be in (`current` or `superseded`); no keys means the query is
+//!   unanswerable
+//!
+//! Queries read with `track_access: false`, so a fixture's queries never change each
+//! other's results. Metrics: Recall@k and MRR over answerable queries, the
+//! correct-state rate over expected keys that were found, and the false-positive rate
+//! (any result at all) over unanswerable queries. Tokens and latency are reported too;
+//! latency is never compared against a baseline.
+//!
+//! Everything runs under a scratch directory in the system temp dir, removed afterwards.
+//! Nothing here is replicated: fixtures and reports never enter ops.
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::embedding::EmbeddingProvider;
+use crate::memory::search::{SearchConfig, SearchFilter, recall_by_query_at};
+use crate::memory::types::{MemoryType, Scope};
+
+// ── Fixture format ───────────────────────────────────────────────────────────
+
+/// A parsed fixture file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fixture {
+    /// Fixture name, echoed in the report.
+    pub name: String,
+    /// Results considered per query (`max_results`). Defaults to 5.
+    #[serde(default = "default_k")]
+    pub k: usize,
+    /// Steps, applied in order.
+    pub steps: Vec<Step>,
+}
+
+fn default_k() -> usize {
+    5
+}
+
+fn default_db() -> String {
+    "a".to_string()
+}
+
+/// One fixture step.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    /// Store a memory.
+    Store {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        key: String,
+        content: String,
+        #[serde(rename = "type")]
+        memory_type: String,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        confidence: Option<f64>,
+        /// Key of the memory this one replaces.
+        #[serde(default)]
+        supersedes: Option<String>,
+    },
+    /// Forget a memory.
+    Forget {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        key: String,
+        #[serde(default)]
+        hard: bool,
+    },
+    /// Sync databases through a shared directory.
+    Sync { at: String, dbs: Vec<String> },
+    /// Run a query and score it.
+    Query {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        /// Label for the report; defaults to the query text.
+        #[serde(default)]
+        label: Option<String>,
+        query: String,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default, rename = "type")]
+        memory_type: Option<String>,
+        #[serde(default)]
+        include_superseded: bool,
+        #[serde(default)]
+        min_confidence: Option<f64>,
+        /// Keys expected in the top `k`, in no particular order.
+        #[serde(default)]
+        expect: Vec<Expect>,
+    },
+}
+
+/// An expected key and its expected state.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    pub key: String,
+    #[serde(default)]
+    pub state: ExpectedState,
+}
+
+/// Whether an expected memory should be current or superseded when returned.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpectedState {
+    #[default]
+    Current,
+    Superseded,
+}
+
+// ── Report ───────────────────────────────────────────────────────────────────
+
+/// Results of one fixture run.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Report {
+    pub fixture: String,
+    pub k: usize,
+    /// `fake` (the deterministic hashing embedder) or `real` (ONNX).
+    pub embedder: String,
+    pub metrics: Metrics,
+    pub queries: Vec<QueryReport>,
+    /// Stores that the dedup gate folded into an earlier memory: `key` now names the
+    /// same memory as `into`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub dedup_hits: Vec<DedupHit>,
+    /// Wall-clock query latency, excluding query embedding. Reported, never compared.
+    pub latency_ms: Latency,
+}
+
+/// Aggregate quality metrics. All deterministic for a given fixture and embedder.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Metrics {
+    pub answerable_queries: usize,
+    pub unanswerable_queries: usize,
+    /// Mean over answerable queries of (expected keys in the top k / expected keys).
+    pub recall_at_k: f64,
+    /// Mean over answerable queries of 1 / rank of the first expected key (0 if none).
+    pub mrr: f64,
+    /// Expected keys found in the state the fixture expects, over expected keys found.
+    pub correct_state_rate: f64,
+    /// Unanswerable queries that returned anything, over unanswerable queries.
+    pub false_positive_rate: f64,
+    /// Sum of `token_estimate` over all queries.
+    pub tokens_returned: usize,
+}
+
+/// A store folded into an existing memory by the dedup gate.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct DedupHit {
+    pub key: String,
+    pub into: String,
+}
+
+/// One query's outcome.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct QueryReport {
+    pub label: String,
+    pub returned: usize,
+    /// Score of the top result, if any: for unanswerable queries, how confident the
+    /// false positive was (a lower value is better abstention material).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub top_score: Option<f64>,
+    pub tokens: usize,
+    /// Per expected key: its 1-based rank (absent if not returned) and actual state.
+    pub expected: Vec<ExpectedReport>,
+    /// Keys returned, in rank order (`?` for memories the fixture did not name).
+    pub ranked_keys: Vec<String>,
+}
+
+/// One expected key's outcome.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExpectedReport {
+    pub key: String,
+    pub expected_state: ExpectedState,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub state: Option<ExpectedState>,
+}
+
+/// Latency percentiles.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Latency {
+    pub p50: f64,
+    pub p95: f64,
+}
+
+impl Report {
+    /// The report without latency, for comparing against a checked-in baseline.
+    pub fn deterministic(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("latency_ms");
+        }
+        v
+    }
+}
+
+// ── Fake embedder ────────────────────────────────────────────────────────────
+
+/// Deterministic bag-of-words embedder: each lowercase alphanumeric token is hashed
+/// (FNV-1a) to one of 384 dimensions with a sign, and the sum is L2-normalized. Texts
+/// sharing words are similar; there is no semantics. Used by default so `loci eval`
+/// runs in CI without the ONNX model.
+pub struct HashEmbedder;
+
+impl EmbeddingProvider for HashEmbedder {
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        let mut v = vec![0.0f32; 384];
+        for token in text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+        {
+            let h = token
+                .to_lowercase()
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+                });
+            let sign = if h & (1 << 63) == 0 { 1.0 } else { -1.0 };
+            v[(h % 384) as usize] += sign;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if n == 0.0 {
+            v[0] = 1.0;
+        } else {
+            v.iter_mut().for_each(|x| *x /= n);
+        }
+        Ok(v)
+    }
+}
+
+// ── Runner ───────────────────────────────────────────────────────────────────
+
+/// Load a fixture file.
+pub fn load_fixture(path: &Path) -> Result<Fixture> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading fixture {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parsing fixture {}", path.display()))
+}
+
+/// Removes the scratch directory on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_dir() -> Result<Scratch> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "loci-eval-{}-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    crate::sync::files::create_private_dir(&dir)?;
+    Ok(Scratch(dir))
+}
+
+fn parse_at(at: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(at)
+        .with_context(|| format!("invalid fixture time {at:?}"))?
+        .with_timezone(&Utc))
+}
+
+/// Run a fixture. `embedder_name` is recorded in the report (`fake` or `real`).
+pub fn run_fixture(
+    fixture: &Fixture,
+    embedder: &dyn EmbeddingProvider,
+    embedder_name: &str,
+) -> Result<Report> {
+    if fixture.k == 0 || fixture.k > 20 {
+        bail!("fixture k must be in [1, 20] (got {})", fixture.k);
+    }
+    let scratch = scratch_dir()?;
+    let sync_dir = scratch.0.join("sync");
+    let first = fixture
+        .steps
+        .first()
+        .map(|s| parse_at(step_at(s)))
+        .transpose()?
+        .unwrap_or_default();
+    let _pin = crate::clock::pin(first);
+
+    let mut dbs: HashMap<String, rusqlite::Connection> = HashMap::new();
+    let mut keys: HashMap<String, String> = HashMap::new();
+    // Keys in store order: when a dedup hit maps two keys to one ID, the first key
+    // names it in reports, independent of HashMap order.
+    let mut key_order: Vec<(String, String)> = Vec::new();
+    let mut dedup_hits = Vec::new();
+    let mut previous_at: Option<DateTime<Utc>> = None;
+    let mut queries = Vec::new();
+    let mut latencies = Vec::new();
+    let mut embed = |text: &str| embedder.embed(text);
+
+    for step in &fixture.steps {
+        let at = parse_at(step_at(step))?;
+        if previous_at.is_some_and(|p| at < p) {
+            bail!(
+                "fixture steps must be in time order: {} comes after a later step",
+                step_at(step)
+            );
+        }
+        previous_at = Some(at);
+        crate::clock::set(at);
+        match step {
+            Step::Store {
+                db,
+                key,
+                content,
+                memory_type,
+                group,
+                scope,
+                confidence,
+                supersedes,
+                ..
+            } => {
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let t: MemoryType = memory_type.parse().map_err(anyhow::Error::msg)?;
+                let scope = match scope {
+                    Some(s) => s.parse::<Scope>().map_err(anyhow::Error::msg)?,
+                    None => t.default_scope(),
+                };
+                let supersedes = supersedes.as_ref().map(|k| id_of(&keys, k)).transpose()?;
+                let embedding = embed(content)?;
+                let r = crate::memory::store::store_memory(
+                    conn,
+                    content,
+                    t,
+                    scope,
+                    Some(group.as_deref().unwrap_or("default")),
+                    confidence.unwrap_or(1.0),
+                    None,
+                    supersedes.as_deref(),
+                    &embedding,
+                    crate::config::RetrievalConfig::default().dedup_threshold,
+                )
+                .with_context(|| format!("store {key}"))?;
+                if r.deduplicated
+                    && let Some((into, _)) = key_order.iter().find(|(_, id)| *id == r.id)
+                {
+                    dedup_hits.push(DedupHit {
+                        key: key.clone(),
+                        into: into.clone(),
+                    });
+                }
+                keys.insert(key.clone(), r.id.clone());
+                key_order.push((key.clone(), r.id));
+            }
+            Step::Forget { db, key, hard, .. } => {
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let id = id_of(&keys, key)?;
+                crate::memory::forget::forget_memory(conn, &id, None, *hard)
+                    .with_context(|| format!("forget {key}"))?;
+            }
+            Step::Sync { dbs: names, .. } => {
+                for _ in 0..2 {
+                    for name in names {
+                        let conn = open(&mut dbs, &scratch.0, name)?;
+                        crate::sync::run_sync(conn, &sync_dir, &mut embed)?;
+                    }
+                }
+            }
+            Step::Query {
+                db,
+                label,
+                query,
+                group,
+                memory_type,
+                include_superseded,
+                min_confidence,
+                expect,
+                ..
+            } => {
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let filter = SearchFilter {
+                    memory_type: memory_type
+                        .as_deref()
+                        .map(|t| t.parse::<MemoryType>().map_err(anyhow::Error::msg))
+                        .transpose()?,
+                    scope: None,
+                    group: group.clone().unwrap_or_else(|| "default".into()),
+                    min_confidence: min_confidence.unwrap_or(0.1),
+                    include_superseded: *include_superseded,
+                    expand_relations: false,
+                };
+                let config = SearchConfig {
+                    max_results: fixture.k,
+                    track_access: false,
+                    ..SearchConfig::default()
+                };
+                let embedding = embed(query)?;
+                let started = std::time::Instant::now();
+                let r = recall_by_query_at(conn, &embedding, query, &filter, &config, at)?;
+                latencies.push(started.elapsed().as_secs_f64() * 1000.0);
+                let mut by_id: HashMap<&str, &str> = HashMap::new();
+                for (k, id) in &key_order {
+                    by_id.entry(id.as_str()).or_insert(k.as_str());
+                }
+                let ranked_keys = r
+                    .results
+                    .iter()
+                    .map(|x| by_id.get(x.id.as_str()).unwrap_or(&"?").to_string())
+                    .collect();
+                let expected = expect
+                    .iter()
+                    .map(|e| {
+                        let id = id_of(&keys, &e.key)?;
+                        let hit = r.results.iter().position(|x| x.id == id);
+                        Ok(ExpectedReport {
+                            key: e.key.clone(),
+                            expected_state: e.state,
+                            rank: hit.map(|i| i + 1),
+                            state: hit.map(|i| {
+                                if r.results[i].superseded_by.is_some() {
+                                    ExpectedState::Superseded
+                                } else {
+                                    ExpectedState::Current
+                                }
+                            }),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                queries.push(QueryReport {
+                    label: label.clone().unwrap_or_else(|| query.clone()),
+                    returned: r.results.len(),
+                    top_score: r.results.first().map(|x| x.score),
+                    tokens: r.token_estimate,
+                    expected,
+                    ranked_keys,
+                });
+            }
+        }
+    }
+    drop(dbs);
+
+    Ok(Report {
+        fixture: fixture.name.clone(),
+        k: fixture.k,
+        embedder: embedder_name.to_string(),
+        metrics: metrics(&queries),
+        queries,
+        dedup_hits,
+        latency_ms: latency(&mut latencies),
+    })
+}
+
+fn step_at(s: &Step) -> &str {
+    match s {
+        Step::Store { at, .. }
+        | Step::Forget { at, .. }
+        | Step::Sync { at, .. }
+        | Step::Query { at, .. } => at,
+    }
+}
+
+fn open<'a>(
+    dbs: &'a mut HashMap<String, rusqlite::Connection>,
+    dir: &Path,
+    name: &str,
+) -> Result<&'a mut rusqlite::Connection> {
+    if !dbs.contains_key(name) {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+            bail!("fixture database names must be alphanumeric (got {name:?})");
+        }
+        let conn = crate::db::open_database(dir.join(format!("{name}.db")))?;
+        dbs.insert(name.to_string(), conn);
+    }
+    Ok(dbs.get_mut(name).expect("inserted above"))
+}
+
+fn id_of(keys: &HashMap<String, String>, key: &str) -> Result<String> {
+    keys.get(key)
+        .cloned()
+        .with_context(|| format!("fixture key {key:?} used before it was stored"))
+}
+
+fn metrics(queries: &[QueryReport]) -> Metrics {
+    let (answerable, unanswerable): (Vec<_>, Vec<_>) =
+        queries.iter().partition(|q| !q.expected.is_empty());
+    let mean = |xs: Vec<f64>| {
+        if xs.is_empty() {
+            0.0
+        } else {
+            xs.iter().sum::<f64>() / xs.len() as f64
+        }
+    };
+    let recall = mean(
+        answerable
+            .iter()
+            .map(|q| {
+                let found = q.expected.iter().filter(|e| e.rank.is_some()).count();
+                found as f64 / q.expected.len() as f64
+            })
+            .collect(),
+    );
+    let mrr = mean(
+        answerable
+            .iter()
+            .map(|q| {
+                q.expected
+                    .iter()
+                    .filter_map(|e| e.rank)
+                    .min()
+                    .map_or(0.0, |r| 1.0 / r as f64)
+            })
+            .collect(),
+    );
+    let found: Vec<&ExpectedReport> = answerable
+        .iter()
+        .flat_map(|q| q.expected.iter())
+        .filter(|e| e.rank.is_some())
+        .collect();
+    let correct = found
+        .iter()
+        .filter(|e| e.state == Some(e.expected_state))
+        .count();
+    let fp = unanswerable.iter().filter(|q| q.returned > 0).count();
+    Metrics {
+        answerable_queries: answerable.len(),
+        unanswerable_queries: unanswerable.len(),
+        recall_at_k: recall,
+        mrr,
+        correct_state_rate: if found.is_empty() {
+            0.0
+        } else {
+            correct as f64 / found.len() as f64
+        },
+        false_positive_rate: if unanswerable.is_empty() {
+            0.0
+        } else {
+            fp as f64 / unanswerable.len() as f64
+        },
+        tokens_returned: queries.iter().map(|q| q.tokens).sum(),
+    }
+}
+
+fn latency(ms: &mut [f64]) -> Latency {
+    if ms.is_empty() {
+        return Latency::default();
+    }
+    ms.sort_by(f64::total_cmp);
+    let pick = |p: f64| ms[((ms.len() - 1) as f64 * p).round() as usize];
+    Latency {
+        p50: pick(0.5),
+        p95: pick(0.95),
+    }
+}
+
+/// Render a report as plain text.
+pub fn format_report(r: &Report) -> String {
+    use std::fmt::Write;
+    let m = &r.metrics;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Fixture {} ({} embedder, k = {})",
+        r.fixture, r.embedder, r.k
+    );
+    let _ = writeln!(
+        out,
+        "  Recall@{}: {:.3}   MRR: {:.3}   correct state: {:.3}   false positives: {:.3}",
+        r.k, m.recall_at_k, m.mrr, m.correct_state_rate, m.false_positive_rate
+    );
+    let _ = writeln!(
+        out,
+        "  {} answerable, {} unanswerable queries; {} tokens returned; latency p50 {:.2} ms, p95 {:.2} ms",
+        m.answerable_queries,
+        m.unanswerable_queries,
+        m.tokens_returned,
+        r.latency_ms.p50,
+        r.latency_ms.p95
+    );
+    for q in &r.queries {
+        let marks: Vec<String> = q
+            .expected
+            .iter()
+            .map(|e| match (e.rank, e.state) {
+                (Some(rank), Some(s)) if s == e.expected_state => format!("{}@{rank}", e.key),
+                (Some(rank), _) => format!("{}@{rank} (wrong state)", e.key),
+                (None, _) => format!("{} missing", e.key),
+            })
+            .collect();
+        let detail = if marks.is_empty() {
+            match q.top_score {
+                Some(s) => format!("unanswerable, {} returned (top score {s:.4})", q.returned),
+                None => "unanswerable, nothing returned".to_string(),
+            }
+        } else {
+            marks.join(", ")
+        };
+        let _ = writeln!(out, "  - {}: {detail}", q.label);
+    }
+    out
+}

@@ -1,0 +1,146 @@
+{
+  "name": "temporal",
+  "k": 3,
+  "steps": [
+    {
+      "op": "store",
+      "at": "2025-01-10T09:00:00Z",
+      "key": "city-v1",
+      "type": "semantic",
+      "content": "The user lives in Helsinki"
+    },
+    {
+      "op": "store",
+      "at": "2025-02-01T09:00:00Z",
+      "db": "b",
+      "key": "job",
+      "type": "semantic",
+      "content": "The user works as a backend engineer on payment systems"
+    },
+    {
+      "op": "store",
+      "at": "2025-03-01T09:00:00Z",
+      "key": "trip",
+      "type": "episodic",
+      "group": "default",
+      "content": "The user visited Lisbon for a conference in March"
+    },
+    {
+      "op": "store",
+      "at": "2025-03-02T09:00:00Z",
+      "key": "faint",
+      "type": "episodic",
+      "group": "default",
+      "confidence": 0.3,
+      "content": "The user mentioned liking jazz once in passing"
+    },
+    {
+      "op": "query",
+      "at": "2025-04-01T09:00:00Z",
+      "label": "recent trip",
+      "query": "conference trip",
+      "expect": [
+        {
+          "key": "trip"
+        }
+      ]
+    },
+    {
+      "op": "store",
+      "at": "2025-06-01T09:00:00Z",
+      "key": "city-v2",
+      "type": "semantic",
+      "supersedes": "city-v1",
+      "content": "The user moved from Helsinki to Berlin"
+    },
+    {
+      "op": "sync",
+      "at": "2025-07-01T09:00:00Z",
+      "dbs": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "op": "store",
+      "at": "2025-08-01T09:00:00Z",
+      "db": "b",
+      "key": "job-v2",
+      "type": "semantic",
+      "supersedes": "job",
+      "content": "The user now works as a staff engineer on payment systems"
+    },
+    {
+      "op": "sync",
+      "at": "2025-08-02T09:00:00Z",
+      "dbs": [
+        "b",
+        "a"
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-09-01T09:00:00Z",
+      "label": "current city",
+      "query": "where does the user live",
+      "expect": [
+        {
+          "key": "city-v2"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-09-01T09:00:00Z",
+      "label": "city history",
+      "query": "where does the user live Helsinki",
+      "include_superseded": true,
+      "expect": [
+        {
+          "key": "city-v2"
+        },
+        {
+          "key": "city-v1",
+          "state": "superseded"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-09-01T09:00:00Z",
+      "label": "job synced to a",
+      "query": "what is the user's job",
+      "expect": [
+        {
+          "key": "job-v2"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-09-01T09:00:00Z",
+      "db": "b",
+      "label": "city synced to b",
+      "query": "where does the user live",
+      "expect": [
+        {
+          "key": "city-v2"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-09-01T09:00:00Z",
+      "label": "never mentioned",
+      "query": "favourite programming language",
+      "expect": []
+    },
+    {
+      "op": "query",
+      "at": "2026-09-01T09:00:00Z",
+      "label": "faded memory",
+      "query": "user liking jazz",
+      "expect": []
+    }
+  ]
+}

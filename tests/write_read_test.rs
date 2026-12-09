@@ -47,12 +47,19 @@ fn store_and_recall_by_query() {
         scope: None,
         group: "project-x".to_string(),
         min_confidence: 0.0,
+        include_superseded: false,
+        expand_relations: false,
     };
     let config = SearchConfig {
         max_results: 10,
         token_budget: 10000,
         rrf_k: 60,
         relation_preview_limit: loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+        half_lives: Default::default(),
+        confidence_weight: loci::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+        candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
+        track_access: true,
+        explain: false,
     };
 
     let response = recall_by_query(&conn, &emb_a, "deployed friday", &filter, &config).unwrap();
@@ -86,7 +93,7 @@ fn recall_by_ids_hydrates_memories() {
         &conn,
         std::slice::from_ref(&id),
         "default",
-        loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+        &SearchConfig::default(),
     )
     .unwrap();
     assert_eq!(response.results.len(), 1);
@@ -123,12 +130,19 @@ fn recall_with_type_filter() {
         scope: None,
         group: "default".to_string(),
         min_confidence: 0.0,
+        include_superseded: false,
+        expand_relations: false,
     };
     let config = SearchConfig {
         max_results: 10,
         token_budget: 10000,
         rrf_k: 60,
         relation_preview_limit: loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+        half_lives: Default::default(),
+        confidence_weight: loci::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+        candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
+        track_access: true,
+        explain: false,
     };
 
     let response =
@@ -160,12 +174,19 @@ fn summary_only_truncates_content() {
         scope: None,
         group: "default".to_string(),
         min_confidence: 0.0,
+        include_superseded: false,
+        expand_relations: false,
     };
     let config = SearchConfig {
         max_results: 10,
         token_budget: 10000,
         rrf_k: 60,
         relation_preview_limit: loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+        half_lives: Default::default(),
+        confidence_weight: loci::memory::search::DEFAULT_CONFIDENCE_WEIGHT,
+        candidate_limit: loci::memory::search::DEFAULT_CANDIDATE_LIMIT,
+        track_access: true,
+        explain: false,
     };
 
     let response = recall_by_query(&conn, &emb, "test", &filter, &config).unwrap();

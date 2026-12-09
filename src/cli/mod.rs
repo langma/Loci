@@ -4,6 +4,7 @@
 //! and maintaining the memory database. Also handles ONNX model download.
 
 pub mod doctor;
+pub mod eval;
 pub mod export;
 pub mod import;
 pub mod inspect;

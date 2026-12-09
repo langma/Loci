@@ -1,0 +1,201 @@
+{
+  "name": "coding_agent",
+  "k": 5,
+  "steps": [
+    {
+      "op": "store",
+      "at": "2026-01-05T09:00:00Z",
+      "key": "pref-pnpm",
+      "type": "semantic",
+      "content": "User prefers pnpm over npm for installing JavaScript packages"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:01:00Z",
+      "key": "pref-tabs",
+      "type": "semantic",
+      "content": "Indent Go code with tabs and Python code with four spaces"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:02:00Z",
+      "key": "pref-commits",
+      "type": "semantic",
+      "content": "Commit messages use the imperative mood and stay under seventy characters"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:03:00Z",
+      "key": "proc-release",
+      "type": "procedural",
+      "content": "Release procedure: bump the version in Cargo.toml, tag the commit, then run cargo publish"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:04:00Z",
+      "key": "proc-db-reset",
+      "type": "procedural",
+      "content": "To reset the local database, stop the server, delete memory.db and run loci doctor"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:05:00Z",
+      "key": "gotcha-cp",
+      "type": "procedural",
+      "content": "Gotcha: the shell aliases cp to interactive mode, so restores need /bin/cp -f"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:06:00Z",
+      "key": "gotcha-vec-k",
+      "type": "procedural",
+      "content": "Gotcha: sqlite-vec rejects a KNN k above 4096 with an SQL logic error"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:07:00Z",
+      "key": "fact-ci",
+      "type": "semantic",
+      "content": "The CI pipeline runs on GitHub Actions with a macOS and a Linux runner"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:08:00Z",
+      "key": "fact-port-v1",
+      "type": "semantic",
+      "content": "The staging API server listens on port 8080"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:09:00Z",
+      "key": "ep-outage",
+      "type": "episodic",
+      "group": "default",
+      "content": "Staging outage on Monday: the disk filled up with build caches"
+    },
+    {
+      "op": "store",
+      "at": "2026-01-05T09:10:00Z",
+      "key": "pref-pnpm-again",
+      "type": "semantic",
+      "content": "User prefers pnpm over npm for installing JavaScript packages"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T10:00:00Z",
+      "key": "fact-port-v2",
+      "type": "semantic",
+      "supersedes": "fact-port-v1",
+      "content": "The staging API server moved and now listens on port 9090"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T10:05:00Z",
+      "key": "pref-yarn",
+      "type": "semantic",
+      "supersedes": "pref-pnpm",
+      "content": "User switched from pnpm to yarn for installing JavaScript packages"
+    },
+    {
+      "op": "forget",
+      "at": "2026-02-11T08:00:00Z",
+      "key": "proc-db-reset"
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "package manager",
+      "query": "which package manager for JavaScript packages",
+      "expect": [
+        {
+          "key": "pref-yarn"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "staging port",
+      "query": "staging API server port",
+      "expect": [
+        {
+          "key": "fact-port-v2"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "port history",
+      "query": "staging API server port",
+      "include_superseded": true,
+      "expect": [
+        {
+          "key": "fact-port-v2"
+        },
+        {
+          "key": "fact-port-v1",
+          "state": "superseded"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "release steps",
+      "query": "how do I release and publish",
+      "expect": [
+        {
+          "key": "proc-release"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "cp gotcha",
+      "query": "restore file cp interactive",
+      "expect": [
+        {
+          "key": "gotcha-cp"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "knn limit",
+      "query": "sqlite-vec KNN error",
+      "expect": [
+        {
+          "key": "gotcha-vec-k"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "indentation",
+      "query": "indent Python code",
+      "expect": [
+        {
+          "key": "pref-tabs"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "forgotten procedure",
+      "query": "reset the local database",
+      "expect": []
+    },
+    {
+      "op": "query",
+      "at": "2026-03-01T12:00:00Z",
+      "label": "unknown topic",
+      "query": "kubernetes helm chart values",
+      "expect": []
+    }
+  ]
+}

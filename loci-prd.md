@@ -110,10 +110,10 @@ CREATE TABLE memories (
   source_group TEXT,                       -- Group/project where memory originated
   scope TEXT NOT NULL DEFAULT 'global'     -- 'global' | 'group'
     CHECK(scope IN ('global','group')),
-  confidence REAL NOT NULL DEFAULT 1.0     -- 0.0-1.0; lowered by decay, raised by dedup hits
+  confidence REAL NOT NULL DEFAULT 1.0     -- 0.0-1.0; base value: raised by dedup hits, never written by decay
     CHECK(confidence >= 0.0 AND confidence <= 1.0),
   access_count INTEGER NOT NULL DEFAULT 0,
-  last_accessed TEXT,                      -- ISO 8601
+  last_accessed TEXT,                      -- ISO 8601; last local touch (recall, dedup hit, or arrival via import/sync)
   created_at TEXT NOT NULL,                -- ISO 8601
   updated_at TEXT NOT NULL,                -- ISO 8601
   superseded_by TEXT,                      -- ID of memory that replaces this one, or 'forgotten'
@@ -166,24 +166,25 @@ CREATE TABLE memory_log (
 );
 
 -- Key/value metadata: schema_version, embedding_model (v2), machine_id (v3),
--- sync_backfill (set by the first `loci sync`)
+-- decay_epoch (v5), sync_backfill (set by the first `loci sync`)
 CREATE TABLE schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 ```
 
-`memory_log` has no `promote` operation: promotion is logged as `compact` with `details.action = "promote"`. Decay writes one row per memory type with `memory_id = 'batch:<type>'`.
+`memory_log` has no `promote` operation: promotion is logged as `compact` with `details.action = "promote"`. Before 0.5, the decay pass wrote one `decay` row per affected memory type with `memory_id = 'batch:<type>'`; such rows remain in old databases, and the CHECK value stays, but nothing writes them any more.
 
 ### Schema Versions and Replication Tables
 
-The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v4**, each step in order on open:
+The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v5**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
 
 | Version | Change |
 |---------|--------|
 | v2 | `schema_meta.embedding_model` (defaults to `all-MiniLM-L6-v2`) for model version tracking |
 | v3 | Replication tables below, and a stable per-database `schema_meta.machine_id` (a generated UUID v7) |
 | v4 | `supersessions` table |
+| v5 | `schema_meta.decay_epoch` for wall-clock decay: the migration time if the database already holds memories (their stored confidences already include the old per-run decay), `0` (none) if it is empty, which includes every fresh database. Local; never replicated. |
 
 ```sql
 -- v3: locally originated ops, exported to <sync_dir>/<machine_id>.jsonl by `loci sync`.
@@ -328,12 +329,13 @@ Store a new memory or update an existing one.
 1. Embed content using local ONNX model
 2. If `supersedes` provided: the target must exist and be active (not already superseded, not forgotten). Otherwise the call fails and nothing is written; the error names the current successor so the agent can supersede that one instead. This matches how sync applies supersessions (the first one wins), so machines converge.
 3. Deduplication check (skipped when `supersedes` is provided, because a correction is usually very similar to the fact it corrects): take the 20 nearest vectors (across all groups and scopes) and pick the closest one that is the same type, active, and within cosine similarity ≥ `retrieval.dedup_threshold` (0.92)
-   - If match found: update existing memory's `updated_at`, boost confidence by 0.1 (cap 1.0), increment `access_count`; content is not changed. Log an `update` audit entry. Return existing memory ID with `deduplicated: true`. No replication op is emitted.
+   - If match found: update existing memory's `updated_at` and `last_accessed` (restarting its decay clock), boost confidence by 0.1 (cap 1.0), increment `access_count`; content is not changed. Log an `update` audit entry. Return existing memory ID with `deduplicated: true`. No replication op is emitted.
    - If no match: insert new memory (UUID v7), FTS entry, and vector embedding
+   - Near-duplicate warnings (same KNN window): active memories of the same type, visible to the storing group (global, or group-scoped in it), with cosine in `[retrieval.similar_threshold, retrieval.dedup_threshold)` (default `[0.80, 0.92)`), excluding the `supersedes` target. At most 3, most similar first, returned as `similar`. Best-effort: only the 20 nearest vectors are considered, so many closer ineligible rows can hide a match. Cosine is recovered from L2 distance as `1 − d²/2`. Import, sync and maintenance inserts skip this.
 4. If `supersedes` provided: set old memory's `superseded_by` to new ID and log a `supersede` audit entry
 5. Write a `create` audit log entry
 6. Append replication ops to `op_log`: `memory.put` for the new memory and, if superseding, `memory.supersede` (see [Sync Between Machines](#sync-between-machines))
-7. Return new memory ID and type
+7. Return new memory ID and type, plus `similar` when non-empty
 
 **Response:**
 ```json
@@ -341,9 +343,14 @@ Store a new memory or update an existing one.
   "id": "01953a2b-...",
   "type": "semantic",
   "deduplicated": false,
-  "superseded": null
+  "superseded": null,
+  "similar": [
+    { "id": "01953a1f-...", "preview": "User prefers npm for ...", "similarity": 0.86 }
+  ]
 }
 ```
+
+`similar` is omitted when empty. It is a hint: the agent decides whether one of them is outdated and, if so, re-stores with `supersedes`.
 
 ---
 
@@ -360,23 +367,28 @@ Search and retrieve memories using hybrid search.
 | `group` | string | no | `storage.default_group` | Caller's group: group-scoped memories are visible only in their own group. Also used for relation previews in `ids` mode. |
 | `max_results` | integer | no | `retrieval.default_max_results` (5) | Maximum results to return, clamped to 1–20 (query mode only) |
 | `summary_only` | boolean | no | false | Return compact summaries (id, type, a preview of about the first 80 bytes, cut on a character boundary, score) instead of full content. Works in both modes. |
-| `token_budget` | integer | no | `retrieval.recall_token_budget` (4000) | Maximum estimated tokens of full content (query mode only) |
-| `min_confidence` | float | no | 0.1 | Minimum confidence threshold (query mode only) |
+| `token_budget` | integer | no | `retrieval.recall_token_budget` (4000) | Maximum estimated tokens of the returned results as serialized, in full or summary form (query mode only) |
+| `min_confidence` | float | no | 0.1 | Minimum *effective* confidence (see [Confidence Decay](#confidence-decay)); query mode only |
+| `include_superseded` | boolean | no | false | Also return superseded memories (history); query mode only. Forgotten memories are never returned by a query. |
+| `expand_relations` | boolean | no | false | Also return entities one relation away from the top results; query mode only. See step 5 below. |
+| `track_access` | boolean | no | true | Update access stats of returned memories (recall step 7 below). `false` makes the read change no row, in either mode. |
+| `explain` | boolean | no | false | Ranking diagnostics and cut reasons (query mode; see below). Implies `track_access: false` in both modes. |
 
 `retrieval.preload_token_budget` exists in the config but is not read by any code; summary mode uses the same `token_budget` as full mode.
 
 **Read path behavior:**
-1. If `ids` provided: direct lookup, skip search, return full content in input order (hydration mode). Unknown IDs are omitted; `score` is 1.0. The requested memories are returned whatever their state or scope, and `type`, `scope`, `max_results`, `token_budget` and `min_confidence` are ignored.
+1. If `ids` provided: direct lookup, skip search, return full content in input order (hydration mode). Unknown IDs are omitted; `score` is 1.0. The requested memories are returned whatever their state or scope (a superseded or forgotten memory carries `superseded_by`, see below), and `type`, `scope`, `max_results`, `token_budget`, `min_confidence`, `include_superseded` and `expand_relations` are ignored.
 2. If `query` provided: run hybrid search
-   a. Vector search: embed query, KNN against `memories_vec` (top `3 × max_results`)
-   b. Keyword search: BM25 against `memories_fts` (top `3 × max_results`; each query word is quoted, so words are ANDed)
+   a. Vector search: embed query, KNN against `memories_vec` (top `max(3 × max_results, retrieval.candidate_limit)`, default limit 50, capped at 4096, sqlite-vec's KNN limit; `candidate_limit` must be in [1, 4096])
+   b. Keyword search: BM25 against `memories_fts` (same candidate limit; each query word is quoted, so words are ANDed)
    c. Merge with Reciprocal Rank Fusion: `score(d) = Σ 1/(k + rank)` where k = `retrieval.rrf_k` (60) and rank starts at 0
-3. Post-merge filters: exclude superseded and forgotten, apply scope visibility (global, or group-scoped with `source_group = group`), apply the `scope` and `type` filters, apply `min_confidence`. Filtering happens after the candidate cap, so fewer than `max_results` may come back. `total_matched` counts the candidates left after filtering.
-4. Sort by RRF score descending
-5. Apply token budget: estimate tokens per result (content length / 4), include results until the next one would exceed the budget (the first result is always included) or `max_results` is reached
-6. Update `access_count` and `last_accessed` for returned memories (both modes, including `summary_only`). Confidence is not changed by recall.
-7. If `summary_only`: convert the results to a compact index (id, type, `preview` = about the first 80 bytes (cut on a character boundary) plus `...` if truncated, score); `token_estimate` becomes `Σ (preview length / 4 + 10)`
-8. Entity results (full mode, query or `ids`) carry `relations`: outbound relation previews. Previews only show targets that are active and visible to the caller's group (global, or group-scoped in that group). They are capped at `retrieval.relation_preview_limit` (default 10), newest relation first, and are not filtered by `min_confidence`, because they are pointers rather than results. `ids` hydration returns the requested memories whatever their state; only their previews are filtered.
+3. Post-merge filters: exclude forgotten, and superseded unless `include_superseded` is true; apply scope visibility (global, or group-scoped with `source_group = group`), apply the `scope` and `type` filters, apply `min_confidence` to effective confidence (computed once per row, before this recall's access tracking touches anything). Filtering happens after the candidate cap, so fewer than `max_results` may come back; the candidate limit keeps ineligible hits from crowding out eligible ones. `total_matched` counts the candidates left after filtering, plus expanded neighbours.
+4. Rank: `score = rrf × (1 − w + w × effective_confidence)` with `w = retrieval.confidence_weight` (default 0.5, must be in [0, 1]; 0 is pure RRF). Sort by score descending, then newer `created_at`, then `id`, so the order is deterministic. Ranking happens before both `max_results` and the token budget are applied. With `include_superseded`, history rows are ranked the same way as current ones, so an old version can outrank its successor.
+5. Relation expansion (only with `expand_relations`): the top 3 ranked results (seeds) expand one hop along `entity_relations` in both directions. Each seed fetches at most 10 neighbours, newest relation first. The limit is in SQL, applied after the lifecycle (active only), visibility, `type` and `scope` filters, so a hub with many edges returns at most 10 rows and hidden memories never take a slot. `min_confidence` is applied to those rows afterwards (it needs the decay clock), so faint neighbours can take slots and a seed may yield fewer than 10. Superseded memories are never expanded to, even with `include_superseded` (history seeds still expand). A neighbour scores `seed score × 0.5`; reached from several seeds or edges, it keeps its best score and that path's provenance (the higher-ranked seed, then the newer edge, on ties). A memory that is already a direct result stays one, and self-edges are skipped. Expanded results carry `via: { id, predicate, direction }`: the seed's ID, the relation's predicate, and `outgoing` (seed → result) or `incoming` (result → seed). Seeds and neighbours are merged and re-sorted before packing, so neighbours count toward `max_results` and the budget. With no relations, the output is identical to `expand_relations: false`.
+6. Pack: build each result in its final form (full or summary, with relation previews, `via` and history fields attached), estimate its tokens as serialized JSON bytes / 4 (rounded up), and include results in rank order until the next one would exceed the budget or `max_results` is reached. The first result is always included: if it alone exceeds the budget, its `content` (or summary `preview`) is cut on a character boundary until it fits, or to empty if even that does not fit (a zero budget), and it is marked `truncated: true`. `token_estimate` is the sum of these estimates. *Changed in 0.5.0:* the budget used to count only `content length / 4` of full content and let an oversized first result through whole; summary mode was budgeted on full content too. This is a deliberate fix.
+7. Unless `track_access` is false or `explain` is set: update `access_count` and `last_accessed` for returned memories (both modes, including `summary_only`, and history rows returned with `include_superseded`). This restarts their decay clock; stored confidence is not changed by recall. It runs after the response is built, so a recall that fails touches nothing.
+8. If `summary_only`: results are a compact index (id, type, `preview` = about the first 80 bytes (cut on a character boundary) plus `...` if cut, score, and `via`/history fields when present), packed as in step 6. Hydration by `ids` converts its results the same way. Its `token_estimate` (full or summary) uses the same serialized estimate, but no budget is applied.
+9. Entity results (full mode, query or `ids`) carry `relations`: outbound relation previews. Previews only show targets that are active and visible to the caller's group (global, or group-scoped in that group). They are capped at `retrieval.relation_preview_limit` (default 10), newest relation first, and are not filtered by `min_confidence`, because they are pointers rather than results. `ids` hydration returns the requested memories whatever their state; only their previews are filtered.
 
 **Response (full):**
 ```json
@@ -387,6 +399,7 @@ Search and retrieve memories using hybrid search.
       "type": "semantic",
       "content": "User prefers Rust over Go for systems programming",
       "confidence": 0.95,
+      "effective_confidence": 0.91,
       "score": 0.034,
       "created_at": "2026-02-10T...",
       "metadata": { "category": "preference" }
@@ -397,7 +410,9 @@ Search and retrieve memories using hybrid search.
 }
 ```
 
-`metadata` is omitted when absent. Entity results add `relations: [{ "predicate": "...", "object": { "id": "...", "type": "entity", "preview": "<about the first 100 bytes>" } }]` when there is at least one visible relation.
+`confidence` is the stored base value, `effective_confidence` the decayed value (also present in hydration). `metadata` is omitted when absent.
+
+A superseded result (with `include_superseded`, or hydrated by ID) adds `superseded_by`, the stored ID of its replacement, and `successor_status`, the replacement's current state on this machine: `active`, `superseded` (follow the chain by hydrating it), `forgotten`, or `missing` (hard-deleted, not yet synced here, or group-scoped in another group, so not visible to the caller). The pointer is kept even when the replacement is gone, so a historical row never looks current. A forgotten memory hydrated by ID shows `superseded_by: "forgotten"` and no `successor_status`. Both fields are omitted for active memories and appear in summary mode too. Expanded results add `via` (see step 5), and an oversized first result adds `truncated: true` (step 6); both are omitted otherwise. Computing `successor_status` reads only the successor's state; it does not count as an access. After a fork, `superseded_by` names the winning successor; the other successor stays active and is returned as an ordinary result. Entity results add `relations: [{ "predicate": "...", "object": { "id": "...", "type": "entity", "preview": "<about the first 100 bytes>" } }]` when there is at least one visible relation.
 
 **Response (summary_only):**
 ```json
@@ -414,6 +429,8 @@ Search and retrieve memories using hybrid search.
   "token_estimate": 120
 }
 ```
+
+**Explain (`explain: true`, query mode).** Each result gets `explain: { vector_rank, vector_distance, fts_rank, rrf, effective_confidence, score }`: 1-based positions in each channel's raw candidate list, which counts every candidate the channel returned, including hidden ones (omitted if the channel did not return it; expanded neighbours have no ranks or `rrf`). The response gets `explain: { excluded, hidden_candidates }`. `excluded` lists candidates that were not returned, by ID with a reason: `forgotten`, `superseded`, `scope_filter`, `type_filter`, `min_confidence` (in candidate order: RRF descending, then ID), then `max_results` or `token_budget` (in rank order; packing stops at the first that doesn't fit). Its size is bounded by the candidates: at most 2 × max(3 × max_results, retrieval.candidate_limit) + 30 expanded neighbours (130 at the defaults). Only candidates visible to the caller's group are named; the rest are counted in `hidden_candidates`. Explain never includes content and is not counted in the token budget, so it explains the same cut a normal read makes. It is local only: nothing is logged or replicated. `loci search --explain` prints the same.
 
 **Progressive disclosure workflow (taught to agent via CLAUDE.md):**
 1. `recall_memory(query: "...", summary_only: true, max_results: 10)` → scan index
@@ -509,6 +526,7 @@ Fails if the memory does not exist. Inspect does not count as an access (`access
     "type": "entity",
     "content": "John Smith is the engineering manager on the platform team",
     "confidence": 0.95,
+    "effective_confidence": 0.93,
     "access_count": 12,
     "last_accessed": "2026-02-20T...",
     "created_at": "2026-02-10T...",
@@ -580,25 +598,27 @@ cache_dir = "~/.loci/models"
 
 ## Memory Maintenance
 
-Maintenance only runs when invoked from the CLI. `loci compact` runs three passes in this order: confidence decay, episodic compaction, episodic-to-semantic promotion. `loci cleanup [--dry-run]` is a separate command. Nothing is scheduled: `maintenance.enabled` and `maintenance.interval_days` are parsed from the config but no code reads them, so there are no automatic or weekly runs. Run the commands from a timer if periodic maintenance is wanted.
+Maintenance only runs when invoked from the CLI. `loci compact` runs two passes in this order: episodic compaction, then episodic-to-semantic promotion. Decay is not a pass: it is computed at read time. `loci compact --dry-run` prints what both passes would do and changes nothing (see below). `loci cleanup [--dry-run]` is a separate command. Nothing is scheduled: `maintenance.enabled` and `maintenance.interval_days` are parsed from the config but no code reads them, so there are no automatic or weekly runs. Run the commands from a timer if periodic maintenance is wanted.
 
 ### Confidence Decay
 
-Memories gradually lose confidence each time maintenance runs.
+Confidence decays with wall-clock time since a memory was last touched on this machine. Decay is computed when a memory is read and is never written back.
 
-- **Trigger:** Each `loci compact` run is one decay cycle, regardless of how much time has passed since the last one
-- **Formula:** `new_confidence = confidence * decay_factor`, applied to every active memory with confidence > 0; `updated_at` is set to now
-- **Decay factor:** `maintenance.episodic_decay_factor` (0.95) for episodic, `maintenance.semantic_decay_factor` (0.99) for semantic, procedural and entity
-- **No access boost:** recall updates `access_count` and `last_accessed` but never confidence. The only confidence increase is a dedup hit on `store_memory` (+0.1, capped at 1.0)
-- **Low confidence:** nothing is flagged. Query recall hides memories below `min_confidence` (default 0.1); `loci cleanup` can delete those below `cleanup_confidence_floor`
-- **Audit:** one `decay` entry per type (`memory_id = 'batch:<type>'`)
-- **Local:** decay is not replicated (see [Sync Between Machines](#sync-between-machines))
+- **Base vs effective:** stored `confidence` is a base value. It is set at creation and raised by a dedup hit on `store_memory` (+0.1, capped at 1.0); nothing else changes it. Effective confidence is derived:
+  `effective = confidence * 0.5 ^ (age_days / half_life_days)`
+- **Age:** `now - max(last_accessed or created_at, decay_epoch)`, in fractional days, never negative (a future timestamp from clock skew never raises confidence above base).
+  - `last_accessed` is the last local touch: a recall returning the memory, a dedup hit on `store_memory`, or its arrival through `loci import` or sync apply. So a memory created long ago elsewhere doesn't arrive pre-aged.
+  - `decay_epoch` is set by the v5 migration on databases that already held memories, because their stored confidences already include the old per-run decay. Age is never charged twice.
+- **Half-lives:** `maintenance.episodic_half_life_days` (95) for episodic, `maintenance.semantic_half_life_days` (480) for semantic, procedural and entity. The defaults match the old weekly per-run factors (0.95 / 0.99 per week). Both must be finite and > 0; anything else is a config error naming the key. The old `episodic_decay_factor` / `semantic_decay_factor` keys are ignored with a deprecation warning.
+- **Unreadable timestamps:** a row whose timestamp doesn't parse is treated as undecayed for ranking (a warning is logged) and is never a cleanup candidate.
+- **Where it is used:** recall's `min_confidence` filter, the `effective_confidence` field in recall and `memory_inspect`, and `loci cleanup`.
+- **Local:** decay, `last_accessed` and `decay_epoch` are not replicated (see [Sync Between Machines](#sync-between-machines)). Two machines with the same memory and the same last touch compute the same value at the same instant, whatever their maintenance cadence.
 
 ### Compaction
 
 Consolidate old episodic memories into roll-up memories.
 
-- **Trigger:** `loci compact`, after decay
+- **Trigger:** `loci compact`
 - **Criteria:** Active episodic memories created more than `maintenance.compaction_age_days` (30) days ago, grouped by `source_group` and calendar week (SQLite `strftime('%Y-W%W')`, weeks starting Monday), at least `maintenance.compaction_min_group_size` (5) per group. Scope is not part of the grouping; the summary takes the scope of the group's first member.
 - **Process:**
   1. Group qualifying episodic memories by week and source_group
@@ -606,6 +626,16 @@ Consolidate old episodic memories into roll-up memories.
   3. In one transaction: create a new episodic memory with `metadata.summary: true` and confidence 1.0 (similarity dedup is off, so the summary is always a new memory and can never be one of its own originals), then mark each original as superseded by it and bump its `updated_at`. Each original must still be active; if one was forgotten or superseded after selection, that group is skipped (and retried next run) and compaction continues with the other groups.
   4. Log a `compact` audit entry on the summary
 - **Replication:** a `memory.put` for the summary plus one `memory.supersede` per original
+- **Order:** groups are processed by source group (ungrouped first), then week; members oldest first.
+
+### Dry run (`loci compact --dry-run`)
+
+Selection is a read-only step shared by the real run and the preview; a real run always selects afresh and never trusts an earlier preview. The dry run prints, in a stable order:
+
+- **Compaction:** each group (source group and week), the IDs that would be superseded, and the summary content that would be created.
+- **Promotion:** each cluster, its members, the member whose content would be copied, and whether it would create a new semantic memory or update an existing one through the dedup gate (it embeds the content to check, but stores nothing).
+
+It writes no rows and emits no ops (opening a database that is not yet initialized or on an older schema still applies migrations first, as every command does). It is a **snapshot** of each pass against the current database: promotion is previewed without the summaries compaction would create first, so a full run may differ. Within the promotion pass it does model a later cluster deduplicating into the semantic memory an earlier cluster would create ("would update the semantic memory created by cluster N").
 
 ### Episodic-to-Semantic Promotion
 
@@ -614,8 +644,8 @@ Copy facts that recur across episodic memories into semantic memory.
 - **Trigger:** `loci compact`, after compaction
 - **Criteria:** Among all active episodic memories (any age, any group), a cluster of at least `maintenance.promotion_threshold` (3) active episodic memories within cosine similarity ≥ `maintenance.promotion_similarity` (0.88) of a seed memory, searched among its 50 nearest vectors
 - **Process:**
-  1. Identify clusters of similar episodic content; each memory joins at most one cluster per run
-  2. Copy the content of the cluster's most-accessed member verbatim (there is no distillation step) into a new semantic memory: global scope, no source group, confidence 1.0, `metadata.promoted_from: "episodic"`. It goes through the normal write path with `promotion_similarity` as the dedup threshold, so if a similar active semantic memory already exists, that one gets the dedup bump instead. This is also what keeps repeated runs from creating duplicates.
+  1. Identify clusters of similar episodic content: seeds are visited in ID order (creation order) and each memory joins at most one cluster per run. All clusters are selected before any is promoted.
+  2. Copy the content of the cluster's most-accessed member verbatim (ties go to the lowest ID, which is the oldest; there is no distillation step) into a new semantic memory: global scope, no source group, confidence 1.0, `metadata.promoted_from: "episodic"`. It goes through the normal write path with `promotion_similarity` as the dedup threshold, so if a similar active semantic memory already exists, that one gets the dedup bump instead. This is also what keeps repeated runs from creating duplicates.
   3. Do NOT supersede the episodic memories (they retain event context)
   4. For a newly created memory, log a `compact` audit entry with `details.action = "promote"`
 - **Replication:** a new semantic memory replicates as a normal `memory.put`; a dedup bump emits nothing
@@ -624,8 +654,8 @@ Copy facts that recur across episodic memories into semantic memory.
 
 `loci cleanup [--dry-run]`
 
-- **Candidates:** Active memories with stored confidence < `maintenance.cleanup_confidence_floor` (0.05) and no access for `maintenance.cleanup_no_access_days` (90) days: `last_accessed` older than that, or never accessed and created before then
-- `--dry-run` lists the candidates (ID, type, confidence, preview) and changes nothing
+- **Candidates:** Active memories with no local touch for `maintenance.cleanup_no_access_days` (90) days (`last_accessed` older than that, or never touched and created before then; a SQL prefilter) whose *effective* confidence is below `maintenance.cleanup_confidence_floor` (0.05). Rows whose timestamps don't parse are never candidates; they are reported as skipped.
+- `--dry-run` lists the candidates (ID, type, effective and stored confidence, preview) and the skipped IDs, and changes nothing
 - Without it, each candidate is hard-deleted: memory, FTS and vector rows, relations by cascade, plus a `delete` audit entry (`reason: "cleanup"`), a local hard tombstone and an op-log scrub. No `memory.forget` op is emitted, because cleanup depends on local decay and access times.
 - Cleanup is manual (via CLI command), never automatic
 - Audit log retains deletion records
@@ -637,11 +667,11 @@ Copy facts that recur across episodic memories into semantic memory.
 One user, several machines, one set of memories. Each machine keeps its own `memory.db` and works offline. `loci sync <dir>` exchanges **operations** through a directory that any file-copying tool can carry (rsync, unison; not git, whose history would keep hard-deleted content). Full specification: [`docs/sync.md`](docs/sync.md).
 
 - **Identity:** memory and relation IDs (UUID v7) are preserved across machines. Each database has a stable `machine_id` (v3 migration, overridable with `[sync] machine_id`).
-- **Op log:** every replicated local change appends an op to `op_log` in the same transaction as the change (dedup bumps, access tracking, decay and cleanup emit none): `memory.put`, `memory.supersede`, `memory.forget` (soft or hard, ID only), `relation.put`. `relation.delete` and `noop` (a scrubbed put) are also part of the v1 format.
+- **Op log:** every replicated local change appends an op to `op_log` in the same transaction as the change (dedup bumps, access tracking and cleanup emit none; decay writes nothing): `memory.put`, `memory.supersede`, `memory.forget` (soft or hard, ID only), `relation.put`. `relation.delete` and `noop` (a scrubbed put) are also part of the v1 format.
 - **Files:** `loci sync` applies the other machines' `<machine_id>.jsonl` files first, then rewrites scrubbed lines in its own file, then appends its new ops to `<dir>/<machine_id>.jsonl`. A machine only writes its own file, so there are no write conflicts. A lock file keeps two syncs on one machine apart. Sync files are owner-only (0600; directories Loci creates are 0700).
 - **Applying:** remote ops apply in `(ts, op_id)` order in one transaction, idempotently (`applied_ops`), with per-remote byte cursors (`sync_state`). Applying never emits ops and never runs similarity dedup. Ops whose dependency is missing wait in `deferred_ops`.
 - **Conflicts:** a delete (tombstone) beats everything for its ID. Two machines superseding the same memory differently is a fork: both successors stay active, `superseded_by` points at the earliest op on every machine (`supersessions`), and the fork is recorded in `supersede_forks` and shown in `memory_stats`.
-- **Not replicated:** `access_count`, `last_accessed`, confidence decay, cleanup, soft-forget reasons and `loci reset`. Confidence replicates only as its value at creation. Compaction and promotion replicate as the ordinary ops they consist of.
+- **Not replicated:** `access_count`, `last_accessed` (including the arrival time set on import or apply), confidence decay, `decay_epoch`, cleanup, soft-forget reasons and `loci reset`. Confidence replicates only as its value at creation. Compaction and promotion replicate as the ordinary ops they consist of.
 - **Hard deletes** remove content everywhere Loci controls: the forget op carries only the ID, `op_log` rows are scrubbed, exported lines are overwritten in place with same-length `noop`s, and `secure_delete` is on.
 - **First sync** on a database with pre-sync data backfills ops for it once (`schema_meta.sync_backfill`).
 - `sync` is deliberately not an MCP tool; run it from a timer.
@@ -675,17 +705,20 @@ recall_token_budget = 4000                      # Default recall_memory token_bu
 rrf_k = 60                                      # RRF constant
 dedup_threshold = 0.92                          # Cosine similarity for dedup gate
 relation_preview_limit = 10                     # Max relation previews per entity result in recall
+confidence_weight = 0.5                         # Ranking weight of effective confidence, [0, 1]
+candidate_limit = 50                            # Min candidates per channel before filtering
+similar_threshold = 0.80                        # store_memory reports cosine in [this, dedup_threshold) as `similar`
 
 [maintenance]
 enabled = false                                 # Not read by any code (no automatic runs)
 interval_days = 7                               # Not read by any code
-episodic_decay_factor = 0.95
-semantic_decay_factor = 0.99
+episodic_half_life_days = 95                    # Wall-clock half-life of episodic confidence
+semantic_half_life_days = 480                   # Semantic, procedural and entity
 compaction_age_days = 30
 compaction_min_group_size = 5
 promotion_threshold = 3                         # Episodic occurrences before promoting to semantic
 promotion_similarity = 0.88
-cleanup_confidence_floor = 0.05
+cleanup_confidence_floor = 0.05                 # Applied to effective confidence
 cleanup_no_access_days = 90
 
 [sync]
@@ -773,20 +806,32 @@ loci model download            # Download model.onnx + tokenizer.json to embeddi
 loci model status              # Model files present? configured vs. stored model
 
 loci search <query>            # Hybrid search from terminal
+                               #   --explain: ranks, scores, cut reasons (no access tracking)
+                               #   --no-track-access: read without touching access stats
 loci stats [--group <group>]   # Memory statistics, including replication status
 loci inspect <id>              # Full memory details, relations and audit log
 loci export                    # Export all memories and relations as JSON to stdout
 loci import <file>             # Import a JSON export (ID-preserving, idempotent)
 loci reset                     # Delete all memories (type YES to confirm)
 
-loci compact                   # Decay, then compaction, then promotion
+loci compact                   # Compaction, then promotion
+loci compact --dry-run         # Preview both passes; change nothing
 loci cleanup --dry-run         # Preview what would be cleaned up
 loci cleanup                   # Delete low-confidence stale memories
 
 loci sync [<dir>]              # Replicate through a shared directory (default: [sync] dir)
 loci doctor                    # Schema version, model match, row counts, integrity check
 loci re-embed                  # Re-embed active memories with the configured model
+loci eval <fixture>...         # Replay evaluation fixtures; report retrieval quality
+                               #   --real-model: ONNX instead of the hashing embedder
+                               #   --json: machine-readable report
 ```
+
+### Evaluation (`loci eval`)
+
+`loci eval` replays JSON fixtures (`tests/fixtures/eval/`) against temporary databases in a scratch directory under the system temp dir, removed afterwards. A fixture is a list of steps in time order (a step earlier than the previous one is rejected), each at a fixed RFC 3339 time: `store` (under a fixture key, optionally superseding another key), `forget`, `sync` between named databases (two rounds through a shared directory), and `query` with the keys expected in the top `k` and their expected state (`current` or `superseded`; no keys means unanswerable). Every write path reads time and new IDs through one crate-internal clock seam, which the harness pins to each step's time, so a run is reproducible: IDs are UUID v7s built from the pinned time plus a counter. The seam is not reachable through MCP. Queries read with `track_access: false`.
+
+The report gives Recall@k and MRR over answerable queries, the correct-state rate over expected keys that were found, the false-positive rate (any result at all) over unanswerable queries, the top score of each query (hybrid search always returns nearest neighbours, so the false-positive rate is 1.0 until Loci can abstain; the top score shows how confident those false positives are), stores the dedup gate folded into an earlier memory, tokens returned, and p50/p95 query latency (excluding query embedding). By default the embedder is a deterministic bag-of-words hash, so the bundled fixtures run in CI against a checked-in baseline (`tests/eval_baseline.json`, regenerated with `UPDATE_EVAL_BASELINE=1 cargo test --test eval_test`); this shows algorithmic behaviour, not semantic quality. `--real-model` uses the ONNX model and is run by hand. Latency is reported, never compared. Fixtures and reports never enter the op log.
 
 `import` takes only the file path. It keeps memory IDs, supersession chains and relation IDs, skips IDs that already exist (or are tombstoned) without re-embedding, and emits ops for what it inserts. `reset` deletes memories, relations and the audit log, and scrubs the op log; it is not replicated.
 
@@ -836,7 +881,7 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init (WAL, busy_timeout, secure_delete), sqlite-vec, health check
 │   │   ├── schema.rs              # SQL schema definitions (v1)
-│   │   └── migrations.rs          # Schema versioning (v2–v4)
+│   │   └── migrations.rs          # Schema versioning (v2–v5)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API surface, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope, EntityRelation
@@ -845,7 +890,8 @@ loci/
 │   │   ├── forget.rs              # Soft and hard forget
 │   │   ├── relations.rs           # Entity relationship CRUD
 │   │   ├── stats.rs               # memory_stats
-│   │   └── maintenance.rs         # Decay, compaction, promotion, cleanup
+│   │   ├── decay.rs               # Wall-clock decay (effective confidence)
+│   │   └── maintenance.rs         # Compaction, promotion, cleanup
 │   ├── embedding/
 │   │   ├── mod.rs                 # Trait definition, provider dispatch
 │   │   └── local.rs               # ONNX Runtime + MiniLM pipeline
@@ -958,7 +1004,7 @@ Introspection and management via MCP tools and CLI. After this milestone, users 
 
 Memory lifecycle management, run from the CLI (see [Memory Maintenance](#memory-maintenance)). Nothing runs automatically.
 
-- Confidence decay (per-type decay factors, one cycle per `loci compact`)
+- Confidence decay (per-type decay factors, one cycle per `loci compact`; replaced in 0.5 by wall-clock half-lives computed at read time)
 - ~~Confidence boost on access~~: not implemented; recall only tracks access. The only boost is the +0.1 on a dedup hit.
 - Episodic compaction (age threshold, weekly grouping, concatenated roll-up)
 - Episodic-to-semantic promotion (occurrence threshold, similarity clustering)

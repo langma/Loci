@@ -55,7 +55,7 @@ pub fn backfill_existing(conn: &Connection) -> Result<u64> {
                 conn,
                 &id,
                 false,
-                &chrono::Utc::now().to_rfc3339(),
+                &crate::clock::now().to_rfc3339(),
                 None,
                 None,
             )?;
@@ -97,7 +97,7 @@ pub fn backfill_existing(conn: &Connection) -> Result<u64> {
 
     conn.execute(
         "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)",
-        params![MARKER, chrono::Utc::now().to_rfc3339()],
+        params![MARKER, crate::clock::now().to_rfc3339()],
     )?;
     Ok(emitted)
 }

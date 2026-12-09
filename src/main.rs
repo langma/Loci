@@ -32,6 +32,12 @@ enum Command {
     Search {
         /// Natural language query
         query: String,
+        /// Show ranking diagnostics and why candidates were cut (implies --no-track-access)
+        #[arg(long)]
+        explain: bool,
+        /// Don't update access stats of the returned memories (a read that changes no row)
+        #[arg(long)]
+        no_track_access: bool,
     },
     /// Display memory statistics
     Stats {
@@ -53,13 +59,30 @@ enum Command {
     },
     /// Delete all memories (requires confirmation)
     Reset,
-    /// Run maintenance compaction (decay + compact + promote)
-    Compact,
+    /// Run maintenance compaction (compact + promote)
+    Compact {
+        /// Print what would be compacted and promoted, without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Clean up stale low-confidence memories
     Cleanup {
         /// Preview what would be deleted without actually deleting
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Replay an evaluation fixture against temporary databases and report retrieval
+    /// quality (Recall@k, MRR, correct-state and false-positive rates)
+    Eval {
+        /// Fixture JSON file(s)
+        #[arg(required = true)]
+        fixtures: Vec<PathBuf>,
+        /// Use the ONNX model instead of the deterministic hashing embedder
+        #[arg(long)]
+        real_model: bool,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Replicate memories with other machines through a shared directory
     Sync {
@@ -96,6 +119,14 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    for key in config.deprecated_keys() {
+        tracing::warn!(
+            key,
+            "config key is deprecated and ignored: decay now uses wall-clock half-lives \
+             (maintenance.episodic_half_life_days / semantic_half_life_days)"
+        );
+    }
+
     match cli.command {
         Command::Serve { transport } => {
             let transport = transport.as_deref().unwrap_or(&config.server.transport);
@@ -113,8 +144,12 @@ async fn main() -> Result<()> {
                 cli::model_status::model_status(&config)?;
             }
         },
-        Command::Search { query } => {
-            cli::search::search(&config, &query).await?;
+        Command::Search {
+            query,
+            explain,
+            no_track_access,
+        } => {
+            cli::search::search(&config, &query, explain, !no_track_access).await?;
         }
         Command::Stats { group } => {
             cli::stats::stats(&config, group.as_deref())?;
@@ -131,11 +166,18 @@ async fn main() -> Result<()> {
         Command::Reset => {
             cli::reset::reset(&config)?;
         }
-        Command::Compact => {
-            cli::maintenance::compact(&config).await?;
+        Command::Compact { dry_run } => {
+            cli::maintenance::compact(&config, dry_run).await?;
         }
         Command::Cleanup { dry_run } => {
             cli::maintenance::cleanup(&config, dry_run)?;
+        }
+        Command::Eval {
+            fixtures,
+            real_model,
+            json,
+        } => {
+            cli::eval::eval(&config, &fixtures, real_model, json)?;
         }
         Command::Sync { dir } => {
             cli::sync::sync(&config, dir.as_deref())?;

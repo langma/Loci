@@ -150,7 +150,7 @@ fn apply_remotes(
     let mut stats = ApplyStats::default();
     let mut pending: Vec<(OpEnvelope, &'static str)> = Vec::new();
     let mut queue = incoming;
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now().to_rfc3339();
 
     // Repeat passes while deferred ops make progress (a put may unlock a relation).
     loop {

@@ -54,7 +54,7 @@ impl LociTools {
 
     /// Store a new memory in the cognitive memory system.
     #[tool(
-        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things)."
+        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. If one of them is now outdated, store the new content again with `supersedes` set to its ID instead of keeping both."
     )]
     pub async fn store_memory(
         &self,
@@ -102,6 +102,7 @@ impl LociTools {
         // 3. Run write path (sync DB ops → spawn_blocking)
         let db = Arc::clone(&self.db);
         let dedup_threshold = self.config.retrieval.dedup_threshold;
+        let similar_threshold = self.config.retrieval.similar_threshold;
         let content = params.content;
         let metadata = params.metadata;
         let supersedes = params.supersedes;
@@ -111,17 +112,21 @@ impl LociTools {
             let mut conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::store::store_memory(
-                &mut conn,
+            let mut new = crate::memory::store::NewMemory::new(
                 &content,
                 memory_type,
                 scope,
                 Some(&group_owned),
                 confidence,
                 metadata.as_ref(),
-                supersedes.as_deref(),
+            );
+            new.supersedes = supersedes.as_deref();
+            new.similar_threshold = Some(similar_threshold);
+            crate::memory::store::store_new_memory(
+                &mut conn,
+                &new,
                 &embedding,
-                dedup_threshold,
+                Some(dedup_threshold),
             )
         })
         .await
@@ -139,7 +144,7 @@ impl LociTools {
 
     /// Search and retrieve memories using natural language queries.
     #[tool(
-        description = "Search memories by natural language query. Returns ranked results using hybrid vector + keyword search. Provide 'query' for search or 'ids' for direct hydration."
+        description = "Search memories by natural language query. Returns ranked results using hybrid vector + keyword search. Provide 'query' for search or 'ids' for direct hydration. A query returns only current memories unless include_superseded is set, and can add related entities with expand_relations; hydration by ids returns any existing memory, whatever its state."
     )]
     pub async fn recall_memory(
         &self,
@@ -156,18 +161,22 @@ impl LociTools {
             .unwrap_or(&self.config.storage.default_group)
             .to_string();
         let summary_only = params.summary_only.unwrap_or(false);
+        let track_access = params.track_access.unwrap_or(true);
+        let explain = params.explain.unwrap_or(false);
 
         // ID hydration mode
         if let Some(ids) = params.ids {
             tracing::info!(count = ids.len(), "recall_memory: hydrating by IDs");
             let db = Arc::clone(&self.db);
-            let preview_limit = self.config.retrieval.relation_preview_limit;
+            let mut ids_config = self.config.search_config(ids.len(), usize::MAX);
+            ids_config.track_access = track_access;
+            ids_config.explain = explain;
             let group_for_ids = group.clone();
             let response = tokio::task::spawn_blocking(move || {
                 let conn = db
                     .lock()
                     .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-                crate::memory::search::recall_by_ids(&conn, &ids, &group_for_ids, preview_limit)
+                crate::memory::search::recall_by_ids(&conn, &ids, &group_for_ids, &ids_config)
             })
             .await
             .map_err(|e| format!("task failed: {e}"))?
@@ -219,54 +228,59 @@ impl LociTools {
 
         let min_confidence = params.min_confidence.unwrap_or(0.1);
 
-        let rrf_k = self.config.retrieval.rrf_k;
-
         let filter = crate::memory::search::SearchFilter {
             memory_type,
             scope,
             group,
             min_confidence,
+            include_superseded: params.include_superseded.unwrap_or(false),
+            expand_relations: params.expand_relations.unwrap_or(false),
         };
 
-        let search_config = crate::memory::search::SearchConfig {
-            max_results,
-            token_budget,
-            rrf_k,
-            relation_preview_limit: self.config.retrieval.relation_preview_limit,
-        };
+        let mut search_config = self.config.search_config(max_results, token_budget);
+        search_config.track_access = track_access;
+        search_config.explain = explain;
 
-        // Run hybrid search
+        // Run hybrid search. Summary mode packs the summaries themselves into the
+        // budget, so it is a separate call rather than a conversion afterwards.
         let db = Arc::clone(&self.db);
-        let response = tokio::task::spawn_blocking(move || {
+        let json = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
             let conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::search::recall_by_query(
-                &conn,
-                &query_embedding,
-                &query,
-                &filter,
-                &search_config,
-            )
+            use crate::memory::search::{recall_by_query, recall_summary_by_query};
+            let (q, e) = (query.as_str(), &query_embedding[..]);
+            let (json, results, total_matched, token_estimate) = if summary_only {
+                let r = recall_summary_by_query(&conn, e, q, &filter, &search_config)?;
+                let n = r.results.len();
+                (
+                    serde_json::to_string(&r)?,
+                    n,
+                    r.total_matched,
+                    r.token_estimate,
+                )
+            } else {
+                let r = recall_by_query(&conn, e, q, &filter, &search_config)?;
+                let n = r.results.len();
+                (
+                    serde_json::to_string(&r)?,
+                    n,
+                    r.total_matched,
+                    r.token_estimate,
+                )
+            };
+            tracing::info!(
+                results,
+                total_matched,
+                token_estimate,
+                "recall_memory complete"
+            );
+            Ok(json)
         })
         .await
         .map_err(|e| format!("search task failed: {e}"))?
         .map_err(|e| format!("search failed: {e}"))?;
-
-        tracing::info!(
-            results = response.results.len(),
-            total_matched = response.total_matched,
-            token_estimate = response.token_estimate,
-            "recall_memory complete"
-        );
-
-        if summary_only {
-            let summary = crate::memory::search::to_summary(&response);
-            return serde_json::to_string(&summary)
-                .map_err(|e| format!("serialization failed: {e}"));
-        }
-
-        serde_json::to_string(&response).map_err(|e| format!("serialization failed: {e}"))
+        Ok(json)
     }
 
     /// Forget a memory by ID (soft-supersede or hard delete).
@@ -357,12 +371,19 @@ impl LociTools {
         let include_log = params.include_log.unwrap_or(false);
         let memory_id = params.memory_id;
 
+        let half_lives = self.config.half_lives();
         let db = Arc::clone(&self.db);
         let response = tokio::task::spawn_blocking(move || {
             let conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::search::inspect_memory(&conn, &memory_id, include_relations, include_log)
+            crate::memory::search::inspect_memory(
+                &conn,
+                &memory_id,
+                include_relations,
+                include_log,
+                half_lives,
+            )
         })
         .await
         .map_err(|e| format!("task failed: {e}"))?
