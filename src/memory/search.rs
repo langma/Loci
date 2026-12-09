@@ -92,6 +92,8 @@ pub struct SearchConfig {
     pub token_budget: usize,
     /// RRF constant `k` — controls rank-score decay (default 60).
     pub rrf_k: usize,
+    /// Maximum relation previews attached to each entity result (default 10).
+    pub relation_preview_limit: usize,
 }
 
 /// Full inspection response for a single memory.
@@ -217,15 +219,9 @@ pub fn recall_by_query(
             if mem.superseded_by.is_some() {
                 continue;
             }
-            // Scope filter: always include global; include group only if matching
-            match mem.scope.as_str() {
-                "global" => {}
-                "group" => {
-                    if mem.source_group.as_deref() != Some(filter.group.as_str()) {
-                        continue;
-                    }
-                }
-                _ => continue,
+            // Scope visibility: global, or group-scoped in the caller's group
+            if !visible_to_group(&mem.scope, mem.source_group.as_deref(), &filter.group) {
+                continue;
             }
             // If caller specified scope filter, enforce it
             if let Some(ref scope_filter) = filter.scope
@@ -286,7 +282,8 @@ pub fn recall_by_query(
     let mut results: Vec<SearchResult> = Vec::with_capacity(budgeted.len());
     for (mem, score) in budgeted {
         let relations = if mem.memory_type == "entity" {
-            fetch_outbound_relations(conn, &mem.id).unwrap_or(None)
+            fetch_relation_previews(conn, &mem.id, &filter.group, config.relation_preview_limit)
+                .unwrap_or(None)
         } else {
             None
         };
@@ -309,8 +306,18 @@ pub fn recall_by_query(
     })
 }
 
-/// Direct hydration by IDs — no search, no filtering.
-pub fn recall_by_ids(conn: &Connection, ids: &[String]) -> Result<RecallResponse> {
+/// Direct hydration by IDs — no search, no filtering of the requested memories
+/// themselves (a caller that knows an ID may read it, whatever its state).
+///
+/// Relation previews attached to entity results are recall-side, though: they only show
+/// active targets visible to `group`, capped at `relation_preview_limit`, so hydrating
+/// one ID can't reveal hidden memories the caller didn't ask for.
+pub fn recall_by_ids(
+    conn: &Connection,
+    ids: &[String],
+    group: &str,
+    relation_preview_limit: usize,
+) -> Result<RecallResponse> {
     let id_refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
     let memories = fetch_memories(conn, &id_refs)?;
 
@@ -322,7 +329,8 @@ pub fn recall_by_ids(conn: &Connection, ids: &[String]) -> Result<RecallResponse
         if let Some(mem) = memories.get(id.as_str()) {
             token_sum += mem.content.len() / 4;
             let relations = if mem.memory_type == "entity" {
-                fetch_outbound_relations(conn, &mem.id).unwrap_or(None)
+                fetch_relation_previews(conn, &mem.id, group, relation_preview_limit)
+                    .unwrap_or(None)
             } else {
                 None
             };
@@ -448,7 +456,71 @@ pub fn inspect_memory(
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-/// Fetch outbound relations for a memory.
+/// Default cap on relation previews per entity result in recall.
+pub const DEFAULT_RELATION_PREVIEW_LIMIT: usize = 10;
+
+/// Whether a memory with this scope and source group is visible to `group`: global
+/// memories are visible everywhere, group-scoped ones only in their own group.
+///
+/// This is scope visibility only. Lifecycle (active / superseded / forgotten) is a
+/// separate, per-surface decision made by each caller.
+pub(crate) fn visible_to_group(scope: &str, source_group: Option<&str>, group: &str) -> bool {
+    match scope {
+        "global" => true,
+        "group" => source_group == Some(group),
+        _ => false,
+    }
+}
+
+/// SQL form of [`visible_to_group`] for a memories table aliased `m`, with the caller's
+/// group bound to `?2`. Kept next to the Rust helper; a unit test checks they agree.
+pub(crate) const VISIBLE_TO_GROUP_SQL: &str =
+    "(m.scope = 'global' OR (m.scope = 'group' AND m.source_group = ?2))";
+
+/// Outbound relation previews for recall results: only targets that are active and
+/// visible to `group`, newest relation first, at most `limit`. Previews are pointers,
+/// not results, so they are not filtered by `min_confidence`.
+///
+/// Returns `None` if there is nothing to show (for cleaner serialization).
+fn fetch_relation_previews(
+    conn: &Connection,
+    memory_id: &str,
+    group: &str,
+    limit: usize,
+) -> Result<Option<Vec<RelationEntry>>> {
+    let sql = format!(
+        "SELECT er.predicate, m.id, m.type, m.content \
+         FROM entity_relations er \
+         JOIN memories m ON er.object_id = m.id \
+         WHERE er.subject_id = ?1 \
+           AND m.superseded_by IS NULL \
+           AND {VISIBLE_TO_GROUP_SQL} \
+         ORDER BY er.created_at DESC, er.id \
+         LIMIT ?3"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows: Vec<RelationEntry> = stmt
+        .query_map(params![memory_id, group, limit], relation_entry_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(if rows.is_empty() { None } else { Some(rows) })
+}
+
+fn relation_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelationEntry> {
+    let content: String = row.get(3)?;
+    Ok(RelationEntry {
+        predicate: row.get(0)?,
+        object: RelationTarget {
+            id: row.get(1)?,
+            memory_type: row.get(2)?,
+            preview: truncate_preview(&content, 100),
+        },
+    })
+}
+
+/// All outbound relations for a memory, whatever the target's state or scope. This is
+/// the administrative view used by `memory_inspect`; recall uses
+/// [`fetch_relation_previews`].
 ///
 /// Returns `Some(vec)` if the memory has relations (possibly empty),
 /// or `None` if there are no relations at all (for cleaner serialization).
@@ -463,17 +535,7 @@ fn fetch_outbound_relations(
          WHERE er.subject_id = ?1",
     )?;
     let rows: Vec<RelationEntry> = stmt
-        .query_map(params![memory_id], |row| {
-            let content: String = row.get(3)?;
-            Ok(RelationEntry {
-                predicate: row.get(0)?,
-                object: RelationTarget {
-                    id: row.get(1)?,
-                    memory_type: row.get(2)?,
-                    preview: truncate_preview(&content, 100),
-                },
-            })
-        })?
+        .query_map(params![memory_id], relation_entry_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
 
     if rows.is_empty() {
@@ -709,6 +771,7 @@ mod tests {
             max_results: 5,
             token_budget: 4000,
             rrf_k: 60,
+            relation_preview_limit: DEFAULT_RELATION_PREVIEW_LIMIT,
         }
     }
 
@@ -970,6 +1033,7 @@ mod tests {
             max_results: 10,
             token_budget: 50, // Very tight budget — ~200 chars
             rrf_k: 60,
+            relation_preview_limit: DEFAULT_RELATION_PREVIEW_LIMIT,
         };
 
         let response = recall_by_query(
@@ -1031,7 +1095,13 @@ mod tests {
             &embedding_b(),
         );
 
-        let response = recall_by_ids(&conn, &[id_b.clone(), id_a.clone()]).unwrap();
+        let response = recall_by_ids(
+            &conn,
+            &[id_b.clone(), id_a.clone()],
+            "default",
+            DEFAULT_RELATION_PREVIEW_LIMIT,
+        )
+        .unwrap();
 
         assert_eq!(response.results.len(), 2);
         // Order should match input
@@ -1265,5 +1335,26 @@ mod tests {
             .expect("semantic memory should be in results");
 
         assert!(result.relations.is_none());
+    }
+
+    #[test]
+    fn visibility_sql_matches_rust_helper() {
+        let conn = Connection::open_in_memory().unwrap();
+        for scope in ["global", "group", "other"] {
+            for sg in [None, Some("alpha"), Some("beta")] {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM (SELECT ?1 AS scope, ?3 AS source_group) m \
+                     WHERE {VISIBLE_TO_GROUP_SQL}"
+                );
+                let n: i64 = conn
+                    .query_row(&sql, params![scope, "alpha", sg], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    n == 1,
+                    visible_to_group(scope, sg, "alpha"),
+                    "scope={scope} source_group={sg:?}"
+                );
+            }
+        }
     }
 }

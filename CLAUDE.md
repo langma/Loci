@@ -4,7 +4,7 @@
 
 Loci is a cognitive memory MCP server built in Rust. It gives AI agents persistent, structured, cross-session memory using a four-type taxonomy (episodic, semantic, procedural, entity) inspired by cognitive science. Named for the "method of loci" (memory palace technique).
 
-**Read `docs/prd.md` before starting any work.** It is the single source of truth for architecture, schema, tools, and milestones.
+**Read `loci-prd.md` (repo root) before starting any work.** It is the single source of truth for architecture, schema, tools, and milestones.
 
 ## Key Design Decisions
 
@@ -14,7 +14,7 @@ Loci is a cognitive memory MCP server built in Rust. It gives AI agents persiste
 - **Local ONNX embeddings** — `all-MiniLM-L6-v2` via `ort` crate, 384-dim, cached at `~/.loci/models/`
 - **Hybrid search** — vector similarity + BM25 keyword, merged with Reciprocal Rank Fusion (k=60)
 - **Progressive disclosure** — summary-only mode for token-efficient scanning, then hydrate by ID
-- **Config** — TOML at `~/.loci/config.toml`, overridable via env vars (`LOCI_MEMORY_DB`, `LOCI_MEMORY_GROUP`, `LOCI_LOG_LEVEL`)
+- **Config** — TOML at `~/.loci/config.toml`, overridable via env vars (`LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`)
 
 ## Architecture at a Glance
 
@@ -34,7 +34,7 @@ Follow this sequence — each milestone builds on the previous:
 
 1. **M0 Foundation** ✅ — Cargo scaffold, clap CLI, config loading, SQLite schema init, sqlite-vec extension loading, MCP server with stub tools
 2. **M1 Embedding Engine** ✅ — `ort` integration, model download/caching, `embed(text) -> Vec<f32>`
-3. **M2 Write Path** ✅ — `store_memory` tool: UUID v7, embedding, SQLite insert, FTS5 sync, vec0 insert, dedup gate (cosine > 0.92), supersession, audit log
+3. **M2 Write Path** ✅ — `store_memory` tool: UUID v7, embedding, SQLite insert, FTS5 sync, vec0 insert, dedup gate (cosine ≥ 0.92), supersession, audit log
 4. **M3 Read Path** ✅ — `recall_memory` tool: vector KNN, BM25 FTS, RRF merge, post-filters, token budgeting, summary_only mode, ID hydration, access tracking
 5. **M4 Entity Graph** ✅ — `store_relation` tool, `memory_inspect` with relation traversal, cascade on delete
 6. **M5 Management** ✅ — `memory_stats`, `forget_memory`, CLI commands (search, stats, inspect, export, import, reset)
@@ -58,10 +58,10 @@ The protocol is: read JSON-RPC from stdin, write JSON-RPC to stdout. Tools are r
 ```
 text → HuggingFace tokenizer (tokenizers crate) → token IDs → ONNX model (ort crate) → 384-dim f32 vector → normalize → store in sqlite-vec
 ```
-The model file is `all-MiniLM-L6-v2.onnx` (~30MB). Download from HuggingFace on first use via `loci model download`, cache to `~/.loci/models/`. The tokenizer JSON file ships alongside the ONNX model.
+The model file is `model.onnx` (~90MB) from the `sentence-transformers/all-MiniLM-L6-v2` repo. Download it from HuggingFace with `loci model download`, which caches it to `~/.loci/models/`. The tokenizer JSON file ships alongside the ONNX model.
 
 ### Deduplication Gate
-Before storing any memory, embed the content and check existing memories of the same type for cosine similarity > 0.92. If match found, update existing memory (bump `updated_at`, boost confidence by 0.1, increment `access_count`) instead of creating a duplicate.
+Before storing any memory, embed the content and check the 20 nearest existing memories (any group) of the same type for cosine similarity ≥ 0.92. If a match is found, update the existing memory (bump `updated_at`, boost confidence by 0.1, increment `access_count`) instead of creating a duplicate. The gate is skipped when `supersedes` is set: an explicit replacement is always stored.
 
 ### Token Budget
 Token estimation uses `chars / 4` — no tokenizer dependency needed. The ~20% error margin is managed by budgeting conservatively. `recall_memory` stops adding results once the estimated token count exceeds the configured budget.
@@ -70,7 +70,7 @@ Token estimation uses `chars / 4` — no tokenizer dependency needed. The ~20% e
 ```
 score(doc) = Σ 1/(k + rank_in_list)  where k = 60
 ```
-Run vector search and FTS search in parallel, each returns a ranked list, merge scores across lists, sort descending.
+Run vector search and FTS search (one after the other), each returns a ranked list, merge scores across lists, sort descending.
 
 ### UUID v7
 Use the `uuid` crate with v7 support — these are time-sortable, which makes chronological queries efficient.
@@ -81,48 +81,65 @@ Use the `uuid` crate with v7 support — these are time-sortable, which makes ch
 loci/
 ├── Cargo.toml
 ├── CLAUDE.md                      ← you are here
+├── loci-prd.md                    ← the full PRD (source of truth)
 ├── README.md
 ├── LICENSE
-├── docs/
-│   └── prd.md                     ← the full PRD (source of truth)
 ├── config.example.toml
+├── docs/
+│   ├── sync.md                    # Op-log sync model (`loci sync`)
+│   └── ...                        # architecture, getting-started, cheatsheet, why
 ├── src/
 │   ├── main.rs                    # clap CLI entry point
-│   ├── server.rs                  # MCP server setup + tool registration
+│   ├── lib.rs                     # Library crate root (modules below)
+│   ├── server.rs                  # MCP server setup (stdio + Streamable HTTP/SSE)
 │   ├── config.rs                  # TOML config + env var loading
 │   ├── db/
-│   │   ├── mod.rs                 # DB init, sqlite-vec loading
-│   │   ├── schema.rs              # SQL CREATE statements
-│   │   └── migrations.rs          # Schema versioning
+│   │   ├── mod.rs                 # DB init, sqlite-vec loading, health check
+│   │   ├── schema.rs              # SQL CREATE statements (v1 base schema)
+│   │   └── migrations.rs          # Schema versioning (v2–v4: model, sync tables)
 │   ├── memory/
-│   │   ├── mod.rs                 # Public API
+│   │   ├── mod.rs                 # Public API, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope enums/structs
-│   │   ├── store.rs               # Write path + dedup
-│   │   ├── search.rs              # Hybrid search + RRF
+│   │   ├── store.rs               # Write path + dedup + supersession
+│   │   ├── search.rs              # Hybrid search + RRF, hydration, inspect
+│   │   ├── forget.rs              # Soft and hard forget
 │   │   ├── relations.rs           # Entity relation CRUD
-│   │   └── maintenance.rs         # Decay, compaction, promotion
+│   │   ├── stats.rs               # memory_stats aggregation
+│   │   └── maintenance.rs         # Decay, compaction, promotion, cleanup
 │   ├── embedding/
 │   │   ├── mod.rs                 # Trait + provider dispatch
-│   │   ├── local.rs               # ONNX Runtime pipeline
-│   │   └── api.rs                 # Optional API fallback
+│   │   └── local.rs               # ONNX Runtime pipeline (only provider)
+│   ├── sync/
+│   │   ├── mod.rs                 # `loci sync` run
+│   │   ├── ops.rs                 # Op wire format (v1)
+│   │   ├── log.rs                 # op_log emission, tombstones, scrubbing
+│   │   ├── apply.rs               # Applying remote ops, forks
+│   │   ├── files.rs               # Per-machine JSONL files
+│   │   ├── backfill.rs            # First-sync backfill of pre-sync data
+│   │   └── status.rs              # Replication status for memory_stats
 │   ├── tools/
-│   │   ├── mod.rs                 # Tool registration
-│   │   ├── store_memory.rs
+│   │   ├── mod.rs                 # Tool registration + handlers
+│   │   ├── store_memory.rs        # Parameter structs, one per tool
 │   │   ├── recall_memory.rs
 │   │   ├── forget_memory.rs
 │   │   ├── memory_stats.rs
 │   │   ├── memory_inspect.rs
 │   │   └── store_relation.rs
 │   └── cli/
-│       ├── mod.rs
+│       ├── mod.rs                 # Model download
 │       ├── search.rs
 │       ├── stats.rs
+│       ├── inspect.rs
 │       ├── export.rs
 │       ├── import.rs
-│       └── maintenance.rs
-└── tests/
-    ├── integration/
-    └── fixtures/
+│       ├── reset.rs
+│       ├── maintenance.rs         # compact, cleanup
+│       ├── sync.rs
+│       ├── doctor.rs
+│       ├── re_embed.rs
+│       └── model_status.rs
+└── tests/                         # Integration tests, one file per area
+    └── helpers/                   # Shared test helpers
 ```
 
 ## Coding Conventions

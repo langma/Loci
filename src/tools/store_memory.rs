@@ -36,7 +36,7 @@ pub struct StoreMemoryParams {
 
     /// ID of memory this replaces; the old memory will be marked superseded.
     #[schemars(
-        description = "ID of memory this replaces. The old memory's superseded_by will be set to the new ID."
+        description = "ID of an active memory this replaces. The old memory's superseded_by will be set to the new ID. Similarity dedup is skipped for replacements. Fails if the target is already superseded (the error names its successor; supersede that one instead) or forgotten."
     )]
     pub supersedes: Option<String>,
 }

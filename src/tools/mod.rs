@@ -161,11 +161,13 @@ impl LociTools {
         if let Some(ids) = params.ids {
             tracing::info!(count = ids.len(), "recall_memory: hydrating by IDs");
             let db = Arc::clone(&self.db);
+            let preview_limit = self.config.retrieval.relation_preview_limit;
+            let group_for_ids = group.clone();
             let response = tokio::task::spawn_blocking(move || {
                 let conn = db
                     .lock()
                     .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-                crate::memory::search::recall_by_ids(&conn, &ids)
+                crate::memory::search::recall_by_ids(&conn, &ids, &group_for_ids, preview_limit)
             })
             .await
             .map_err(|e| format!("task failed: {e}"))?
@@ -230,6 +232,7 @@ impl LociTools {
             max_results,
             token_budget,
             rrf_k,
+            relation_preview_limit: self.config.retrieval.relation_preview_limit,
         };
 
         // Run hybrid search

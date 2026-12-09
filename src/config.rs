@@ -87,6 +87,8 @@ pub struct RetrievalConfig {
     pub rrf_k: usize,
     /// Cosine similarity threshold for deduplication (default 0.92).
     pub dedup_threshold: f64,
+    /// Maximum relation previews attached to each entity result in recall (default 10).
+    pub relation_preview_limit: usize,
 }
 
 /// Memory lifecycle management settings.
@@ -161,6 +163,7 @@ impl Default for RetrievalConfig {
             recall_token_budget: 4000,
             rrf_k: 60,
             dedup_threshold: 0.92,
+            relation_preview_limit: crate::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
         }
     }
 }

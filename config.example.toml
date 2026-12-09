@@ -21,6 +21,7 @@ preload_token_budget = 2000               # Token budget for preloaded context
 recall_token_budget = 4000                # Token budget for recall responses
 rrf_k = 60                               # Reciprocal Rank Fusion k parameter
 dedup_threshold = 0.92                    # Cosine similarity threshold for deduplication
+relation_preview_limit = 10               # Max relation previews per entity result in recall
 
 [maintenance]
 enabled = false                           # Enable automatic maintenance (future M7)

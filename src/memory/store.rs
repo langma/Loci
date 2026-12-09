@@ -143,8 +143,16 @@ pub(crate) fn store_new_memory_tx(
         }
     }
 
-    // 1. Dedup gate
-    if let Some(threshold) = dedup_threshold
+    // 1. Explicit supersession: validate the target first, and never let similarity
+    // dedup swallow the replacement (a correction is usually very similar to the fact
+    // it corrects).
+    if let Some(old_id) = new.supersedes {
+        validate_supersede_target(tx, old_id)?;
+    }
+
+    // 2. Dedup gate (skipped for explicit replacements)
+    if new.supersedes.is_none()
+        && let Some(threshold) = dedup_threshold
         && let Some(existing_id) = check_dedup(tx, memory_type, embedding, threshold)?
     {
         update_dedup_match(tx, &existing_id)?;
@@ -163,22 +171,22 @@ pub(crate) fn store_new_memory_tx(
         });
     }
 
-    // 2. UUID v7 unless supplied
+    // 3. UUID v7 unless supplied
     let id = match new.id {
         Some(id) => id.to_string(),
         None => uuid::Uuid::now_v7().to_string(),
     };
 
-    // 3. Insert into memories table
+    // 4. Insert into memories table
     let rowid = insert_memory(tx, &id, new)?;
 
-    // 4. Sync FTS5 index
+    // 5. Sync FTS5 index
     insert_fts(tx, rowid, new.content, &id, memory_type)?;
 
-    // 5. Insert embedding vector
+    // 6. Insert embedding vector
     insert_vec(tx, &id, embedding)?;
 
-    // 6. Handle supersession
+    // 7. Handle supersession
     let superseded = if let Some(old_id) = new.supersedes {
         set_superseded(tx, old_id, &id)?;
         write_audit_log(
@@ -192,10 +200,10 @@ pub(crate) fn store_new_memory_tx(
         None
     };
 
-    // 7. Audit log for the new memory
+    // 8. Audit log for the new memory
     write_audit_log(tx, "create", &id, None)?;
 
-    // 8. Replication ops (same transaction as the state change)
+    // 9. Replication ops (same transaction as the state change)
     if new.emit {
         crate::sync::log::emit_put_for(tx, &id)?;
         if let Some(old_id) = new.supersedes {
@@ -330,13 +338,45 @@ fn insert_vec(conn: &Transaction, id: &str, embedding: &[f32]) -> Result<()> {
     Ok(())
 }
 
-/// Mark an old memory as superseded by a new one.
-fn set_superseded(conn: &Transaction, old_id: &str, new_id: &str) -> Result<()> {
+/// Check that `old_id` exists and is still active, so a local supersession follows the
+/// same rule as remote apply (the first supersession of a memory wins; forgetting wins
+/// over everything). Errors name the current successor so the caller can supersede that
+/// memory instead.
+pub(crate) fn validate_supersede_target(conn: &Connection, old_id: &str) -> Result<()> {
+    let current: Option<Option<String>> = conn
+        .query_row(
+            "SELECT superseded_by FROM memories WHERE id = ?1",
+            params![old_id],
+            |row| row.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    match current {
+        None => bail!("supersedes target not found: {old_id}"),
+        Some(None) => Ok(()),
+        Some(Some(s)) if s == "forgotten" => {
+            bail!("supersedes target is forgotten: {old_id}")
+        }
+        Some(Some(successor)) => bail!(
+            "supersedes target {old_id} is already superseded by {successor}; \
+             supersede {successor} instead"
+        ),
+    }
+}
+
+/// Mark `old_id` as superseded by `new_id`. Only an active memory can be superseded;
+/// callers validate first with [`validate_supersede_target`], and the guard here keeps
+/// the update safe even if they don't.
+pub(crate) fn set_superseded(conn: &Connection, old_id: &str, new_id: &str) -> Result<()> {
     let rows = conn.execute(
-        "UPDATE memories SET superseded_by = ?1 WHERE id = ?2",
+        "UPDATE memories SET superseded_by = ?1 WHERE id = ?2 AND superseded_by IS NULL",
         params![new_id, old_id],
     )?;
     if rows == 0 {
+        validate_supersede_target(conn, old_id)?;
         bail!("supersedes target not found: {old_id}");
     }
     Ok(())

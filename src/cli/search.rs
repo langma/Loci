@@ -31,6 +31,7 @@ pub async fn search(config: &LociConfig, query: &str) -> Result<()> {
         max_results: config.retrieval.default_max_results,
         token_budget: config.retrieval.recall_token_budget,
         rrf_k: config.retrieval.rrf_k,
+        relation_preview_limit: config.retrieval.relation_preview_limit,
     };
 
     let response = crate::memory::search::recall_by_query(

@@ -12,7 +12,7 @@ pub struct MemoryInspectParams {
 
     /// Include outbound entity relations (default: `true`).
     #[schemars(
-        description = "If true, include related entities in the response. Defaults to true."
+        description = "If true, include related entities in the response. Defaults to true. Administrative view: lists every outbound relation, including targets that are superseded, forgotten or scoped to another group (recall_memory only previews active, visible targets)."
     )]
     pub include_relations: Option<bool>,
 

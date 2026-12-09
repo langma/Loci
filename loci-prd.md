@@ -19,7 +19,7 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 ## Principles
 
 1. **Simple codebase, real capability.** Single Rust binary. No runtime dependencies. No cloud services required.
-2. **Local-first.** All data stays on the user's machine. SQLite for storage, ONNX Runtime for embeddings. No API calls unless explicitly configured.
+2. **Local-first.** All data stays on machines the user controls. SQLite for storage, ONNX Runtime for embeddings. No API calls at runtime (the only network access is `loci model download`). Optional replication between the user's own machines goes through a directory the user syncs themselves (see [Sync Between Machines](#sync-between-machines)); there is no cloud service.
 3. **Progressive disclosure.** Never dump all memories into context. Summaries first, hydrate on demand, respect token budgets.
 4. **Anthropic-aligned architecture.** MCP for connectivity. Skills-compatible. Works within Claude Code's security model — no blanket system access.
 5. **Portable.** Not locked to Claude Code. Any MCP-compatible client can connect. Memory survives tool changes.
@@ -41,12 +41,12 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 │  ┌─────────────────────────────────────────────────┐ │
 │  │  MCP Tool Interface                             │ │
 │  │  store_memory · recall_memory · forget_memory   │ │
-│  │  memory_stats · memory_inspect                  │ │
+│  │  memory_stats · memory_inspect · store_relation │ │
 │  ├─────────────────────────────────────────────────┤ │
 │  │  Memory Engine                                  │ │
 │  │  ┌────────────┐ ┌───────────┐ ┌──────────────┐ │ │
 │  │  │ Write Path │ │ Read Path │ │ Maintenance  │ │ │
-│  │  │ - classify │ │ - hybrid  │ │ - compaction │ │ │
+│  │  │ - validate │ │ - hybrid  │ │ - compaction │ │ │
 │  │  │ - dedup    │ │   search  │ │ - decay      │ │ │
 │  │  │ - embed    │ │ - RRF     │ │ - promotion  │ │ │
 │  │  │ - store    │ │ - budget  │ │ - cleanup    │ │ │
@@ -58,6 +58,7 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 │  │  │ memories │ │ keyword / │ │ vector / cosine│ │ │
 │  │  │ entities │ │ BM25      │ │ 384-dim        │ │ │
 │  │  │ log      │ │           │ │                │ │ │
+│  │  │ op_log   │ │           │ │                │ │ │
 │  │  └──────────┘ └───────────┘ └────────────────┘ │ │
 │  ├─────────────────────────────────────────────────┤ │
 │  │  Embedding Engine                               │ │
@@ -70,6 +71,8 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 └──────────────────────────────────────────────────────┘
 ```
 
+The same binary is also the management CLI (`loci search`, `loci compact`, `loci sync`, …; see [CLI Interface](#cli-interface)). Maintenance and sync run only from the CLI, never inside the MCP server.
+
 ---
 
 ## Memory Taxonomy
@@ -79,7 +82,7 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 | Type | Human Analogy | What It Stores | Default Scope | Lifecycle |
 |------|--------------|----------------|---------------|-----------|
 | **Episodic** | "I remember that session" | Past interactions, events, decisions | group | Decays over time; compacts into summaries; may promote to semantic |
-| **Semantic** | "I know that X is true" | Facts, knowledge, preferences | global | Long-lived; reinforced by repeated access; updated via supersession |
+| **Semantic** | "I know that X is true" | Facts, knowledge, preferences | global | Long-lived; reinforced when stored again (dedup boost); updated via supersession |
 | **Procedural** | "I know how to do X" | Workflows, action patterns, sequences | global | Stable; versioned via supersession when process changes |
 | **Entity** | "I know who/what X is" | People, projects, systems, tools | global | Stable; relationships tracked in entity_relations graph |
 
@@ -107,13 +110,13 @@ CREATE TABLE memories (
   source_group TEXT,                       -- Group/project where memory originated
   scope TEXT NOT NULL DEFAULT 'global'     -- 'global' | 'group'
     CHECK(scope IN ('global','group')),
-  confidence REAL NOT NULL DEFAULT 1.0     -- 0.0-1.0, decays or boosts over time
+  confidence REAL NOT NULL DEFAULT 1.0     -- 0.0-1.0; lowered by decay, raised by dedup hits
     CHECK(confidence >= 0.0 AND confidence <= 1.0),
   access_count INTEGER NOT NULL DEFAULT 0,
   last_accessed TEXT,                      -- ISO 8601
   created_at TEXT NOT NULL,                -- ISO 8601
   updated_at TEXT NOT NULL,                -- ISO 8601
-  superseded_by TEXT,                      -- ID of memory that replaces this one
+  superseded_by TEXT,                      -- ID of memory that replaces this one, or 'forgotten'
   metadata TEXT                            -- JSON blob for type-specific data
 );
 
@@ -132,7 +135,8 @@ CREATE VIRTUAL TABLE memories_fts USING fts5(
   content_rowid='rowid'
 );
 
--- Vector similarity search (384-dim, cosine distance)
+-- Vector similarity search (384-dim). vec0's default L2 distance on
+-- L2-normalized vectors; cosine thresholds are converted to L2 distances.
 CREATE VIRTUAL TABLE memories_vec USING vec0(
   id TEXT PRIMARY KEY,
   embedding FLOAT[384]
@@ -140,7 +144,7 @@ CREATE VIRTUAL TABLE memories_vec USING vec0(
 
 -- Entity relationship graph (lightweight triples)
 CREATE TABLE entity_relations (
-  id TEXT PRIMARY KEY,                     -- UUID
+  id TEXT PRIMARY KEY,                     -- UUID v7
   subject_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
   predicate TEXT NOT NULL,                 -- e.g. 'works_at', 'manages', 'part_of'
   object_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
@@ -157,14 +161,109 @@ CREATE TABLE memory_log (
   operation TEXT NOT NULL                  -- 'create' | 'update' | 'supersede' | 'decay' | 'compact' | 'delete'
     CHECK(operation IN ('create','update','supersede','decay','compact','delete')),
   memory_id TEXT NOT NULL,
-  details TEXT,                            -- JSON
+  details TEXT,                            -- JSON (reasons, IDs, counts; never memory content)
   created_at TEXT NOT NULL
+);
+
+-- Key/value metadata: schema_version, embedding_model (v2), machine_id (v3),
+-- sync_backfill (set by the first `loci sync`)
+CREATE TABLE schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 ```
 
+`memory_log` has no `promote` operation: promotion is logged as `compact` with `details.action = "promote"`. Decay writes one row per memory type with `memory_id = 'batch:<type>'`.
+
+### Schema Versions and Replication Tables
+
+The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v4**, each step in order on open:
+
+| Version | Change |
+|---------|--------|
+| v2 | `schema_meta.embedding_model` (defaults to `all-MiniLM-L6-v2`) for model version tracking |
+| v3 | Replication tables below, and a stable per-database `schema_meta.machine_id` (a generated UUID v7) |
+| v4 | `supersessions` table |
+
+```sql
+-- v3: locally originated ops, exported to <sync_dir>/<machine_id>.jsonl by `loci sync`.
+-- `body` is the full op as JSON; hard-forgetting a memory rewrites its memory.put rows
+-- into content-free no-ops (scrub_pending marks lines to overwrite in the sync file).
+CREATE TABLE op_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  op_id TEXT NOT NULL UNIQUE,              -- UUID v7
+  ts TEXT NOT NULL,
+  origin TEXT NOT NULL,                    -- machine_id
+  kind TEXT NOT NULL,                      -- e.g. 'memory.put', 'memory.supersede'
+  memory_id TEXT,
+  body TEXT NOT NULL,
+  exported INTEGER NOT NULL DEFAULT 0,
+  file_offset INTEGER,
+  file_len INTEGER,
+  scrub_pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_op_log_memory ON op_log(memory_id);
+CREATE INDEX idx_op_log_exported ON op_log(exported);
+
+-- v3: per-remote read cursor (byte offset into <sync_dir>/<remote>.jsonl)
+CREATE TABLE sync_state (
+  remote TEXT PRIMARY KEY,
+  byte_offset INTEGER NOT NULL DEFAULT 0,
+  last_op_id TEXT,
+  last_sync_at TEXT
+);
+
+-- v3: remote ops already applied (idempotency, echo suppression)
+CREATE TABLE applied_ops (
+  op_id TEXT PRIMARY KEY,
+  origin TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+);
+
+-- v3: remote ops that cannot be applied yet (e.g. a relation whose endpoint is missing)
+CREATE TABLE deferred_ops (
+  op_id TEXT PRIMARY KEY,
+  ts TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  body TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  deferred_at TEXT NOT NULL
+);
+
+-- v3: deleted IDs; a tombstone discards any later memory.put for the ID
+CREATE TABLE tombstones (
+  memory_id TEXT PRIMARY KEY,
+  hard INTEGER NOT NULL,                   -- 1 = hard delete, 0 = soft forget
+  ts TEXT NOT NULL,
+  op_id TEXT,
+  origin TEXT
+);
+
+-- v3: conflicting supersessions of one memory from different machines (A->B vs A->C)
+CREATE TABLE supersede_forks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  old_id TEXT NOT NULL,
+  winner_id TEXT NOT NULL,                 -- what superseded_by points at
+  other_id TEXT NOT NULL,                  -- the competing successor (stays active)
+  detected_at TEXT NOT NULL,
+  resolved INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(old_id, winner_id, other_id)
+);
+
+-- v4: which op set each superseded_by, so forks resolve the same way on every machine
+CREATE TABLE supersessions (
+  old_id TEXT PRIMARY KEY,
+  new_id TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  op_id TEXT NOT NULL
+);
+```
+
+`machine_id` can be overridden with `[sync] machine_id`; the override is written to `schema_meta` when `loci sync` runs.
+
 ### Type-Specific Metadata
 
-Stored in the `metadata` JSON column. Not enforced at the schema level — validated at the application layer.
+Stored in the `metadata` JSON column. Free-form: neither the schema nor the application validates it, so the shapes below are conventions for agents, not enforced types. Two keys are set by the system itself: `summary: true` on compaction summaries and `promoted_from: "episodic"` on promoted semantic memories.
 
 **Episodic:**
 ```json
@@ -209,28 +308,32 @@ Stored in the `metadata` JSON column. Not enforced at the schema level — valid
 
 ## MCP Tools
 
+Six tools, defined in `src/tools/` (parameter structs) and registered in `src/tools/mod.rs`. Enums are passed as strings. Errors are returned as tool errors with a message. The tools do not declare MCP tool annotations (`readOnlyHint` etc.).
+
 ### `store_memory`
 
 Store a new memory or update an existing one.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `content` | string | yes | — | Natural language memory content |
+| `content` | string | yes | — | Natural language memory content (must not be empty) |
 | `type` | enum | yes | — | `episodic`, `semantic`, `procedural`, `entity` |
+| `group` | string | no | `storage.default_group` | Group/project the memory belongs to (`source_group`) |
 | `scope` | enum | no | by type | `global` or `group`. Defaults: episodic→group, all others→global |
-| `metadata` | object | no | `{}` | Type-specific structured data (see above) |
-| `supersedes` | string | no | — | ID of memory this replaces. Old memory's `superseded_by` is set. |
+| `confidence` | float | no | 1.0 | Initial confidence, 0.0–1.0 |
+| `metadata` | object | no | none | Type-specific structured data (see above) |
+| `supersedes` | string | no | — | ID of an active memory this replaces. Old memory's `superseded_by` is set. Bypasses dedup; fails if the target is already superseded or forgotten. |
 
-**Annotations:** `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false`
-
-**Write path behavior:**
+**Write path behavior** (embedding first, then one transaction):
 1. Embed content using local ONNX model
-2. Deduplication check: search same-type memories for cosine similarity > 0.92
-   - If match found: update existing memory's `updated_at`, boost confidence by 0.1 (cap 1.0), increment `access_count`. Return existing memory ID with `deduplicated: true`.
-   - If no match: insert new memory, FTS entry, and vector embedding
-3. If `supersedes` provided: set old memory's `superseded_by` to new ID
-4. Write audit log entry
-5. Return new memory ID and type
+2. If `supersedes` provided: the target must exist and be active (not already superseded, not forgotten). Otherwise the call fails and nothing is written; the error names the current successor so the agent can supersede that one instead. This matches how sync applies supersessions (the first one wins), so machines converge.
+3. Deduplication check (skipped when `supersedes` is provided, because a correction is usually very similar to the fact it corrects): take the 20 nearest vectors (across all groups and scopes) and pick the closest one that is the same type, active, and within cosine similarity ≥ `retrieval.dedup_threshold` (0.92)
+   - If match found: update existing memory's `updated_at`, boost confidence by 0.1 (cap 1.0), increment `access_count`; content is not changed. Log an `update` audit entry. Return existing memory ID with `deduplicated: true`. No replication op is emitted.
+   - If no match: insert new memory (UUID v7), FTS entry, and vector embedding
+4. If `supersedes` provided: set old memory's `superseded_by` to new ID and log a `supersede` audit entry
+5. Write a `create` audit log entry
+6. Append replication ops to `op_log`: `memory.put` for the new memory and, if superseding, `memory.supersede` (see [Sync Between Machines](#sync-between-machines))
+7. Return new memory ID and type
 
 **Response:**
 ```json
@@ -252,27 +355,28 @@ Search and retrieve memories using hybrid search.
 |-----------|------|----------|---------|-------------|
 | `query` | string | conditional | — | Natural language search query. Required unless `ids` provided. |
 | `ids` | string[] | conditional | — | Specific memory IDs to hydrate (progressive disclosure step 2). |
-| `type` | enum | no | — | Filter by memory type |
-| `scope` | enum | no | — | Filter by scope |
-| `group` | string | no | env var | Group to include for group-scoped memories |
-| `max_results` | integer | no | 5 | Maximum results to return (1-20) |
-| `summary_only` | boolean | no | false | Return compact summaries (id, type, first line, score) instead of full content |
-| `token_budget` | integer | no | config | Maximum estimated tokens for response |
-| `min_confidence` | float | no | 0.1 | Minimum confidence threshold |
+| `type` | enum | no | — | Filter by memory type (query mode only) |
+| `scope` | enum | no | — | Filter by scope (query mode only) |
+| `group` | string | no | `storage.default_group` | Caller's group: group-scoped memories are visible only in their own group. Also used for relation previews in `ids` mode. |
+| `max_results` | integer | no | `retrieval.default_max_results` (5) | Maximum results to return, clamped to 1–20 (query mode only) |
+| `summary_only` | boolean | no | false | Return compact summaries (id, type, a preview of about the first 80 bytes, cut on a character boundary, score) instead of full content. Works in both modes. |
+| `token_budget` | integer | no | `retrieval.recall_token_budget` (4000) | Maximum estimated tokens of full content (query mode only) |
+| `min_confidence` | float | no | 0.1 | Minimum confidence threshold (query mode only) |
 
-**Annotations:** `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`
+`retrieval.preload_token_budget` exists in the config but is not read by any code; summary mode uses the same `token_budget` as full mode.
 
 **Read path behavior:**
-1. If `ids` provided: direct lookup, skip search, return full content (hydration mode)
+1. If `ids` provided: direct lookup, skip search, return full content in input order (hydration mode). Unknown IDs are omitted; `score` is 1.0. The requested memories are returned whatever their state or scope, and `type`, `scope`, `max_results`, `token_budget` and `min_confidence` are ignored.
 2. If `query` provided: run hybrid search
-   a. Vector search: embed query, KNN against `memories_vec`
-   b. Keyword search: BM25 against `memories_fts`
-   c. Merge with Reciprocal Rank Fusion: `score(d) = Σ 1/(k + rank)` where k=60
-3. Post-merge filters: exclude superseded, apply scope (global + current group), apply type filter, apply min_confidence
+   a. Vector search: embed query, KNN against `memories_vec` (top `3 × max_results`)
+   b. Keyword search: BM25 against `memories_fts` (top `3 × max_results`; each query word is quoted, so words are ANDed)
+   c. Merge with Reciprocal Rank Fusion: `score(d) = Σ 1/(k + rank)` where k = `retrieval.rrf_k` (60) and rank starts at 0
+3. Post-merge filters: exclude superseded and forgotten, apply scope visibility (global, or group-scoped with `source_group = group`), apply the `scope` and `type` filters, apply `min_confidence`. Filtering happens after the candidate cap, so fewer than `max_results` may come back. `total_matched` counts the candidates left after filtering.
 4. Sort by RRF score descending
-5. Apply token budget: estimate tokens per result (`chars / 4`), include results until budget exhausted
-6. Update `access_count` and `last_accessed` for returned memories
-7. If `summary_only`: return compact index (id, type, first 80 chars, score)
+5. Apply token budget: estimate tokens per result (content length / 4), include results until the next one would exceed the budget (the first result is always included) or `max_results` is reached
+6. Update `access_count` and `last_accessed` for returned memories (both modes, including `summary_only`). Confidence is not changed by recall.
+7. If `summary_only`: convert the results to a compact index (id, type, `preview` = about the first 80 bytes (cut on a character boundary) plus `...` if truncated, score); `token_estimate` becomes `Σ (preview length / 4 + 10)`
+8. Entity results (full mode, query or `ids`) carry `relations`: outbound relation previews. Previews only show targets that are active and visible to the caller's group (global, or group-scoped in that group). They are capped at `retrieval.relation_preview_limit` (default 10), newest relation first, and are not filtered by `min_confidence`, because they are pointers rather than results. `ids` hydration returns the requested memories whatever their state; only their previews are filtered.
 
 **Response (full):**
 ```json
@@ -292,6 +396,8 @@ Search and retrieve memories using hybrid search.
   "token_estimate": 847
 }
 ```
+
+`metadata` is omitted when absent. Entity results add `relations: [{ "predicate": "...", "object": { "id": "...", "type": "entity", "preview": "<about the first 100 bytes>" } }]` when there is at least one visible relation.
 
 **Response (summary_only):**
 ```json
@@ -326,11 +432,12 @@ Mark a memory as superseded or delete it.
 | `reason` | string | no | — | Why this memory is being forgotten |
 | `hard_delete` | boolean | no | false | Permanently delete instead of soft-supersede |
 
-**Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true`
+**Behavior:** fails if the memory does not exist. Each mode runs in one transaction.
+- Default (soft): set `superseded_by` to `"forgotten"` and bump `updated_at`, write a `delete` audit entry with the reason, record a soft tombstone and emit a `memory.forget` op (`hard: false`). Relations stay in place.
+- Hard delete: remove from `memories`, `memories_fts` and `memories_vec`; `entity_relations` rows go by foreign-key cascade. Write a `delete` audit entry, record a hard tombstone, scrub the memory's content from `op_log`, and emit a `memory.forget` op (`hard: true`).
+- The op never carries the reason; the reason stays in the local `memory_log`.
 
-**Behavior:**
-- Default (soft): set `superseded_by` to `"forgotten"`, log reason
-- Hard delete: remove from `memories`, `memories_fts`, `memories_vec`, and any `entity_relations`. Log operation.
+**Response:** `{ "id": "...", "hard_deleted": false }`
 
 ---
 
@@ -340,9 +447,7 @@ Return statistics about the memory store.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `group` | string | no | — | Filter stats to a specific group |
-
-**Annotations:** `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`
+| `group` | string | no | — | Restrict counts to memories whose `source_group` is this group, plus all global-scope memories |
 
 **Response:**
 ```json
@@ -351,21 +456,36 @@ Return statistics about the memory store.
   "active_memories": 298,
   "superseded_memories": 44,
   "by_type": {
-    "episodic": 156,
-    "semantic": 87,
-    "procedural": 23,
-    "entity": 32
+    "episodic": 180,
+    "semantic": 98,
+    "procedural": 28,
+    "entity": 36
   },
   "by_scope": {
-    "global": 201,
-    "group": 97
+    "global": 230,
+    "group": 112
   },
   "entity_relations": 48,
   "db_size_bytes": 2457600,
   "oldest_memory": "2026-01-15T...",
-  "newest_memory": "2026-02-21T..."
+  "newest_memory": "2026-02-21T...",
+  "sync": {
+    "machine_id": "0195...",
+    "remotes": [
+      { "remote": "devspace", "last_sync_at": "2026-02-21T...", "last_op_id": "0195..." }
+    ],
+    "pending_local_ops": 3,
+    "deferred_ops": 0,
+    "unresolved_forks": [
+      { "old_id": "...", "winner_id": "...", "other_id": "..." }
+    ]
+  }
 }
 ```
+
+- `superseded_memories` includes forgotten ones. `by_type` and `by_scope` count every row in the filter, active or not (they sum to `total_memories`).
+- `entity_relations` and the `sync` block are never filtered by `group`. `db_size_bytes` is the size of the main database file. `oldest_memory` / `newest_memory` use `created_at` and are omitted when there are no memories.
+- `sync` is the replication status: this database's `machine_id`; per remote, the last sync time and last op read (from `sync_state`); `pending_local_ops` (rows in `op_log` not yet exported); `deferred_ops` (rows in `deferred_ops`); and `unresolved_forks` (rows in `supersede_forks` with `resolved = 0`). `loci stats` prints the same status, without `last_op_id`.
 
 ---
 
@@ -376,10 +496,10 @@ Inspect a specific memory's full details including relations and audit history.
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `memory_id` | string | yes | — | ID of memory to inspect |
-| `include_relations` | boolean | no | true | Include entity relationships |
-| `include_log` | boolean | no | false | Include audit log entries |
+| `include_relations` | boolean | no | true | Include entity relationships. Administrative view: every outbound relation, whatever the target's state or scope (unlike recall's filtered previews). |
+| `include_log` | boolean | no | false | Include audit log entries (oldest first) |
 
-**Annotations:** `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`
+Fails if the memory does not exist. Inspect does not count as an access (`access_count` is unchanged).
 
 **Response:**
 ```json
@@ -390,15 +510,22 @@ Inspect a specific memory's full details including relations and audit history.
     "content": "John Smith is the engineering manager on the platform team",
     "confidence": 0.95,
     "access_count": 12,
+    "last_accessed": "2026-02-20T...",
+    "created_at": "2026-02-10T...",
+    "updated_at": "2026-02-12T...",
     "metadata": { "entity_type": "person", "name": "John Smith" }
   },
   "relations": [
-    { "predicate": "manages", "object": { "id": "...", "preview": "Platform team" } },
-    { "predicate": "works_at", "object": { "id": "...", "preview": "Acme Corp" } }
+    { "predicate": "manages", "object": { "id": "...", "type": "entity", "preview": "Platform team" } },
+    { "predicate": "works_at", "object": { "id": "...", "type": "entity", "preview": "Acme Corp" } }
   ],
-  "log": []
+  "log": [
+    { "operation": "create", "created_at": "2026-02-10T..." }
+  ]
 }
 ```
+
+`last_accessed`, `superseded_by` and `metadata` are omitted when unset; `relations` is omitted when there are none or `include_relations` is false; `log` is omitted unless `include_log` is true.
 
 ---
 
@@ -412,9 +539,9 @@ Create a relationship between two entity memories.
 | `predicate` | string | yes | — | Relationship type (e.g. `works_at`, `manages`, `part_of`, `related_to`) |
 | `object_id` | string | yes | — | Target entity memory ID |
 
-**Annotations:** `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true`
+**Behavior:** Validates both IDs exist and are entity-type memories (their state is not checked). Creates the relationship with a UUID v7 ID and emits a `relation.put` op in the same transaction. Deduplicates on the (subject, predicate, object) tuple: an existing triple returns its ID with `deduplicated: true` and writes nothing. No audit log entry is written. There is no tool for deleting a relation; relations disappear only when an endpoint is hard-deleted.
 
-**Behavior:** Validates both IDs exist and are entity-type memories. Creates relationship. Deduplicates on (subject, predicate, object) tuple.
+**Response:** `{ "id": "...", "deduplicated": false }`
 
 ---
 
@@ -427,76 +554,97 @@ Create a relationship between two entity memories.
 | Model | `all-MiniLM-L6-v2` (ONNX format) |
 | Dimensions | 384 |
 | Runtime | `ort` crate (ONNX Runtime Rust bindings) |
-| Model location | `~/.loci/models/all-MiniLM-L6-v2.onnx` |
-| Model size | ~30 MB |
-| Tokenizer | Included HuggingFace tokenizer JSON |
+| Model location | `<embedding.cache_dir>/model.onnx` (default `~/.loci/models/model.onnx`) |
+| Model size | ~90 MB |
+| Tokenizer | HuggingFace `tokenizer.json`, next to the model; inputs truncated to 256 tokens |
+| Output | Mean-pooled, L2-normalized 384-dim vector |
 
 ### Behavior
 
-- Model is downloaded on first use and cached locally
+- The model and tokenizer are downloaded explicitly with `loci model download` (from the `sentence-transformers/all-MiniLM-L6-v2` HuggingFace repo) and cached in `embedding.cache_dir`. Commands that need embeddings (`serve`, `search`, `compact`, `import`, `re-embed`) fail with a hint if the files are missing, and so does `sync`, which loads the model only when a remote memory has to be inserted; `loci model status` reports their state.
 - All embedding happens locally — no network calls
-- Batch embedding supported for bulk operations (compaction, migration)
-- Fallback configuration available for API-based providers (Voyage AI, OpenAI) via config
+- Batch embedding is used by `loci re-embed` (batches of 32)
+- The model in use is recorded in `schema_meta.embedding_model`. `loci serve` logs a warning and `loci doctor` reports a mismatch when the configured `embedding.model` differs; `loci re-embed` regenerates all active memories' vectors and updates the stored model.
+- Only the `local` provider exists. There is no API fallback (Voyage AI, OpenAI); any other `embedding.provider` value is an error.
 
 ### Configuration
 
 ```toml
 [embedding]
-provider = "local"                              # "local" | "voyage" | "openai"
+provider = "local"                              # only "local" is supported
 model = "all-MiniLM-L6-v2"
 cache_dir = "~/.loci/models"
-
-# Optional API fallback
-[embedding.api]
-provider = "voyage"
-model = "voyage-3.5"
-api_key_env = "VOYAGE_API_KEY"                  # Read from environment variable
 ```
 
 ---
 
 ## Memory Maintenance
 
+Maintenance only runs when invoked from the CLI. `loci compact` runs three passes in this order: confidence decay, episodic compaction, episodic-to-semantic promotion. `loci cleanup [--dry-run]` is a separate command. Nothing is scheduled: `maintenance.enabled` and `maintenance.interval_days` are parsed from the config but no code reads them, so there are no automatic or weekly runs. Run the commands from a timer if periodic maintenance is wanted.
+
 ### Confidence Decay
 
-Memories that are never accessed gradually lose relevance.
+Memories gradually lose confidence each time maintenance runs.
 
-- **Trigger:** Periodic maintenance (configurable interval, default weekly)
-- **Formula:** `new_confidence = confidence * decay_factor`
-- **Decay factor:** 0.95 per interval for episodic, 0.99 for semantic/procedural/entity
-- **Access boost:** Each recall boosts confidence by 0.05 (capped at 1.0)
-- **Floor:** Memories below 0.1 confidence are flagged for cleanup but not auto-deleted
+- **Trigger:** Each `loci compact` run is one decay cycle, regardless of how much time has passed since the last one
+- **Formula:** `new_confidence = confidence * decay_factor`, applied to every active memory with confidence > 0; `updated_at` is set to now
+- **Decay factor:** `maintenance.episodic_decay_factor` (0.95) for episodic, `maintenance.semantic_decay_factor` (0.99) for semantic, procedural and entity
+- **No access boost:** recall updates `access_count` and `last_accessed` but never confidence. The only confidence increase is a dedup hit on `store_memory` (+0.1, capped at 1.0)
+- **Low confidence:** nothing is flagged. Query recall hides memories below `min_confidence` (default 0.1); `loci cleanup` can delete those below `cleanup_confidence_floor`
+- **Audit:** one `decay` entry per type (`memory_id = 'batch:<type>'`)
+- **Local:** decay is not replicated (see [Sync Between Machines](#sync-between-machines))
 
 ### Compaction
 
-Consolidate old episodic memories into summaries.
+Consolidate old episodic memories into roll-up memories.
 
-- **Trigger:** Periodic maintenance
-- **Criteria:** Episodic memories older than configurable threshold (default 30 days), grouped by week, minimum 5 per group
+- **Trigger:** `loci compact`, after decay
+- **Criteria:** Active episodic memories created more than `maintenance.compaction_age_days` (30) days ago, grouped by `source_group` and calendar week (SQLite `strftime('%Y-W%W')`, weeks starting Monday), at least `maintenance.compaction_min_group_size` (5) per group. Scope is not part of the grouping; the summary takes the scope of the group's first member.
 - **Process:**
   1. Group qualifying episodic memories by week and source_group
-  2. Concatenate content, generate a summary (using the LLM via a compaction prompt, or simple concatenation if no LLM available)
-  3. Create new episodic memory with `metadata.summary: true`
-  4. Mark originals as superseded by the summary
-  5. Log compaction operation
+  2. Concatenate content (separated by `\n---\n`, truncated to 4,000 characters) to form the summary. There is no LLM step.
+  3. In one transaction: create a new episodic memory with `metadata.summary: true` and confidence 1.0 (similarity dedup is off, so the summary is always a new memory and can never be one of its own originals), then mark each original as superseded by it and bump its `updated_at`. Each original must still be active; if one was forgotten or superseded after selection, that group is skipped (and retried next run) and compaction continues with the other groups.
+  4. Log a `compact` audit entry on the summary
+- **Replication:** a `memory.put` for the summary plus one `memory.supersede` per original
 
 ### Episodic-to-Semantic Promotion
 
-Extract durable facts from repeated episodic observations.
+Copy facts that recur across episodic memories into semantic memory.
 
-- **Trigger:** During compaction
-- **Criteria:** Same fact (cosine similarity > 0.88) appears in 3+ episodic memories
+- **Trigger:** `loci compact`, after compaction
+- **Criteria:** Among all active episodic memories (any age, any group), a cluster of at least `maintenance.promotion_threshold` (3) active episodic memories within cosine similarity ≥ `maintenance.promotion_similarity` (0.88) of a seed memory, searched among its 50 nearest vectors
 - **Process:**
-  1. Identify clusters of similar episodic content
-  2. Create semantic memory with the distilled fact
+  1. Identify clusters of similar episodic content; each memory joins at most one cluster per run
+  2. Copy the content of the cluster's most-accessed member verbatim (there is no distillation step) into a new semantic memory: global scope, no source group, confidence 1.0, `metadata.promoted_from: "episodic"`. It goes through the normal write path with `promotion_similarity` as the dedup threshold, so if a similar active semantic memory already exists, that one gets the dedup bump instead. This is also what keeps repeated runs from creating duplicates.
   3. Do NOT supersede the episodic memories (they retain event context)
-  4. Log promotion operation
+  4. For a newly created memory, log a `compact` audit entry with `details.action = "promote"`
+- **Replication:** a new semantic memory replicates as a normal `memory.put`; a dedup bump emits nothing
 
 ### Cleanup
 
-- Memories with confidence < 0.05 and no access in 90+ days are candidates for hard deletion
-- Cleanup is manual by default (via CLI command), never automatic
+`loci cleanup [--dry-run]`
+
+- **Candidates:** Active memories with stored confidence < `maintenance.cleanup_confidence_floor` (0.05) and no access for `maintenance.cleanup_no_access_days` (90) days: `last_accessed` older than that, or never accessed and created before then
+- `--dry-run` lists the candidates (ID, type, confidence, preview) and changes nothing
+- Without it, each candidate is hard-deleted: memory, FTS and vector rows, relations by cascade, plus a `delete` audit entry (`reason: "cleanup"`), a local hard tombstone and an op-log scrub. No `memory.forget` op is emitted, because cleanup depends on local decay and access times.
+- Cleanup is manual (via CLI command), never automatic
 - Audit log retains deletion records
+
+---
+
+## Sync Between Machines
+
+One user, several machines, one set of memories. Each machine keeps its own `memory.db` and works offline. `loci sync <dir>` exchanges **operations** through a directory that any file-copying tool can carry (rsync, unison; not git, whose history would keep hard-deleted content). Full specification: [`docs/sync.md`](docs/sync.md).
+
+- **Identity:** memory and relation IDs (UUID v7) are preserved across machines. Each database has a stable `machine_id` (v3 migration, overridable with `[sync] machine_id`).
+- **Op log:** every replicated local change appends an op to `op_log` in the same transaction as the change (dedup bumps, access tracking, decay and cleanup emit none): `memory.put`, `memory.supersede`, `memory.forget` (soft or hard, ID only), `relation.put`. `relation.delete` and `noop` (a scrubbed put) are also part of the v1 format.
+- **Files:** `loci sync` applies the other machines' `<machine_id>.jsonl` files first, then rewrites scrubbed lines in its own file, then appends its new ops to `<dir>/<machine_id>.jsonl`. A machine only writes its own file, so there are no write conflicts. A lock file keeps two syncs on one machine apart. Sync files are owner-only (0600; directories Loci creates are 0700).
+- **Applying:** remote ops apply in `(ts, op_id)` order in one transaction, idempotently (`applied_ops`), with per-remote byte cursors (`sync_state`). Applying never emits ops and never runs similarity dedup. Ops whose dependency is missing wait in `deferred_ops`.
+- **Conflicts:** a delete (tombstone) beats everything for its ID. Two machines superseding the same memory differently is a fork: both successors stay active, `superseded_by` points at the earliest op on every machine (`supersessions`), and the fork is recorded in `supersede_forks` and shown in `memory_stats`.
+- **Not replicated:** `access_count`, `last_accessed`, confidence decay, cleanup, soft-forget reasons and `loci reset`. Confidence replicates only as its value at creation. Compaction and promotion replicate as the ordinary ops they consist of.
+- **Hard deletes** remove content everywhere Loci controls: the forget op carries only the ID, `op_log` rows are scrubbed, exported lines are overwritten in place with same-length `noop`s, and `secure_delete` is on.
+- **First sync** on a database with pre-sync data backfills ops for it once (`schema_meta.sync_backfill`).
+- `sync` is deliberately not an MCP tool; run it from a timer.
 
 ---
 
@@ -508,26 +656,29 @@ Extract durable facts from repeated episodic observations.
 [server]
 transport = "stdio"                             # "stdio" | "sse"
 log_level = "info"                              # "error" | "warn" | "info" | "debug" | "trace"
+host = "127.0.0.1"                              # SSE bind address
+port = 8080                                     # SSE port
 
 [storage]
 db_path = "~/.loci/memory.db"
 default_group = "default"
 
 [embedding]
-provider = "local"
+provider = "local"                              # Only "local" is supported
 model = "all-MiniLM-L6-v2"
 cache_dir = "~/.loci/models"
 
 [retrieval]
 default_max_results = 5
-preload_token_budget = 2000                     # Budget for summary-mode recalls
-recall_token_budget = 4000                      # Budget for full hydration recalls
+preload_token_budget = 2000                     # Not read by any code yet
+recall_token_budget = 4000                      # Default recall_memory token_budget
 rrf_k = 60                                      # RRF constant
 dedup_threshold = 0.92                          # Cosine similarity for dedup gate
+relation_preview_limit = 10                     # Max relation previews per entity result in recall
 
 [maintenance]
-enabled = false                                 # Disabled by default until stable
-interval_days = 7
+enabled = false                                 # Not read by any code (no automatic runs)
+interval_days = 7                               # Not read by any code
 episodic_decay_factor = 0.95
 semantic_decay_factor = 0.99
 compaction_age_days = 30
@@ -536,7 +687,13 @@ promotion_threshold = 3                         # Episodic occurrences before pr
 promotion_similarity = 0.88
 cleanup_confidence_floor = 0.05
 cleanup_no_access_days = 90
+
+[sync]
+# dir = "~/loci-sync"                           # Default directory for `loci sync`
+# machine_id = "laptop"                         # Optional override; letters, digits, '-', '_', '.'
 ```
+
+Every key is optional; a missing file means all defaults. The config file is always `~/.loci/config.toml`.
 
 ### Environment Variables
 
@@ -545,8 +702,6 @@ cleanup_no_access_days = 90
 | `LOCI_DB` | Database path | `storage.db_path` |
 | `LOCI_GROUP` | Current group/project context | `storage.default_group` |
 | `LOCI_LOG_LEVEL` | Log verbosity | `server.log_level` |
-| `VOYAGE_API_KEY` | Voyage AI API key (if using API embeddings) | — |
-| `OPENAI_API_KEY` | OpenAI API key (if using API embeddings) | — |
 
 ---
 
@@ -580,6 +735,7 @@ Use it proactively throughout every session.
 - User states a preference → `store_memory` type: semantic
 - You learn about a person, project, or system → `store_memory` type: entity
 - You learn or execute a multi-step workflow → `store_memory` type: procedural
+- A stored fact turns out to be outdated → `store_memory` with `supersedes: "<old id>"`
 - A significant decision is made or event occurs → `store_memory` type: episodic
 
 ### When to recall memories:
@@ -609,20 +765,30 @@ When you identify relationships between entities, use `store_relation`:
 The binary serves dual purpose: MCP server and management CLI.
 
 ```
-loci serve                     # Start MCP server (stdio transport)
-loci serve --sse               # Start MCP server (SSE transport, for remote)
+loci serve                     # Start MCP server (transport from config, default stdio)
+loci serve --transport sse     # Streamable HTTP at http://<host>:<port>/mcp
+loci serve --transport stdio   # Force stdio
 
-loci search <query>            # Interactive search from terminal
-loci stats                     # Memory statistics
-loci inspect <id>              # Full memory details
-loci export                    # Export all memories as JSON
-loci import <file>             # Import memories from JSON
-loci compact                   # Run compaction manually
+loci model download            # Download model.onnx + tokenizer.json to embedding.cache_dir
+loci model status              # Model files present? configured vs. stored model
+
+loci search <query>            # Hybrid search from terminal
+loci stats [--group <group>]   # Memory statistics, including replication status
+loci inspect <id>              # Full memory details, relations and audit log
+loci export                    # Export all memories and relations as JSON to stdout
+loci import <file>             # Import a JSON export (ID-preserving, idempotent)
+loci reset                     # Delete all memories (type YES to confirm)
+
+loci compact                   # Decay, then compaction, then promotion
 loci cleanup --dry-run         # Preview what would be cleaned up
 loci cleanup                   # Delete low-confidence stale memories
-loci reset                     # Delete all memories (requires confirmation)
-loci model download            # Pre-download the embedding model
+
+loci sync [<dir>]              # Replicate through a shared directory (default: [sync] dir)
+loci doctor                    # Schema version, model match, row counts, integrity check
+loci re-embed                  # Re-embed active memories with the configured model
 ```
+
+`import` takes only the file path. It keeps memory IDs, supersession chains and relation IDs, skips IDs that already exist (or are tombstoned) without re-embedding, and emits ops for what it inserts. `reset` deletes memories, relations and the audit log, and scrubs the op log; it is not replicated.
 
 ---
 
@@ -630,18 +796,23 @@ loci model download            # Pre-download the embedding model
 
 | Crate | Purpose |
 |-------|---------|
-| `rusqlite` | SQLite with bundled feature, extension loading |
-| `sqlite-vec` | Vector similarity search (loaded as SQLite extension) |
+| `rusqlite` | SQLite with bundled feature (and `vtab`) |
+| `sqlite-vec` | Vector similarity search (registered as an SQLite auto-extension) |
 | `ort` | ONNX Runtime for local embeddings |
 | `tokenizers` | HuggingFace tokenizer for MiniLM input processing |
-| `mcp-rust-sdk` or `rmcp` | MCP protocol implementation (evaluate at build time) |
+| `rmcp` | MCP protocol implementation (stdio and Streamable HTTP server) |
+| `schemars` | JSON Schema for tool parameters |
+| `axum` | HTTP server for the SSE / Streamable HTTP transport |
 | `uuid` | UUID v7 generation |
+| `chrono` | Timestamps (RFC 3339) |
 | `serde` / `serde_json` | Serialization |
 | `toml` | Config file parsing |
 | `clap` | CLI argument parsing |
-| `tracing` | Structured logging |
-| `tokio` | Async runtime (for SSE transport, model download) |
-| `reqwest` | HTTP client (model download, optional API embeddings) |
+| `anyhow` / `thiserror` | Error handling |
+| `tracing` / `tracing-subscriber` | Structured logging (to stderr) |
+| `tokio` | Async runtime (MCP server, model download) |
+| `reqwest` | HTTP client (model download only) |
+| `indicatif` | Progress bars (model download, re-embed) |
 | `dirs` | Platform-appropriate home directory resolution |
 
 ---
@@ -651,52 +822,68 @@ loci model download            # Pre-download the embedding model
 ```
 loci/
 ├── Cargo.toml
+├── CLAUDE.md                      # Build context for agents
+├── loci-prd.md                    # This document
 ├── README.md
 ├── LICENSE
 ├── config.example.toml
+├── docs/                          # architecture, getting-started, cheatsheet, why, sync
 ├── src/
 │   ├── main.rs                    # CLI entry point (clap), dispatches to serve/commands
-│   ├── server.rs                  # MCP server setup, tool registration, transport
+│   ├── lib.rs                     # Library crate root
+│   ├── server.rs                  # MCP server setup, transports (stdio, Streamable HTTP)
 │   ├── config.rs                  # Config loading (toml file + env vars)
 │   ├── db/
-│   │   ├── mod.rs                 # DB init, migrations, sqlite-vec loading
-│   │   ├── schema.rs              # SQL schema definitions
-│   │   └── migrations.rs          # Schema versioning
+│   │   ├── mod.rs                 # DB init (WAL, busy_timeout, secure_delete), sqlite-vec, health check
+│   │   ├── schema.rs              # SQL schema definitions (v1)
+│   │   └── migrations.rs          # Schema versioning (v2–v4)
 │   ├── memory/
-│   │   ├── mod.rs                 # Public API surface
-│   │   ├── types.rs               # MemoryType, Memory, Scope, Relation enums/structs
-│   │   ├── store.rs               # Write path: create, update, supersede, dedup gate
-│   │   ├── search.rs              # Read path: hybrid search, RRF merge, token budgeting
+│   │   ├── mod.rs                 # Public API surface, shared helpers
+│   │   ├── types.rs               # MemoryType, Memory, Scope, EntityRelation
+│   │   ├── store.rs               # Write path: create, supersede, dedup gate
+│   │   ├── search.rs              # Read path: hybrid search, RRF, budgeting, hydration, inspect
+│   │   ├── forget.rs              # Soft and hard forget
 │   │   ├── relations.rs           # Entity relationship CRUD
+│   │   ├── stats.rs               # memory_stats
 │   │   └── maintenance.rs         # Decay, compaction, promotion, cleanup
 │   ├── embedding/
 │   │   ├── mod.rs                 # Trait definition, provider dispatch
-│   │   ├── local.rs               # ONNX Runtime + MiniLM pipeline
-│   │   └── api.rs                 # Optional: Voyage/OpenAI API fallback
+│   │   └── local.rs               # ONNX Runtime + MiniLM pipeline
+│   ├── sync/
+│   │   ├── mod.rs                 # `loci sync` run, machine_id override
+│   │   ├── ops.rs                 # Op wire format (v1)
+│   │   ├── log.rs                 # op_log emission, tombstones, scrubbing
+│   │   ├── apply.rs               # Applying remote ops, forks, deferral
+│   │   ├── files.rs               # Per-machine JSONL files, permissions
+│   │   ├── backfill.rs            # First-sync backfill of pre-sync data
+│   │   └── status.rs              # Replication status (memory_stats, loci stats)
 │   ├── tools/
-│   │   ├── mod.rs                 # Tool registration
-│   │   ├── store_memory.rs        # MCP tool handler
-│   │   ├── recall_memory.rs       # MCP tool handler
-│   │   ├── forget_memory.rs       # MCP tool handler
-│   │   ├── memory_stats.rs        # MCP tool handler
-│   │   ├── memory_inspect.rs      # MCP tool handler
-│   │   └── store_relation.rs      # MCP tool handler
+│   │   ├── mod.rs                 # Tool registration and handlers
+│   │   ├── store_memory.rs        # Parameter struct (one file per tool)
+│   │   ├── recall_memory.rs
+│   │   ├── forget_memory.rs
+│   │   ├── memory_stats.rs
+│   │   ├── memory_inspect.rs
+│   │   └── store_relation.rs
 │   └── cli/
-│       ├── mod.rs                 # CLI command dispatch
+│       ├── mod.rs                 # Model download
 │       ├── search.rs              # Terminal search command
 │       ├── stats.rs               # Stats display
+│       ├── inspect.rs             # Memory details
 │       ├── export.rs              # JSON export
 │       ├── import.rs              # JSON import
-│       └── maintenance.rs         # Manual compact/cleanup commands
-└── tests/
-    ├── integration/
-    │   ├── store_test.rs          # Write path tests
-    │   ├── search_test.rs         # Hybrid search tests
-    │   ├── dedup_test.rs          # Deduplication gate tests
-    │   ├── maintenance_test.rs    # Decay, compaction, promotion tests
-    │   └── mcp_test.rs            # End-to-end MCP tool tests
-    └── fixtures/
-        └── seed_memories.json     # Test data
+│       ├── reset.rs               # Delete everything
+│       ├── maintenance.rs         # compact / cleanup commands
+│       ├── sync.rs                # loci sync
+│       ├── doctor.rs              # Health report
+│       ├── re_embed.rs            # Re-embedding
+│       └── model_status.rs        # loci model status
+└── tests/                         # Integration tests (one file per area, temp databases)
+    ├── helpers/
+    ├── write_read_test.rs, dedup_test.rs, supersession_test.rs, ...
+    ├── maintenance_test.rs, compaction_successor_test.rs, ...
+    ├── sync_test.rs, op_emission_test.rs, migration_test.rs, ...
+    └── tools_test.rs, resilience_test.rs, sqlite_vec_spike.rs, ...
 ```
 
 ---
@@ -731,7 +918,7 @@ Memories can be stored. After this milestone, `store_memory` is fully functional
 - Memory creation: UUID v7 generation, embedding, SQLite insert, FTS5 sync, vec0 insert
 - Deduplication gate: cosine similarity check against same-type memories, threshold 0.92
 - Supersession: `superseded_by` linkage when `supersedes` param provided
-- Audit log writes on every mutation
+- Audit log writes on memory mutations (not on `store_relation` or access tracking)
 - Scope defaulting by memory type
 
 ### M3: Read Path ✅
@@ -755,7 +942,7 @@ Entity relationships can be stored and queried. After this milestone, the lightw
 - `store_relation` MCP tool handler
 - `memory_inspect` tool with relation traversal
 - Relation deduplication on (subject, predicate, object)
-- Cascade behavior: relations cleaned up when entities are forgotten
+- Cascade behavior: relations removed when an endpoint is hard-deleted (soft forget keeps them)
 - Entity-aware search: when recalling an entity, include its direct relations in results
 
 ### M5: Management Tools ✅
@@ -769,37 +956,42 @@ Introspection and management via MCP tools and CLI. After this milestone, users 
 
 ### M6: Maintenance Engine ✅
 
-Automated memory lifecycle management. After this milestone, the memory store self-maintains over time.
+Memory lifecycle management, run from the CLI (see [Memory Maintenance](#memory-maintenance)). Nothing runs automatically.
 
-- Confidence decay (per-type decay factors)
-- Confidence boost on access
-- Episodic compaction (age threshold, weekly grouping, summary generation)
+- Confidence decay (per-type decay factors, one cycle per `loci compact`)
+- ~~Confidence boost on access~~: not implemented; recall only tracks access. The only boost is the +0.1 on a dedup hit.
+- Episodic compaction (age threshold, weekly grouping, concatenated roll-up)
 - Episodic-to-semantic promotion (occurrence threshold, similarity clustering)
 - Cleanup command (confidence floor + staleness threshold, dry-run support)
 - CLI: `compact`, `cleanup --dry-run`, `cleanup`
 - Configuration for all maintenance parameters
 
-### M7: Resilience and Polish
+### M7: Resilience and Polish ✅
 
 Production hardening. After this milestone, the tool is reliable enough for daily use.
 
-- Schema migrations (versioned, forward-only)
-- Graceful handling of corrupt/missing DB
-- Concurrent access safety (SQLite WAL mode, connection pooling)
-- Embedding model version tracking (re-embed on model change)
-- SSE transport option for remote server deployment
-- Comprehensive integration tests
-- README, installation docs, CLAUDE.md template
+- Schema migrations (versioned, forward-only, run on every open)
+- Graceful handling of corrupt/missing DB (quick check on open, recovery hints, `loci doctor`)
+- Concurrent access safety: SQLite WAL mode and a 5 s `busy_timeout`; the server shares one connection behind a mutex (no connection pool)
+- Embedding model version tracking (`schema_meta.embedding_model`, mismatch warning, `loci re-embed`)
+- SSE transport option (rmcp Streamable HTTP at `/mcp`)
+- Integration tests in `tests/`
+- README, installation docs (`docs/`), CLAUDE.md template (see [Client Integration](#client-integration))
 
-### M8: Advanced Retrieval (Post-Launch)
+### Sync: op-log replication ✅
 
-Enhanced search capabilities based on real-world usage patterns.
+Built after M7. See [Sync Between Machines](#sync-between-machines) and [`docs/sync.md`](docs/sync.md).
 
-- Temporal search: "what did we discuss last week"
-- Relation-aware search: traverse entity graph during recall
-- Memory clustering: group related memories for context-rich retrieval
-- API embedding fallback (Voyage AI, OpenAI) when local model insufficient
-- Optional web viewer UI (localhost, similar to claude-mem's)
+- Schema v3 (replication tables, `machine_id`) and v4 (`supersessions`)
+- Ops emitted in the same transaction as every local mutation
+- `loci sync [<dir>]` with idempotent apply, deferral, tombstones and fork detection
+- Hard-delete containment (op-log scrub, in-place `noop` rewrite of sync files)
+- Backfill for pre-sync data; ID-preserving `export` / `import`
+- Replication status in `memory_stats` and `loci stats`
+
+### Next: memory evolution plan
+
+The active plan for further work is `PLAN.md` (memory evolution plan, an untracked file in the working tree). It is a sequence of small, numbered steps, each a separate PR that updates this document along with the code. Nothing in it is described here until it is implemented.
 
 ---
 
@@ -808,20 +1000,22 @@ Enhanced search capabilities based on real-world usage patterns.
 ### Primary: Cargo Install
 
 ```bash
-cargo install loci
+cargo install loci-mcp        # crate name; installs the `loci` binary
 ```
 
-Single binary, no runtime dependencies. The ONNX model downloads on first use.
+Single binary, no runtime dependencies. Run `loci model download` once to fetch the ONNX model.
 
 ### Secondary: Pre-built Binaries
 
-GitHub Releases with binaries for:
+Planned; the repository has no release workflow yet. GitHub Releases with binaries for:
 - `x86_64-unknown-linux-gnu`
 - `x86_64-apple-darwin`
 - `aarch64-apple-darwin` (Apple Silicon)
 - `x86_64-pc-windows-msvc`
 
 ### Tertiary: Homebrew
+
+Planned; no formula exists yet.
 
 ```bash
 brew install loci
@@ -844,8 +1038,8 @@ brew install loci
 ## Non-Goals (Explicit Exclusions)
 
 - **Multi-user / shared memory** — This is a personal memory system. Shared team memory is a different product.
-- **Real-time sync** — No cloud sync, no cross-device replication. Memory lives on one machine.
-- **LLM-in-the-loop for writes** — The agent decides what to store. No separate summarization LLM call on the write path (except during compaction, which is offline).
+- **Cloud sync / shared backend** — No cloud service, no server that machines sync through, no real-time sync. ~~No cross-device replication; memory lives on one machine.~~ *Superseded by op-log sync:* the user's own machines can replicate through a directory they copy themselves (see [Sync Between Machines](#sync-between-machines)).
+- **LLM-in-the-loop for writes** — The agent decides what to store. No separate summarization LLM call on the write path; compaction and promotion don't call an LLM either.
 - **Full knowledge graph** — The entity_relations table is intentionally lightweight. Not building a graph database.
 - **Model training / fine-tuning** — Memory is retrieval-only, not used for model adaptation.
 - **Crypto token / monetization** — This is a tool, not a platform.
@@ -854,16 +1048,18 @@ brew install loci
 
 ## Resolved Questions
 
-1. **Rust MCP SDK maturity:** Chose `rmcp` 0.16. Uses `#[tool_router]` / `#[tool]` / `#[tool_handler]` macros with `schemars` for JSON Schema generation. Works well for stdio transport.
+1. **Rust MCP SDK maturity:** Chose `rmcp` (now 1.8). Uses `#[tool_router]` / `#[tool]` / `#[tool_handler]` macros with `schemars` for JSON Schema generation. Serves both stdio and Streamable HTTP.
 
 2. **sqlite-vec in Rust:** Loads via `sqlite3_auto_extension(transmute(sqlite3_vec_init))` with `std::sync::Once` guard. Works reliably across platforms without bundling separate C extensions.
 
-3. **Embedding model distribution:** Lazy download via `loci model download`. Downloads from HuggingFace on first use, cached to `~/.loci/models/`. Network only required once.
+3. **Embedding model distribution:** Explicit download via `loci model download` from HuggingFace, cached to `~/.loci/models/`. Network only required once.
 
-4. **Conflict resolution:** Agent-controlled via supersession. The CLAUDE.md template instructs agents to `recall_memory` for existing facts, then `store_memory` with `supersedes` to replace outdated ones. No automatic conflict detection — the agent reasons about when facts change.
+4. **Conflict resolution:** Agent-controlled via supersession. The client template (see [Client Integration](#client-integration) and the README) instructs agents to `recall_memory` for existing facts, then `store_memory` with `supersedes` to replace outdated ones. No automatic contradiction detection — the agent reasons about when facts change. Locally, only an active memory can be superseded; conflicting supersessions from different machines become recorded forks (see [Sync Between Machines](#sync-between-machines)).
+
+5. **Multi-machine use:** Solved by op-log sync through a user-managed directory rather than a shared backend (`docs/sync.md`).
 
 ## Open Questions
 
-1. **Compaction without LLM:** Current M6 compaction uses concatenation + truncation (no summarization). Two future options remain open: (a) expose a `compact_memories` MCP tool so the agent provides the summary, or (b) add an optional LLM API call during `loci compact`. Deferred until real-world usage reveals whether concatenation quality is sufficient.
+1. **Compaction without LLM:** Compaction uses concatenation + truncation (no summarization). Two options remain open: (a) let the agent provide the summary through an MCP tool, or (b) add an optional LLM API call during `loci compact`. Option (b) conflicts with the no-LLM principle. See `PLAN.md` for the current proposal.
 
 2. **Group identity in non-Claude-Code contexts:** Claude Code can pass `${workspaceFolder}` as the group. For Cowork, Agent SDK, or other clients, the group needs to be set explicitly. Define conventions for group naming to avoid fragmentation.

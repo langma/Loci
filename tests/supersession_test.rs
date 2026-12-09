@@ -55,6 +55,7 @@ fn superseded_memory_excluded_from_search() {
         max_results: 10,
         token_budget: 10000,
         rrf_k: 60,
+        relation_preview_limit: loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
     };
 
     let response = recall_by_query(&conn, &emb_a, "user prefers", &filter, &config).unwrap();

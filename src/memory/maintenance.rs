@@ -32,6 +32,9 @@ pub struct CompactResult {
     pub memories_compacted: usize,
     /// Number of new summary memories created.
     pub summaries_created: usize,
+    /// Groups skipped because an original stopped being active after it was selected
+    /// (forgotten or superseded concurrently). They are retried on the next run.
+    pub groups_skipped: usize,
 }
 
 /// Result of episodic-to-semantic promotion.
@@ -196,6 +199,7 @@ pub fn compact_episodic(
         groups_compacted: 0,
         memories_compacted: 0,
         summaries_created: 0,
+        groups_skipped: 0,
     };
 
     for ((_group, _week), members) in &groups {
@@ -223,26 +227,40 @@ pub fn compact_episodic(
 
         let metadata = serde_json::json!({"summary": true});
 
-        // Store the summary memory (dedup threshold set high to avoid matching)
-        let store_result = super::store::store_memory(
-            conn,
+        // Store the summary and supersede every original in one transaction. Dedup is
+        // off: the summary must be a new memory. With dedup on, a summary that embeds
+        // like one of its members (a long first member fills the whole 256-token
+        // window) matched that member, which then superseded itself.
+        let tx = conn.transaction()?;
+        // Rows were selected before this transaction; if one has since been forgotten or
+        // superseded (by the MCP server or a sync), skip this group and keep going.
+        if let Some(stale) = members
+            .iter()
+            .find(|m| super::store::validate_supersede_target(&tx, &m.id).is_err())
+        {
+            tracing::warn!(
+                memory_id = %stale.id,
+                "compaction: original is no longer active; skipping its group"
+            );
+            result.groups_skipped += 1;
+            continue;
+        }
+        let new = super::store::NewMemory::new(
             &summary_content,
             crate::memory::types::MemoryType::Episodic,
             scope,
             group,
             1.0,
             Some(&metadata),
-            None,
-            &embedding,
-            0.99, // high threshold to avoid dedup against existing
-        )?;
-
-        // Supersede all originals
-        let tx = conn.transaction()?;
+        );
+        let store_result = super::store::store_new_memory_tx(&tx, &new, &embedding, None)?;
+        let now = chrono::Utc::now().to_rfc3339();
         for member in members {
+            // Same rule as any local supersession: the original must still be active.
+            super::store::set_superseded(&tx, &member.id, &store_result.id)?;
             tx.execute(
-                "UPDATE memories SET superseded_by = ?1, updated_at = ?2 WHERE id = ?3",
-                params![store_result.id, chrono::Utc::now().to_rfc3339(), member.id],
+                "UPDATE memories SET updated_at = ?1 WHERE id = ?2",
+                params![now, member.id],
             )?;
             crate::sync::log::emit(
                 &tx,

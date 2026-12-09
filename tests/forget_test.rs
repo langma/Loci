@@ -63,6 +63,12 @@ fn hard_delete_removes_completely() {
     assert_eq!(vec_count, 0, "hard delete should remove from vec table");
 
     // recall_by_ids should return empty
-    let response = recall_by_ids(&conn, &[id]).unwrap();
+    let response = recall_by_ids(
+        &conn,
+        &[id],
+        "default",
+        loci::memory::search::DEFAULT_RELATION_PREVIEW_LIMIT,
+    )
+    .unwrap();
     assert!(response.results.is_empty());
 }

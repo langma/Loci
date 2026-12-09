@@ -92,6 +92,10 @@ never runs similarity dedup.
   `(ts, op_id)` (the same on every machine), and a `supersede_forks` row is recorded and
   shown in `memory_stats`. Consolidate later (for example supersede one with the other).
   Supersessions made before the first sync are backfilled with the time of that sync.
+- **Locally, only an active memory can be superseded.** `store_memory` rejects a
+  `supersedes` target that is already superseded or forgotten, so a machine never holds a
+  local winner that other machines would reject. Forks therefore only arise from
+  supersessions made on different machines before they synced.
 
 ## What is not replicated
 
