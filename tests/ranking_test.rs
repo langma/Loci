@@ -40,6 +40,8 @@ fn filter() -> SearchFilter {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     }
 }
 

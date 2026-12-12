@@ -97,6 +97,21 @@ The same binary is also the management CLI (`loci search`, `loci compact`, `loci
 
 Group identity is passed via environment variable (`LOCI_GROUP`) or tool parameter. When unset, defaults to `"default"`.
 
+**Visibility policy** (`storage.group_visibility`, `storage.isolated_groups`). In `wall` mode (the default) the table above holds. In `rank` mode groups only rank, except isolated groups, which stay walled in both directions. For memory M (scope s, source group G; NULL counts as non-isolated) seen by caller C:
+
+| Mode | G isolated | C isolated | s | Visible |
+|---|---|---|---|---|
+| wall | any | any | global | yes |
+| wall | any | any | group | G = C |
+| rank | yes | any | any | G = C |
+| rank | no | yes | global | yes |
+| rank | no | yes | group | G = C |
+| rank | no | no | any | yes |
+
+One Rust predicate and its SQL form implement the table (`src/memory/visibility.rs`), and every read surface uses it: recall, hydration previews, list, context, push, review, resolution and dedup. Administrative reads are unchanged: hydration by ID, `memory_inspect`, `export`, stats and cleanup. In `rank` mode an isolated caller cannot consolidate another group's sources.
+
+**Entities, names and `about` links.** An entity carries `metadata.name`, `metadata.aliases` and `metadata.kind` (`org`, `product`, `repo`, `service`, `system`, `person`, `tool` or `other`). Names compare after NFKC, lowercase, trimming and whitespace collapse. A handle is an entity ID, name or alias; it resolves by scanning the active visible entities (never the text index) and an ID resolves forward along the winning `superseded_by` chain (at most 64 hops) to an active visible entity. The reserved predicate `about` links any memory to an entity; all other predicates stay entity → entity. A memory is placed by its links, not by its group: links change without moving it, and `recall_memory(query, about=[handle])` pulls only memories linked to the handle.
+
 ---
 
 ## Data Model
@@ -179,7 +194,7 @@ CREATE TABLE schema_meta (
 
 ### Schema Versions and Replication Tables
 
-The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v8**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
+The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations (`src/db/migrations.rs`) bring a database to the current **v9**, each step in order on open. Each step commits in one transaction together with its `schema_version` update:
 
 | Version | Change |
 |---------|--------|
@@ -190,6 +205,7 @@ The base schema above is schema v1 (`src/db/schema.rs`). Forward-only migrations
 | v6 | Local lookup structures, derived from replicated columns and never replicated themselves. `memories.created_utc` and `memories.event_utc` are virtual generated columns: `created_at` and `metadata.event_at` normalized to UTC (`YYYY-MM-DDTHH:MM:SS.SSSZ`, `''`/NULL if SQLite can't parse them), indexed `(created_utc DESC, id DESC)` for browsing; stored timestamps are never rewritten. Both keys are computed only for date-shaped text (`YYYY-MM-DD…`), so a legacy value such as `now` never breaks an insert, a migration or a sync; it is simply not filterable. `memory_terms` is a content-storing FTS5 table of each memory's entity name (`metadata.name` on entities), `metadata.aliases` and `metadata.tags` (string members of arrays only), keyed by the memory's rowid. Triggers on `memories` maintain it on every insert, delete and metadata update, whatever the path (local store, compaction, import, sync apply, hard forget, cleanup, reset); the migration backfills it once, and `loci doctor --rebuild-index` rebuilds it for repair. |
 | v7 | `pins (memory_id, pinned_at)`: local pins for the working-set context (`memory_context`, `loci context`, `loci pin`). Never replicated; no foreign key, since a pinned memory may later be superseded, forgotten or deleted. |
 | v8 | Push-hook state (`loci hook`): `push_log (session_key, memory_id, event, pushed_at, followed_up_at)` records which memories were pushed into which client session (novelty, and the follow-up rate), and `hook_state (session_key, stop_failures, updated_at)` holds the stop gate's counter. IDs only, local, never replicated or exported; pruned after 30 days; cleared by `loci reset`. |
+| v9 | Indexes `entity_relations(object_id, predicate)` and `(subject_id, predicate)` for `about` lookups. No data changes: names, kinds and links live in existing columns and relation rows, and the op log, sync cursors and files are kept as they are. A binary refuses a database whose schema is newer than it knows, before any write. Running a 0.9.0 binary against a v9 database is unsupported: stop every Loci process on every machine (agents, MCP servers, sync timers, CLI), upgrade all of them, then start and sync. A 0.9.0 process that applies an `about` op records it as an invalid relation and never retries it. |
 
 **One SQLite build writes the database.** The v6 generated columns are evaluated by whichever SQLite reads or writes the row, and builds round `strftime('%f')` differently for timestamps with more than millisecond precision. An external `sqlite3` CLI may therefore report `row N missing from index idx_memories_created_utc` on a healthy database; check integrity with `loci doctor`, which uses Loci's bundled SQLite. Writes from another SQLite build (an older Loci still running after an upgrade, or the CLI) can make that index inconsistent, so restart every `loci serve` after upgrading.
 
@@ -312,6 +328,8 @@ Stored in the `metadata` JSON column. Free-form: the schema does not validate it
 }
 ```
 
+**Catalog rows** are entities with `metadata.catalog.key = "<source>:<key>"` (source `[a-z][a-z0-9-]*`), written by `loci map seed` from source snapshots. The source owns the whole row (name, kind, content, aliases, `paths`, `extra`, `catalog`, global scope, NULL group) except `metadata.local = {aliases, paths}`, which agents may edit by superseding; `store_memory` rejects any other change, any agent-written `catalog` and any consolidation of a catalog row. `metadata.paths` entries are `<repo>/<relative path>`; the first component resolves to the repository entity, so worktrees and aliased checkouts match. Every version carrying a key is one identity: `current` jumps from the first keyed row on a chain to the key's active head, and `lineage` is every row with the key plus their backward walks, so links, rejections and pins survive any number of versions (at most 257 per identity; a seed past that reports `versions_full`). Every supersession of a catalog row moves its structural edges and outgoing links to the new head.
+
 ---
 
 ## MCP Tools
@@ -330,7 +348,8 @@ Store a new memory or update an existing one.
 | `scope` | enum | no | by type | `global` or `group`. Defaults: episodic→group, all others→global |
 | `confidence` | float | no | 1.0 | Initial confidence, 0.0–1.0 |
 | `metadata` | object | no | none | Type-specific structured data (see above) |
-| `supersedes` | string | no | — | ID of an active memory this replaces. Old memory's `superseded_by` is set. Bypasses dedup; fails if the target is already superseded or forgotten. |
+| `supersedes` | string | no | — | ID of an active memory this replaces. Old memory's `superseded_by` is set. Bypasses dedup; fails if the target is already superseded or forgotten. Without `scope` and `group`, the replacement keeps the replaced memory's (a NULL group stays NULL). The caller's visibility still comes from `group` or the configured group, never from the replaced memory. |
+| `about` | string[] | no | — | Entities this memory is about (IDs, names or aliases). Resolved before embedding; linked in the store transaction. A bad handle or a link rejected earlier fails the whole store, including a dedup hit's bump. |
 
 **Metadata conventions.** Four optional `metadata` keys have a defined meaning: `source` (a locator: file path, URL, ticket or commit; never fetched), `event_at` (ISO 8601: when the thing happened, as opposed to `created_at`, when it was stored), `tags` and `aliases` (arrays of strings). They are set at creation and replicate in `memory.put` like any metadata, with no new op; to change one, supersede the memory. The MCP store handler validates them where they are authored: `source` is a string of at most 512 characters that must not look like a credential (URL userinfo with a password, `password=`/`token=`-style pairs, auth headers, private keys, well-known token prefixes); `event_at` parses as ISO 8601 (a date, or a date-time with minutes or seconds and `Z`, `±HH:MM` or no offset, taken as UTC; zero-padded fields, four-digit year); `tags` and `aliases` are arrays of strings. Import and remote apply do not validate, so older or odd shapes still replicate; a value that doesn't parse is simply not used.
 
@@ -339,14 +358,16 @@ Store a new memory or update an existing one.
 **Write path behavior** (embedding first, then one transaction):
 1. Embed content using local ONNX model
 2. If `supersedes` provided: the target must exist and be active (not already superseded, not forgotten). Otherwise the call fails and nothing is written; the error names the current successor so the agent can supersede that one instead. This matches how sync applies supersessions (the first one wins), so machines converge.
-3. Deduplication check (skipped when `supersedes` is provided, because a correction is usually very similar to the fact it corrects): take the 20 nearest vectors (across all groups and scopes) and pick the closest one that is the same type, active, and within cosine similarity ≥ `retrieval.dedup_threshold` (0.92)
+3. **Named entities** (an entity with `metadata.name`, no `supersedes`): inside the transaction, look for active visible entities whose name or alias equals any of the new one's. One match is a dedup hit (its ID is returned; content and metadata are not merged); several are an `ambiguous` error; vector dedup is skipped. With `supersedes`, a name or alias that collides with a different active entity fails the store. An unknown `metadata.kind` fails the store.
+   Deduplication check otherwise (skipped when `supersedes` is provided, because a correction is usually very similar to the fact it corrects): take the 20 nearest vectors and pick the closest one that is the same type, active, **visible to the caller under the policy**, and within cosine similarity ≥ `retrieval.dedup_threshold` (0.92)
    - If match found: update existing memory's `updated_at` and `last_accessed` (restarting its decay clock), boost confidence by 0.1 (cap 1.0), increment `access_count`; content is not changed. Log an `update` audit entry. Return existing memory ID with `deduplicated: true`. No replication op is emitted.
    - If no match: insert new memory (UUID v7), FTS entry, and vector embedding
    - Near-duplicate warnings (same KNN window): active memories of the same type, visible to the storing group (global, or group-scoped in it), with cosine in `[retrieval.similar_threshold, retrieval.dedup_threshold)` (default `[0.80, 0.92)`), excluding the `supersedes` target. At most 3, most similar first, returned as `similar`. Best-effort: only the 20 nearest vectors are considered, so many closer ineligible rows can hide a match. Cosine is recovered from L2 distance as `1 − d²/2`. Import, sync and maintenance inserts skip this.
 4. If `supersedes` provided: set old memory's `superseded_by` to new ID and log a `supersede` audit entry
 5. Write a `create` audit log entry
 6. Append replication ops to `op_log`: `memory.put` for the new memory and, if superseding, `memory.supersede` (see [Sync Between Machines](#sync-between-machines))
-7. Return new memory ID and type, plus `similar` when non-empty
+7. Write the `about` links (see [`store_relation`](#store_relation))
+8. Return new memory ID and type, plus `similar`, `about` (the links written: entity, relation ID, `created` or `existing`) and `suggested_about` (best-effort: a failure to compute it never fails the committed store; at most 5 active visible entities whose normalized name or alias appears as a whole word in the content and that have no effective or rejected pair with this memory; names under 4 characters need `map.link_allow`, `map.link_deny` never matches) when non-empty
 
 **Response:**
 ```json
@@ -371,8 +392,9 @@ Search and retrieve memories using hybrid search.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `query` | string | conditional | — | Natural language search query. Required unless `ids` provided. |
+| `query` | string | conditional | — | Natural language search query. Required unless `ids` or `about` provided. |
 | `ids` | string[] | conditional | — | Specific memory IDs to hydrate (progressive disclosure step 2). |
+| `about` | string[] | conditional | — | Pull: entity handles (union). Not combinable with `ids`. See **Pull** below. |
 | `type` | enum | no | — | Filter by memory type (query mode only) |
 | `scope` | enum | no | — | Filter by scope (query mode only) |
 | `group` | string | no | `storage.default_group` | Caller's group: group-scoped memories are visible only in their own group. Also used for relation previews in `ids` mode. |
@@ -387,6 +409,8 @@ Search and retrieve memories using hybrid search.
 | `created_after`, `created_before`, `event_after`, `event_before`, `source`, `tags`, `aliases` | | no | — | Date and metadata filters, as for `list_memories` (query mode). |
 | `explain` | boolean | no | false | Ranking diagnostics and cut reasons (query mode; see below). Implies `track_access: false` in both modes. |
 | `min_similarity` | float | no | `retrieval.min_similarity` (0.3) | Relevance floor in [0, 1] (query mode): a candidate no keyword channel matched must have vector cosine ≥ this. 0 keeps every candidate. See step 2d below. |
+
+**Pull (`about`).** Every handle must resolve (an unresolved or ambiguous handle, or an empty list, is an error). The *linked set* is the distinct memories with an effective, unrejected `about` link into any handle's lineage, visible under the policy, active (or also superseded with `include_superseded`), never forgotten; above 5,000 it is an error, checked with a `LIMIT 5001` probe. With a query, every channel is restricted to the linked set before its candidate limit: content FTS and the alias/tag index are joined to `memories` and restricted by ID, and the vector channel scores the linked set's stored vectors by brute force (cosine clamped to [−1, 1], converted to the pipeline's L2 distance `sqrt(2(1−cos))`). Relation expansion is intersected with the linked set before its limit, and runs before the single final sort and pack, so `max_results`, `token_budget`, `token_estimate`, `explain` and access tracking describe the packed result. Without a query no model is needed: the linked set is ordered by effective confidence, then creation time (newest first), then ID, with every recall filter, summary mode and packing applied.
 
 `retrieval.preload_token_budget` exists in the config but is not read by any code; summary mode uses the same `token_budget` as full mode.
 
@@ -473,6 +497,7 @@ Browse memories deterministically, without a query and without the embedding mod
 | `tags` / `aliases` | string[] | no | — | Matches if `metadata.tags` / `metadata.aliases` (an array) contains any of them |
 | `limit` | integer | no | 20 | Page size, clamped to 1–100 |
 | `cursor` | string | no | — | `next_cursor` from the previous page |
+| `about` | string[] | no | — | Only memories linked to these entities (union), re-resolved on every page, so it pages a live set |
 
 Ordered by creation time (the derived UTC key) descending, then ID descending, with keyset pagination: the cursor encodes the last row's `(created_utc, id)` and a fingerprint of the filters, and a cursor reused with different filters is rejected. Keyset paging never drifts like an offset would, but it is not a frozen snapshot: a row inserted later that sorts after the cursor (for example a backdated import) appears on a later page; rows sorting before it don't. There are no duplicates or skips. Listing does not count as an access. Ordering and paging use the `created_utc` index; the `source`, `tags`, `aliases` and `event_*` filters are evaluated per row (JSON functions), which is fine at personal scale. Response: `{ "items": [{ id, type, state, scope, preview, created_at, source?, event_at?, superseded_by? }], "next_cursor"? }`. `loci list` is the CLI equivalent.
 
@@ -500,10 +525,13 @@ A bounded working-set block for session start. A read that changes nothing and n
 |-----------|------|----------|---------|-------------|
 | `group` | string | no | `storage.default_group` | Caller's group |
 | `budget` | integer | no | 2000 | Token budget (serialized bytes / 4 per entry) |
+| `cwd` | string | no | — | Caller's working directory; with it the block starts with the map |
+
+**Map:** anchors for `cwd` come from `[map.anchors]` prefixes and, with `map.anchor_from_git`, the checkout's repository entity and entities whose path entries contain the directory; deepest first (config before git at equal depth, then ID), at most 3; `[]` suppresses everything at or above its depth. For each anchor: kind and linked count, memberships, the owner chain (owner, then each owner's owner or first membership, at most 5 hops; `conflict`/`cycle` noted), contained entities grouped by owner (3 per branch, 9 in all), uses (direct and via contained entities) and calls (5 each). The map takes at most `map.share` of the budget, measured as JSON here and as rendered text in the hook; truncation drops calls, uses, extra contents, then anchors from the last. Memories linked to an anchor rank first in `top`. Empty containers are not charged, and `token_estimate` covers the whole charged payload. Map entities are never recorded as pushed.
 
 **Pins** are a local list of memory IDs (`loci pin add <id>`, `loci pin rm <id>`, `loci pin ls`; never replicated). A pin *resolves* by following `superseded_by` to the current active memory, so a pin keeps pointing at the latest version after supersessions; it is *broken* if the chain reaches a missing or forgotten memory, loops, or exceeds 64 links, and broken pins are listed, never shown as content.
 
-**Block:** first the resolved pins visible to the caller's group (a pin never shows another group's group-scoped memory), in pin order, each with `pinned_as` when it resolved through a chain; then the top active semantic and procedural memories visible to the group, those whose `source_group` is the caller's group first (since 0.9.0; recent global memories of other projects otherwise fill every block), then by effective confidence (ties to the higher, newer ID), excluding the pinned ones. An entry that would exceed the budget is skipped and counted in `omitted` (pinned ones too), and smaller later entries may still fit; once less than the smallest possible entry is left, the remaining candidates are counted without being serialized. Broken pins on memories hidden from the caller's group are counted in `hidden_broken_pins`, not named. Response: `{ pinned: [{ id, type, content, effective_confidence, pinned_as? }], top: [...], broken_pins?: [...], token_estimate, omitted }`. `loci context [--group G] [--budget N] [--json]` prints the same.
+**Block:** first the resolved pins visible to the caller's group (a pin never shows another group's group-scoped memory), in pin order, each with `pinned_as` when it resolved through a chain; then the top active semantic and procedural memories visible to the group, those whose `source_group` is the caller's group first (since 0.9.0; recent global memories of other projects otherwise fill every block), then by effective confidence (ties to the higher, newer ID), excluding the pinned ones. An entry that would exceed the budget is skipped and counted in `omitted` (pinned ones too), and smaller later entries may still fit; once less than the smallest possible entry is left, the remaining candidates are counted without being serialized. Broken pins on memories hidden from the caller's group are counted in `hidden_broken_pins`, not named. Response: `{ pinned: [{ id, type, content, effective_confidence, pinned_as? }], map: [...], top: [...], broken_pins?: [...], token_estimate, omitted }`. `loci context [--group G] [--budget N] [--json]` prints the same.
 
 **Cleanup exemption:** `loci cleanup` never deletes a pinned memory or the active memory a pin resolves to (a pin to A that resolves to C exempts C too), because a no-touch context read never refreshes them.
 
@@ -613,33 +641,75 @@ Fails if the memory does not exist. Inspect does not count as an access (`access
 
 `last_accessed`, `superseded_by` and `metadata` are omitted when unset; `relations` is omitted when there are none or `include_relations` is false; `log` is omitted unless `include_log` is true.
 
+The memory also carries `scope` and `source_group`, so an agent can supersede it faithfully. `about` lists its effective links (entity, name, raw relation IDs), under the default group's policy. For an entity, `inbound` lists the structural relations pointing at it and `linked_memories` counts the active visible memories linked to it. `about` rows never appear in `relations`, in recall's relation previews or in expansion.
+
 ---
 
 ### `store_relation`
 
-Create a relationship between two entity memories.
+Create structural relations between entities, or `about` links from any memory to an entity.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `subject_id` | string | yes | — | Source entity memory ID |
-| `predicate` | string | yes | — | Relationship type (e.g. `works_at`, `manages`, `part_of`, `related_to`) |
-| `object_id` | string | yes | — | Target entity memory ID |
+| `subject_id` | string | conditional | — | Subject: an entity, or any memory for `about` |
+| `predicate` | string | conditional | — | Relationship type (e.g. `owns`, `part_of`, `uses`); `about` is reserved |
+| `object_id` | string | conditional | — | Object entity ID; for `about`, an entity ID, name or alias |
+| `relations` | object[] | conditional | — | Batch form, exclusive with the single fields: at most 100 `{subject_id, predicate, object_id}`, one transaction, all or nothing; an error names the failing index (`relations[3]: ...`) |
+| `group` | string | no | `storage.default_group` | Caller's group, for the visibility policy |
 
-**Behavior:** Validates both IDs exist and are entity-type memories (their state is not checked). Creates the relationship with a UUID v7 ID and emits a `relation.put` op in the same transaction. Deduplicates on the (subject, predicate, object) tuple: an existing triple returns its ID with `deduplicated: true` and writes nothing. No audit log entry is written. Relations are removed with `delete_relation`, or when an endpoint is hard-deleted.
+**Structural relations:** both IDs must be entity memories (their state is not checked). UUID v7 ID, a `relation.put` op in the same transaction, deduplicated on the (subject, predicate, object) triple (an existing triple returns its ID with `deduplicated: true`). No audit log entry.
 
-**Response:** `{ "id": "...", "deduplicated": false }`
+**`about` links.** The subject must be active and visible; the object resolves to its current entity, and the link is written to it.
+- **Pair identity.** The ID is a UUIDv8: the first 16 bytes of `SHA-256(namespace ‖ subject_id ‖ 0x00 ‖ object_id)` with version and variant bits set; the namespace is a frozen 16-byte constant with test vectors. `created_at` is the later of the two endpoints' `created_at`. Equal pairs are byte-identical rows on every machine.
+- **The effective pair.** A raw link `D(M, x)` belongs to the pair `(M, lineage(current(x)))`, where the lineage is the entity plus every memory whose chain reaches it (depth 64; more than 256 ancestors is an error). The pair is **rejected** if any of its raw IDs, or the canonical ID of any lineage member, is tombstoned. Every read treats a rejected pair as absent, even when another raw row exists or arrives later.
+- **Authoring** returns `existing` for an effective pair and fails with `rejected earlier` for a rejected one. Rejection is permanent across the retained lineage: the only way back is to supersede the memory (a new subject). Hard-forgetting a superseded entity ancestor drops the rejections recorded against it.
+- **Replay** (sync, import) stores raw rows as they come: `about` needs a subject of any type and an entity object; endpoints may be superseded or forgotten; a missing endpoint defers. Nothing is forwarded or canonicalized, and the UUIDv8 rule is not enforced on received rows.
+- **Replay keeps raw claims by ID.** Received `about` rows deduplicate by relation ID only, never by triple, so every delivery order keeps the same set; structural edges keep the triple dedup.
+- **Import deferral.** An imported relation whose endpoint is missing is published once (`relation.put`) and kept in `deferred_ops` under the same envelope, atomically; importing it again reuses that envelope. At the end of every import, and on sync, deferred relations whose endpoints are now present are applied without emitting again. The import summary reports them as deferred.
+
+**Response:** `{ "id": "...", "deduplicated": false, "entity"? }`, or `{ "results": [...] }` for a batch.
 
 ---
 
 ### `delete_relation`
 
-Delete an entity relation by ID (`loci relation rm <id>` is the CLI equivalent).
+Delete relations (`loci relation rm <id>` is the CLI equivalent for one ID).
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `id` | string | yes | — | Relation ID |
+| `id` | string | conditional | — | Relation ID |
+| `subject_id`, `object_id` | string | conditional | — | Instead of `id`: an `about` pair, deleted and rejected whether or not a link exists |
+| `relations` | object[] | conditional | — | Batch form, exclusive with the single fields: at most 100 items, each `{id}` or `{subject_id, object_id}`; one transaction, all or nothing |
+| `group` | string | no | `storage.default_group` | Caller's group, for resolving the pair's object |
 
-**Behavior:** In one transaction: delete the row, write the `rel:<id>` hard tombstone (the same one remote apply writes) and emit `relation.delete`. An unknown ID is an error and writes nothing. The tombstone is honoured everywhere a relation can be inserted under an explicit ID, so neither a replayed `relation.put` nor a re-import of an older export brings it back. Relation IDs are shown by `memory_inspect`, entity results of `recall_memory`, and `loci inspect`. Limitation: when two machines independently create the same triple, each keeps only the copy it created (apply dedups on the triple). Deleting it removes the triple on that machine only; the other machine keeps its copy, which must be deleted there (an ID with no local row is refused), and a replay can re-insert the other copy where the triple was deleted. There is no unlink-by-triple. A deleted relation's earlier `relation.put` ops stay in the op log and sync files (they carry IDs and the predicate, not memory content); the tombstone makes replaying them harmless. Response: `{ "id": "...", "deleted": true }`.
+**Structural relation by ID:** in one transaction, delete the row, write the `rel:<id>` hard tombstone and emit `relation.delete`; an unknown ID is an error. The tombstone is honoured wherever a relation can be inserted under an explicit ID. Limitation: two machines that independently create the same structural triple each keep their own copy, which must be deleted on its machine.
+
+**`about` pair (or an `about` row by ID):** takes raw IDs and needs no active endpoint. If the object resolves, its current entity's canonical ID is tombstoned (even with no row) and every raw row of the effective pair is deleted; if it doesn't (forgotten, broken chain, or a raw ID that has not arrived yet), the raw pair `D(M, E)` alone. An unresolved name is an error. One `relation.delete` per tombstoned ID. A received `relation.delete` records `rel:<id>` and deletes that raw ID only; effective rejection is computed by the read layer.
+
+**Response:** `{ "deleted": true, "ids": [...], "id"?, "rejected_about"? }`, or `{ "results": [...] }` for a batch.
+
+---
+
+### `memory_review`
+
+Read-only maintenance queues; fixes go through the ordinary write tools, and a fixed or rejected item leaves its queue on the next call, so an agent session can stop and resume anywhere.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `queue` | string | no | — | `structure`, `unlinked`, `mentions` or `orphaned`. Without it: counts per queue (errors, warnings, to do), `structure_clean` and the effective policy |
+| `cursor` | string | no | — | `next_cursor` from the previous page; bound to the queue and policy |
+| `group` | string | no | `storage.default_group` | Caller's group |
+
+A page is at most 16 KiB serialized, envelope and cursor included; a lone item too large for a page shrinks to a pointer (details omitted, `memory_inspect` the ID), so a cursor always advances. Each item has a `kind`, a `severity`, the raw ID, `created_at`, a 400-character preview, the fields needed to supersede faithfully (type, scope, source group, metadata; metadata over 2 KiB is replaced by `metadata_omitted`, read it with `memory_inspect`) and kind-specific `details` with a suggested fix. Items are ordered by `(created_at, kind, id)` and cursors are keyset on that triple. Memories of isolated groups other than the caller's never appear.
+
+| Queue | Items |
+|---|---|
+| `structure` | Errors: `unnamed_entity`, `missing_kind`, `unknown_kind`, `duplicate_name` (two active entities share a normalized name or alias; one item per name), `owner_cycle`, `membership_cycle`, `stale_edge` (a structural edge on a superseded or forgotten endpoint, with the suggested replacement and whether it exists, so create-before-delete resumes). Warnings: `service_without_owner`, `several_owners` (a shared repo may have several maintainers). Catalog: errors `malformed_catalog`, `catalog_row_scope`, `duplicate_catalog_key` (a fork; the next seed merges it); warnings `source_missing`, `many_versions` (over 200), `path_repo_unresolved`, `anchor_unresolved` (a `[map.anchors]` handle, checked from config). Owners are `owns`/`owns_service` subjects and `owned_by` objects; `part_of` is membership (placement), never ownership. |
+| `unlinked` | An active fact or procedure with no effective link, with `suggested_about` (name mentions, then provenance: tags equal to a name or alias, and `<repo>/<path>` or GitHub URLs in `metadata.source` or content, the deepest path entity first); done once every entity it names is linked or rejected |
+| `mentions` | A linked memory naming an entity it has no pair with (neither linked nor rejected) |
+| `orphaned` | An effective link on a superseded memory whose terminal active successor has neither that link nor its rejection; one item per pair |
+
+`loci review [queue] [--cursor C] [--json]` prints the same pages. `loci doctor` prints the counts and the policy, and exits non-zero when `structure` has errors. A `duplicates` queue (identical content, supersession forks) is deferred; `memory_stats`, `consolidate_memories` and `forget_memory` cover it meanwhile.
 
 ---
 
@@ -668,6 +738,13 @@ Delete an entity relation by ID (`loci relation rm <id>` is the CLI equivalent).
 ### Configuration
 
 ```toml
+[map]
+link_allow = []                                 # Entity names under 4 characters that suggested_about may match
+link_deny = []                                  # Entity names suggested_about never matches
+anchor_from_git = true                          # Anchor on the cwd's repository entity and its path entries
+share = 0.4                                     # Most of the session budget the map may take
+# [map.anchors]                                 # cwd prefix -> entity handles; [] suppresses
+
 [embedding]
 provider = "local"                              # only "local" is supported
 model = "all-MiniLM-L6-v2"
@@ -722,10 +799,10 @@ It writes no rows and emits no ops (opening a database that is not yet initializ
 Copy facts that recur across episodic memories into semantic memory.
 
 - **Trigger:** `loci compact`, after compaction
-- **Criteria:** Among all active episodic memories (any age, any group), a cluster of at least `maintenance.promotion_threshold` (3) active episodic memories within cosine similarity ≥ `maintenance.promotion_similarity` (0.88) of a seed memory, searched among its 50 nearest vectors
+- **Criteria:** Among all active episodic memories (any age), a cluster of at least `maintenance.promotion_threshold` (3) active episodic memories within cosine similarity ≥ `maintenance.promotion_similarity` (0.88) of a seed memory, searched among its 50 nearest vectors
 - **Process:**
-  1. Identify clusters of similar episodic content: seeds are visited in ID order (creation order) and each memory joins at most one cluster per run. All clusters are selected before any is promoted.
-  2. Copy the content of the cluster's most-accessed member verbatim (ties go to the lowest ID, which is the oldest; there is no distillation step) into a new semantic memory: global scope, no source group, confidence 1.0, `metadata.promoted_from: "episodic"`. It goes through the normal write path with `promotion_similarity` as the dedup threshold, so if a similar active semantic memory already exists, that one gets the dedup bump instead. This is also what keeps repeated runs from creating duplicates.
+  1. Identify clusters of similar episodic content: seeds are visited in ID order (creation order), each memory joins at most one cluster per run, and **a cluster holds only memories with the seed's `source_group`** (NULL matching NULL). All clusters are selected before any is promoted.
+  2. Copy the content of the cluster's most-accessed member verbatim (ties go to the lowest ID, which is the oldest; there is no distillation step) into a new semantic memory: the cluster's `source_group`, global scope unless a member is group-scoped, confidence 1.0, `metadata.promoted_from: "episodic"`. It goes through the normal write path with `promotion_similarity` as the dedup threshold, **restricted to active semantic memories with the same `source_group` and scope**, so a foreign or global memory never absorbs it; if a similar one exists, that one gets the dedup bump instead, which is also what keeps repeated runs from creating duplicates. The dry run applies the same restriction. Isolation is judged at read time from `source_group`, so promotion needs no agreement on `isolated_groups` between machines.
   3. Do NOT supersede the episodic memories (they retain event context)
   4. For a newly created memory, log a `compact` audit entry with `details.action = "promote"`
 - **Replication:** a new semantic memory replicates as a normal `memory.put`; a dedup bump emits nothing
@@ -754,6 +831,7 @@ One user, several machines, one set of memories. Each machine keeps its own `mem
 - **Not replicated:** `access_count`, `last_accessed` (including the arrival time set on import or apply), confidence decay, `decay_epoch`, cleanup, soft-forget reasons, pins and `loci reset`. Confidence replicates only as its value at creation. Compaction and promotion replicate as the ordinary ops they consist of.
 - **Hard deletes** remove content everywhere Loci controls: the forget op carries only the ID, `op_log` rows are scrubbed, exported lines are overwritten in place with same-length `noop`s, and `secure_delete` is on.
 - **First sync** on a database with pre-sync data backfills ops for it once (`schema_meta.sync_backfill`).
+- **`about` links** travel as ordinary `relation.put` and `relation.delete` ops with unchanged bodies; replay accepts any memory as an `about` subject. Rejection converges in every delivery order because a tombstone wins for its ID and reads apply the effective-pair rule.
 - `sync` is deliberately not an MCP tool; run it from a timer.
 
 ---
@@ -773,6 +851,8 @@ port = 8080                                     # SSE port
 db_path = "~/.loci/memory.db"
 default_group = "default"
 group_from_git = false                          # Group = the cwd's git repository name (a linked worktree counts as its main repository)
+group_visibility = "wall"                       # "wall": group-scoped memories stay in their group; "rank": groups only rank
+isolated_groups = []                            # Groups that stay walled in "rank" mode, both directions
 
 [storage.group_paths]                           # cwd prefix -> group; the longest match wins and beats group_from_git
 # "~/work/acme" = "acme"
@@ -926,17 +1006,19 @@ loci cleanup --dry-run         # Preview what would be cleaned up
 loci cleanup                   # Delete low-confidence stale memories
 
 loci sync [<dir>]              # Replicate through a shared directory (default: [sync] dir)
-loci doctor                    # Schema version, model match, row counts, integrity check
+loci doctor                    # Schema version, model match, row counts, integrity, policy, review counts (non-zero exit on structure errors)
 loci doctor --rebuild-index    # Rebuild the alias/tag index first (repair only)
 loci relation rm <id>          # Delete a relation (replicates; the ID never comes back)
 loci context [--group G] [--budget N] [--json]  # Working-set block: pins, then top facts and procedures
+loci review [QUEUE] [--cursor C] [--group G] [--json]  # memory_review queues: counts, or one page of structure|unlinked|mentions|orphaned
+loci map seed <snapshot.json>... [--dry-run]  # Catalog rows from source snapshots, one transaction; JSON report
 loci pin add|rm <id>, pin ls   # Local pins for the context block (never replicated)
 loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop
                                #   --format claude|json, --input JSON (else stdin), --guide, --lexical,
                                #   --group G (default: [storage] default_group)
 loci hook stats [--json]       # Follow-up rate (usage proxy): pushed vs later opened
 loci list [filters]            # Browse newest first: --type --scope --state --created-after/-before
-                               #   --event-after/-before --source --tag --alias --limit --cursor --json
+                               #   --event-after/-before --source --tag --alias --about --limit --cursor --json
 loci re-embed                  # Re-embed active memories with the configured model
 loci eval <fixture>...         # Replay evaluation fixtures; report retrieval quality
                                #   --real-model: ONNX instead of the hashing embedder
@@ -1001,7 +1083,7 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init (WAL, busy_timeout, secure_delete), sqlite-vec, health check
 │   │   ├── schema.rs              # SQL schema definitions (v1)
-│   │   └── migrations.rs          # Schema versioning (v2–v8)
+│   │   └── migrations.rs          # Schema versioning (v2–v9)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API surface, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope, EntityRelation
@@ -1170,6 +1252,22 @@ Built after M7. See [Sync Between Machines](#sync-between-machines) and [`docs/s
 - Backfill for pre-sync data; ID-preserving `export` / `import`
 - Replication status in `memory_stats` and `loci stats`
 
+### Context map, step 1 (0.10.0) ✅
+
+- Named, classified entities with name-based dedup and handle resolution
+- `about` links: deterministic UUIDv8 IDs, rejection by pair, authoring and replay validation, import deferral
+- Pull: `recall_memory` and `list_memories` with `about`
+- `memory_review` queues and `loci review`; `loci doctor` review summary
+- `wall` / `rank` visibility policy with isolated groups; promotion within one group
+- Schema v9 (indexes only)
+
+### Context map, step 2 (folded into 0.10.0) ✅
+
+- Sourced catalog: `loci map seed` (one transaction, adoption by name, drift flags, claims ensured, never deleted); `metadata.local` for agents
+- Key-based catalog identity behind one resolver; one rejection rule in every reader; catalog-key index in v9
+- Anchors and the session-start map; per-surface packing within the budget; `memory_context(cwd)`
+- Provenance suggestions; catalog checks in `structure`; eval `seed` and `anchors` steps
+
 ### Next: memory evolution plan
 
 The active plan for further work is `PLAN.md` (memory evolution plan, an untracked file in the working tree). It is a sequence of small, numbered steps, each a separate PR that updates this document along with the code. Nothing in it is described here until it is implemented.
@@ -1225,7 +1323,7 @@ brew install loci
 - **Multi-user / shared memory** — This is a personal memory system. Shared team memory is a different product.
 - **Cloud sync / shared backend** — No cloud service, no server that machines sync through, no real-time sync. ~~No cross-device replication; memory lives on one machine.~~ *Superseded by op-log sync:* the user's own machines can replicate through a directory they copy themselves (see [Sync Between Machines](#sync-between-machines)).
 - **LLM-in-the-loop for writes** — The agent decides what to store. No separate summarization LLM call on the write path; compaction and promotion don't call an LLM either.
-- **Full knowledge graph** — The entity_relations table is intentionally lightweight. Not building a graph database.
+- **Full knowledge graph** — One reserved annotation predicate (`about`) and a fixed structural reading of a few predicates (ownership, membership) for review; no inference, no general graph queries, no graph database.
 - **Model training / fine-tuning** — Memory is retrieval-only, not used for model adaptation.
 - **Crypto token / monetization** — This is a tool, not a platform.
 
@@ -1247,4 +1345,4 @@ brew install loci
 
 1. **Compaction without LLM:** Resolved. `loci compact` still concatenates and truncates, and the agent can write a real summary itself and commit it with `consolidate_memories` (option a). An LLM call inside Loci (option b) stays out: it conflicts with the no-LLM principle.
 
-2. **Group identity in non-Claude-Code contexts:** Partly resolved in 0.9.0: the group follows the working directory (`storage.group_paths`, `storage.group_from_git`), for hooks through their input's `cwd`. A shared SSE server and clients that start Loci outside the project still need the group set explicitly. A memory still belongs to exactly one group, so knowledge shared by several repositories needs a common `group_paths` prefix or global scope.
+2. **Group identity in non-Claude-Code contexts:** Partly resolved in 0.9.0: the group follows the working directory (`storage.group_paths`, `storage.group_from_git`), for hooks through their input's `cwd`. A shared SSE server and clients that start Loci outside the project still need the group set explicitly. A memory still belongs to exactly one group; since 0.10.0 `about` links place it by the entities it concerns across groups, and `rank` visibility lets those links reach across non-isolated groups.

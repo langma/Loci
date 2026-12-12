@@ -14,7 +14,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::HashSet;
 
-use super::search::visible_to_group;
 use super::store::{
     NewMemory, set_superseded, store_new_memory_tx, validate_supersede_target, write_audit_log,
 };
@@ -30,6 +29,8 @@ pub struct ConsolidateRequest<'a> {
     pub memory_type: MemoryType,
     /// The caller's group; sources must be visible to it.
     pub group: &'a str,
+    /// The caller's policy; `None` is the wall rule for `group`.
+    pub visibility: Option<&'a crate::memory::visibility::Visibility>,
     pub confidence: f64,
     /// Extra caller metadata; `derived_from` is set by Loci and may not be supplied.
     pub metadata: Option<&'a serde_json::Value>,
@@ -91,6 +92,14 @@ pub fn consolidate(
     precheck(req)?;
     let tx = conn.transaction()?;
 
+    let wall;
+    let vis = match req.visibility {
+        Some(v) => v,
+        None => {
+            wall = crate::memory::visibility::Visibility::wall(req.group);
+            &wall
+        }
+    };
     // Revalidate every source inside the transaction that writes.
     let mut scope = Scope::Global;
     for id in req.source_ids {
@@ -103,8 +112,20 @@ pub fn consolidate(
             bail!("source {id} not found");
         };
         // Hidden sources look like missing ones, so nothing leaks about other groups.
-        if !visible_to_group(&src_scope, src_group.as_deref(), req.group) {
+        if !vis.sees(&src_scope, src_group.as_deref()) {
             bail!("source {id} not found");
+        }
+        // An isolated caller only consolidates its own group's memories.
+        if vis.mode == crate::memory::visibility::Mode::Rank
+            && vis.caller_isolated()
+            && src_group.as_deref() != Some(req.group)
+        {
+            bail!(
+                "source {id} belongs to another group; an isolated group consolidates only its own memories"
+            );
+        }
+        if crate::memory::entities::key_of_row(&tx, id)?.is_some() {
+            bail!("source {id} is a catalog row; catalog rows are not consolidated");
         }
         match superseded_by.as_deref() {
             None => {}
@@ -120,6 +141,12 @@ pub fn consolidate(
         .metadata
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    if metadata.get("catalog").is_some() {
+        bail!("metadata.catalog is written only by `loci map seed`");
+    }
+    if req.memory_type == MemoryType::Entity {
+        crate::memory::entities::validate_entity_metadata(Some(&metadata))?;
+    }
     metadata["derived_from"] = serde_json::json!(req.source_ids);
     let new = NewMemory::new(
         req.content,

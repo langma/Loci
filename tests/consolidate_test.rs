@@ -28,6 +28,7 @@ fn req<'a>(ids: &'a [String], group: &'a str, supersede: bool) -> ConsolidateReq
         content: "synthetic lesson: the deploy needs a warm cache",
         memory_type: MemoryType::Procedural,
         group,
+        visibility: None,
         confidence: 1.0,
         metadata: None,
         supersede_sources: supersede,
@@ -251,6 +252,7 @@ async fn the_tool_validates_before_embedding_and_commits() {
             confidence: None,
             metadata: Some(serde_json::json!({"derived_from": [a.clone()]})),
             supersedes: None,
+            about: None,
         }))
         .await
         .unwrap_err();
@@ -290,7 +292,7 @@ fn a_failure_after_the_insert_rolls_everything_back() {
 }
 
 #[test]
-fn promotion_bundles_carry_scope_and_group_for_splitting() {
+fn promotion_bundles_stay_inside_one_group() {
     let mut conn = test_db();
     let v = |seed: f32| {
         let mut e = vec![0.0f32; 384];
@@ -323,29 +325,21 @@ fn promotion_bundles_carry_scope_and_group_for_splitting() {
         );
     }
     let config = MaintenanceConfig {
-        promotion_threshold: 3,
+        promotion_threshold: 2,
         ..Default::default()
     };
+    // Clusters never mix groups: g's two memories cluster, h's one does not.
     let bundles = loci::memory::maintenance::candidate_bundles(&conn, &config).unwrap();
-    let p = bundles
-        .iter()
-        .find(|b| b.kind == "promotion")
-        .expect("promotion bundle");
-    let groups: Vec<(&str, Option<&str>)> = p
+    let promo: Vec<_> = bundles.iter().filter(|b| b.kind == "promotion").collect();
+    assert_eq!(promo.len(), 1);
+    let groups: Vec<(&str, Option<&str>)> = promo[0]
         .sources
         .iter()
         .map(|s| (s.scope.as_str(), s.source_group.as_deref()))
         .collect();
-    assert!(groups.contains(&("group", Some("h"))));
-    // As a whole it can't be consolidated from one group; split by group it can.
-    let all: Vec<String> = p.sources.iter().map(|s| s.id.clone()).collect();
-    assert!(consolidate(&mut conn, &req(&all, "g", false), &test_embedding(40)).is_err());
-    let for_g: Vec<String> = p
-        .sources
-        .iter()
-        .filter(|s| s.scope == "global" || s.source_group.as_deref() == Some("g"))
-        .map(|s| s.id.clone())
-        .collect();
-    assert_eq!(for_g.len(), 2);
-    consolidate(&mut conn, &req(&for_g, "g", false), &test_embedding(41)).unwrap();
+    assert!(groups.iter().all(|(_, g)| *g == Some("g")), "{groups:?}");
+    let all: Vec<String> = promo[0].sources.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(all.len(), 2);
+    consolidate(&mut conn, &req(&all, "g", false), &test_embedding(41)).unwrap();
+    let _ = &ids;
 }

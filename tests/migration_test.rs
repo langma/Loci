@@ -110,7 +110,7 @@ fn v0_2_3_database_migrates_in_place() {
     // The real open path: init_schema (IF NOT EXISTS) then migrations.
     let conn = db::open_database(&path).unwrap();
     assert_eq!(get_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
 
     // Existing data untouched.
     let n: i64 = conn
@@ -152,4 +152,118 @@ fn v0_2_3_database_migrates_in_place() {
     drop(conn);
     let conn = db::open_database(&path).unwrap();
     assert_eq!(loci::db::migrations::get_machine_id(&conn).unwrap(), id);
+}
+
+#[test]
+fn newer_schema_is_refused_before_any_write() {
+    db::load_sqlite_vec();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    {
+        let conn = db::open_database(&path).unwrap();
+        conn.execute(
+            "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
+            [(CURRENT_SCHEMA_VERSION + 1).to_string()],
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let err = db::open_database(&path).expect_err("newer schema must be refused");
+    assert!(
+        format!("{err:#}").contains("newer than this binary"),
+        "{err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "refusal wrote nothing"
+    );
+}
+
+#[test]
+fn v8_to_v9_keeps_every_row_and_adds_indexes() {
+    db::load_sqlite_vec();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let dump = |c: &rusqlite::Connection| -> Vec<String> {
+        let mut out = Vec::new();
+        for t in [
+            "memories",
+            "entity_relations",
+            "tombstones",
+            "supersessions",
+            "op_log",
+            "sync_state",
+            "applied_ops",
+            "deferred_ops",
+            "pins",
+        ] {
+            let mut st = c.prepare(&format!("SELECT * FROM {t} ORDER BY 1")).unwrap();
+            let n = st.column_count();
+            let rows = st
+                .query_map([], |r| {
+                    Ok((0..n)
+                        .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap();
+            for row in rows {
+                out.push(format!("{t}:{}", row.unwrap()));
+            }
+        }
+        out
+    };
+    let before = {
+        let mut conn = db::open_database(&path).unwrap();
+        let e = vec![0.5f32; 384];
+        let a = loci::memory::store::store_memory(
+            &mut conn,
+            "entity a",
+            loci::memory::types::MemoryType::Entity,
+            loci::memory::types::Scope::Global,
+            Some("g"),
+            1.0,
+            None,
+            None,
+            &e,
+            0.92,
+        )
+        .unwrap();
+        let mut e2 = vec![0.0f32; 384];
+        e2[3] = 1.0;
+        let b = loci::memory::store::store_memory(
+            &mut conn,
+            "entity b",
+            loci::memory::types::MemoryType::Entity,
+            loci::memory::types::Scope::Global,
+            Some("g"),
+            1.0,
+            None,
+            None,
+            &e2,
+            0.92,
+        )
+        .unwrap();
+        loci::memory::relations::store_relation(&conn, &a.id, "uses", &b.id).unwrap();
+        // Roll the version back to 8 and drop the v9 indexes: an 0.9.0 database.
+        conn.execute_batch(
+            "DROP INDEX idx_relations_object_predicate; DROP INDEX idx_relations_subject_predicate;\
+             UPDATE schema_meta SET value = '8' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        dump(&conn)
+    };
+    let conn = db::open_database(&path).unwrap();
+    assert_eq!(get_schema_version(&conn).unwrap(), 9);
+    assert_eq!(dump(&conn), before);
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN \
+             ('idx_relations_object_predicate', 'idx_relations_subject_predicate')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
 }

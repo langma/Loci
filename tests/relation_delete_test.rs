@@ -187,12 +187,18 @@ async fn the_tool_deletes_and_reports_unknown_ids() {
         Arc::new(LociConfig::default()),
     );
     let ok = tools
-        .delete_relation(Parameters(DeleteRelationParams { id: rel.clone() }))
+        .delete_relation(Parameters(DeleteRelationParams {
+            id: Some(rel.clone()),
+            ..Default::default()
+        }))
         .await
         .unwrap();
     assert!(ok.contains("\"deleted\":true"));
     let err = tools
-        .delete_relation(Parameters(DeleteRelationParams { id: rel }))
+        .delete_relation(Parameters(DeleteRelationParams {
+            id: Some(rel),
+            ..Default::default()
+        }))
         .await
         .unwrap_err();
     assert!(err.contains("not found"), "{err}");

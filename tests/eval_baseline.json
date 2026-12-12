@@ -495,5 +495,192 @@
         "tokens": 0
       }
     ]
+  },
+  {
+    "embedder": "fake",
+    "fixture": "context_map",
+    "k": 3,
+    "metrics": {
+      "answerable_queries": 3,
+      "correct_state_rate": 1.0,
+      "false_positive_rate": 0.0,
+      "mrr": 1.0,
+      "push_false_positive_rate": 0.0,
+      "push_precision": 0.5,
+      "push_recall": 0.16666666666666666,
+      "recall_at_k": 1.0,
+      "tokens_returned": 293,
+      "unanswerable_queries": 0
+    },
+    "min_similarity": 0.3,
+    "queries": [
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "automod-retry",
+            "rank": 2,
+            "state": "current"
+          },
+          {
+            "expected_state": "current",
+            "key": "filter-retry",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "retry, no about",
+        "pushed_keys": [
+          "filter-retry"
+        ],
+        "ranked_keys": [
+          "filter-retry",
+          "automod-retry"
+        ],
+        "returned": 2,
+        "tokens": 146,
+        "top_score": 0.016313368675000012
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "automod-retry",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "retry, about automod",
+        "pushed_keys": [
+          "filter-retry"
+        ],
+        "ranked_keys": [
+          "automod-retry"
+        ],
+        "returned": 1,
+        "tokens": 74,
+        "top_score": 0.016313360672488113
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "automod-threshold",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "about automod, no query text match",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "automod-threshold"
+        ],
+        "returned": 1,
+        "tokens": 73,
+        "top_score": 0.032626753355039874
+      }
+    ]
+  },
+  {
+    "anchor_checks": [
+      {
+        "dir": "git/roblox",
+        "expected": [
+          "ros:org:3373"
+        ],
+        "got": [
+          "ros:org:3373"
+        ],
+        "ok": true
+      },
+      {
+        "dir": "git/roblox/rm3/agent",
+        "expected": [
+          "workspace:rm3",
+          "ros:org:3373"
+        ],
+        "got": [
+          "workspace:rm3",
+          "ros:org:3373"
+        ],
+        "ok": true
+      },
+      {
+        "dir": "git/roblox/rm3-repos/ts-asset-scanning/services",
+        "expected": [
+          "workspace:ts-asset-scanning"
+        ],
+        "got": [
+          "workspace:ts-asset-scanning"
+        ],
+        "ok": true
+      }
+    ],
+    "embedder": "fake",
+    "fixture": "catalog",
+    "k": 3,
+    "metrics": {
+      "answerable_queries": 2,
+      "correct_state_rate": 1.0,
+      "false_positive_rate": 0.0,
+      "mrr": 1.0,
+      "push_false_positive_rate": 1.0,
+      "push_precision": 1.0,
+      "push_recall": 0.5,
+      "recall_at_k": 1.0,
+      "tokens_returned": 153,
+      "unanswerable_queries": 1
+    },
+    "min_similarity": 0.3,
+    "queries": [
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "rm3-funnel",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "adopted links survive",
+        "pushed_keys": [
+          "rm3-funnel"
+        ],
+        "ranked_keys": [
+          "rm3-funnel"
+        ],
+        "returned": 1,
+        "tokens": 76,
+        "top_score": 0.033237357014322455
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "tas-deploy",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "pull by repo",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "tas-deploy"
+        ],
+        "returned": 1,
+        "tokens": 77,
+        "top_score": 0.03328526755557649
+      },
+      {
+        "expected": [],
+        "label": "pull excludes unlinked",
+        "pushed_keys": [
+          "loci-note"
+        ],
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
+      }
+    ]
   }
 ]

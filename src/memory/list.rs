@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::filters::MetaFilter;
-use super::search::{VISIBLE_TO_GROUP_SQL, truncate_preview};
+use super::search::truncate_preview;
 use super::types::{MemoryType, Scope};
 
 /// Default page size.
@@ -60,6 +60,10 @@ pub struct ListFilter {
     pub scope: Option<Scope>,
     pub state: StateFilter,
     pub meta: MetaFilter,
+    /// The caller's policy; `None` is the wall rule for `group`.
+    pub visibility: Option<crate::memory::visibility::Visibility>,
+    /// Only memories linked with `about` to these handles, re-resolved on every page.
+    pub about: Option<Vec<String>>,
 }
 
 impl ListFilter {
@@ -71,6 +75,8 @@ impl ListFilter {
             "scope": self.scope.as_ref().map(Scope::as_str),
             "state": self.state,
             "meta": self.meta,
+            "visibility": self.visibility,
+            "about": self.about,
         })
         .to_string();
         let h = canonical.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
@@ -147,9 +153,39 @@ pub fn list_memories(
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     let fingerprint = filter.fingerprint();
 
-    // ?1 is unused padding so VISIBLE_TO_GROUP_SQL's ?2 is the caller's group.
-    let mut params: Vec<V> = vec![V::Null, V::Text(filter.group.clone())];
-    let mut clauses = vec![VISIBLE_TO_GROUP_SQL.to_string()];
+    let vis = filter
+        .visibility
+        .clone()
+        .unwrap_or_else(|| crate::memory::visibility::Visibility::wall(&filter.group));
+    let mut params: Vec<V> = Vec::new();
+    let mut clauses = vec![vis.sql("m")];
+    if let Some(handles) = &filter.about {
+        if handles.is_empty() {
+            bail!("about must not be empty");
+        }
+        let mut entities = Vec::with_capacity(handles.len());
+        for h in handles {
+            entities.push(crate::memory::entities::resolve(conn, h, &vis)?.require(h)?);
+        }
+        let lifecycle = match filter.state {
+            StateFilter::Active => "m.superseded_by IS NULL",
+            StateFilter::Superseded => {
+                "m.superseded_by IS NOT NULL AND m.superseded_by <> 'forgotten'"
+            }
+            StateFilter::Forgotten => "m.superseded_by = 'forgotten'",
+            StateFilter::Any => "1",
+        };
+        let cap = crate::memory::search::MAX_LINKED_SET;
+        let ids = crate::memory::about::eligible_linked(conn, &entities, &vis, lifecycle, cap + 1)?;
+        if ids.len() > cap {
+            bail!("about selects more than {cap} memories; use a narrower entity");
+        }
+        clauses.push(format!(
+            "m.id IN (SELECT value FROM json_each(?{}))",
+            params.len() + 1
+        ));
+        params.push(V::Text(serde_json::to_string(&ids)?));
+    }
     match filter.state {
         StateFilter::Active => clauses.push("m.superseded_by IS NULL".into()),
         StateFilter::Superseded => {

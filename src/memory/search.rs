@@ -210,6 +210,57 @@ pub struct SearchFilter {
     /// Date and metadata constraints (`created_*`, `event_*`, `source`, `tags`,
     /// `aliases`). The default matches everything.
     pub meta: super::filters::MetaFilter,
+    /// The caller's policy; `None` is the wall rule for `group`.
+    pub visibility: Option<super::visibility::Visibility>,
+    /// Restrict every channel and expansion to these IDs: the linked set of
+    /// `recall_memory(about=...)`, already filtered by [`linked_set`].
+    pub about: Option<Vec<String>>,
+}
+
+impl SearchFilter {
+    /// The effective policy.
+    pub fn vis(&self) -> super::visibility::Visibility {
+        self.visibility
+            .clone()
+            .unwrap_or_else(|| super::visibility::Visibility::wall(&self.group))
+    }
+
+    fn about_json(&self) -> Option<String> {
+        self.about
+            .as_ref()
+            .map(|ids| serde_json::to_string(ids).unwrap_or_else(|_| "[]".into()))
+    }
+}
+
+/// Most memories `about` may select; larger sets need a narrower handle.
+pub const MAX_LINKED_SET: usize = 5000;
+
+/// The effective linked set for `handles`: distinct memories with an unrejected link
+/// into any handle's lineage, visible to `vis`, active (or also superseded), never
+/// forgotten. Errors on a bad handle or above [`MAX_LINKED_SET`].
+pub fn linked_set(
+    conn: &Connection,
+    handles: &[String],
+    vis: &super::visibility::Visibility,
+    include_superseded: bool,
+) -> Result<Vec<String>> {
+    if handles.is_empty() {
+        anyhow::bail!("about must not be empty");
+    }
+    let mut entities = Vec::with_capacity(handles.len());
+    for h in handles {
+        entities.push(super::entities::resolve(conn, h, vis)?.require(h)?);
+    }
+    let lifecycle = if include_superseded {
+        "m.superseded_by IS NULL OR m.superseded_by <> 'forgotten'"
+    } else {
+        "m.superseded_by IS NULL"
+    };
+    let ids = super::about::eligible_linked(conn, &entities, vis, lifecycle, MAX_LINKED_SET + 1)?;
+    if ids.len() > MAX_LINKED_SET {
+        anyhow::bail!("about selects more than {MAX_LINKED_SET} memories; use a narrower entity");
+    }
+    Ok(ids)
 }
 
 /// Search configuration knobs.
@@ -315,6 +366,15 @@ pub struct InspectResponse {
     /// Audit log entries, if requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<Vec<LogEntry>>,
+    /// Effective `about` links of this memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<Vec<super::about::EffectiveLink>>,
+    /// For an entity: structural relations pointing at it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbound: Option<Vec<RelationEntry>>,
+    /// For an entity: active visible memories linked to it with `about`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_memories: Option<usize>,
 }
 
 /// Full details of a single inspected memory.
@@ -327,6 +387,11 @@ pub struct InspectMemory {
     pub memory_type: String,
     /// Full text content.
     pub content: String,
+    /// `global` or `group`.
+    pub scope: String,
+    /// Group the memory was stored in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_group: Option<String>,
     /// Stored (base) confidence score.
     pub confidence: f64,
     /// Confidence after wall-clock decay since the last local touch.
@@ -385,6 +450,7 @@ pub struct LogEntry {
 
 // ── Internal row struct for fetched memories ──────────────────────────────────
 
+#[derive(Clone)]
 struct MemoryRow {
     id: String,
     memory_type: String,
@@ -437,18 +503,19 @@ pub fn recall_by_query_at(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<RecallResponse> {
     let ranked = query_candidates(conn, query_embedding, query_text, filter, config, now)?;
+    let vis = filter.vis();
     let total_matched = ranked.items.len();
     let order = ranked.order();
     let mut vias = ranked.vias;
     let items = ranked.items.into_iter().map(|(mem, score)| {
         let relations = if mem.memory_type == "entity" {
-            fetch_relation_previews(conn, &mem.id, &filter.group, config.relation_preview_limit)?
+            fetch_relation_previews(conn, &mem.id, &vis, config.relation_preview_limit)?
         } else {
             None
         };
         Ok(SearchResult {
             via: vias.remove(&mem.id),
-            successor_status: successor_status(conn, mem.superseded_by.as_deref(), &filter.group)?,
+            successor_status: successor_status(conn, mem.superseded_by.as_deref(), &vis)?,
             state: state_of(mem.superseded_by.as_deref()),
             source: super::metadata::source_of(mem.metadata.as_ref()),
             id: mem.id,
@@ -496,13 +563,14 @@ pub fn recall_summary_by_query(
 ) -> Result<RecallSummaryResponse> {
     let now = crate::clock::now();
     let ranked = query_candidates(conn, query_embedding, query_text, filter, config, now)?;
+    let vis = filter.vis();
     let total_matched = ranked.items.len();
     let order = ranked.order();
     let mut vias = ranked.vias;
     let items = ranked.items.into_iter().map(|(mem, score)| {
         Ok(SummaryResult {
             via: vias.remove(&mem.id),
-            successor_status: successor_status(conn, mem.superseded_by.as_deref(), &filter.group)?,
+            successor_status: successor_status(conn, mem.superseded_by.as_deref(), &vis)?,
             state: state_of(mem.superseded_by.as_deref()),
             source: super::metadata::source_of(mem.metadata.as_ref()),
             created_at: mem.created_at,
@@ -593,6 +661,11 @@ fn query_candidates(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Ranked> {
     let clock = super::decay::DecayClock::load(conn, config.half_lives, now);
+    if let Some(ids) = &filter.about
+        && query_text.trim().is_empty()
+    {
+        return about_candidates(conn, ids, filter, config, &clock);
+    }
     let candidate_limit = (config.max_results.saturating_mul(3))
         .max(config.candidate_limit)
         .min(MAX_CANDIDATE_LIMIT);
@@ -604,12 +677,22 @@ fn query_candidates(
             if query_embedding.is_empty() {
                 anyhow::bail!("hybrid recall needs a query embedding");
             }
-            vector_search(conn, query_embedding, candidate_limit)?
+            match &filter.about {
+                Some(ids) => vector_search_within(conn, query_embedding, ids, candidate_limit)?,
+                None => vector_search(conn, query_embedding, candidate_limit)?,
+            }
         }
     };
 
+    let about_json = filter.about_json();
     // 2. FTS5 BM25 search
-    let fts_results = fts_search(conn, query_text, candidate_limit, config.any_word)?;
+    let fts_results = fts_search(
+        conn,
+        query_text,
+        candidate_limit,
+        config.any_word,
+        about_json.as_deref(),
+    )?;
 
     // 3. RRF merge
     // 2b. Alias/tag index (entity names, aliases, tags), in both modes
@@ -622,6 +705,7 @@ fn query_candidates(
             .collect::<Vec<_>>()
             .join(" OR "),
         candidate_limit,
+        about_json.as_deref(),
     )?;
 
     // 3. RRF merge
@@ -651,6 +735,7 @@ fn query_candidates(
     let memories = fetch_memories(conn, &candidate_ids)?;
 
     // 5. Post-filter and build ordered results
+    let vis = filter.vis();
     let mut explain = config.explain.then(ExplainState::default);
     let channel_ranks = |list: &[(String, f64)]| -> HashMap<String, (usize, f64)> {
         list.iter()
@@ -675,7 +760,7 @@ fn query_candidates(
         };
         // Visibility first: global, or group-scoped in the caller's group. A hidden
         // candidate is only ever counted, never named.
-        if !visible_to_group(&mem.scope, mem.source_group.as_deref(), &filter.group) {
+        if !vis.sees(&mem.scope, mem.source_group.as_deref()) {
             if let Some(e) = explain.as_mut() {
                 e.hidden += 1;
             }
@@ -821,6 +906,110 @@ fn query_candidates(
     })
 }
 
+/// `about` without a query: the linked set ordered by effective confidence, then
+/// creation time (newest first), then ID, with every recall filter applied.
+fn about_candidates(
+    conn: &Connection,
+    ids: &[String],
+    filter: &SearchFilter,
+    config: &SearchConfig,
+    clock: &super::decay::DecayClock,
+) -> Result<Ranked> {
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let rows = fetch_memories(conn, &refs)?;
+    let vis = filter.vis();
+    let mut explain = config.explain.then(ExplainState::default);
+    let mut items: Vec<(MemoryRow, f64)> = Vec::new();
+    for id in ids {
+        let Some(mem) = rows.get(id.as_str()) else {
+            continue;
+        };
+        if !vis.sees(&mem.scope, mem.source_group.as_deref()) {
+            continue;
+        }
+        let mut reason = match mem.superseded_by.as_deref() {
+            None => None,
+            Some("forgotten") => Some("forgotten"),
+            Some(_) if filter.include_superseded => None,
+            Some(_) => Some("superseded"),
+        };
+        if reason.is_none()
+            && let Some(ref f) = filter.scope
+            && mem.scope != f.as_str()
+        {
+            reason = Some("scope_filter");
+        }
+        if reason.is_none()
+            && let Some(ref f) = filter.memory_type
+            && mem.memory_type != f.as_str()
+        {
+            reason = Some("type_filter");
+        }
+        if reason.is_none() {
+            reason = filter.meta.exclusion(
+                &mem.created_utc,
+                mem.event_utc.as_deref(),
+                mem.metadata.as_ref(),
+            );
+        }
+        let eff = clock
+            .effective(
+                &mem.memory_type,
+                mem.confidence,
+                mem.last_accessed.as_deref(),
+                &mem.created_at,
+            )
+            .value;
+        if reason.is_none() && eff < filter.min_confidence {
+            reason = Some("min_confidence");
+        }
+        if let Some(reason) = reason {
+            if let Some(e) = explain.as_mut() {
+                e.excluded.push(ExcludedCandidate {
+                    id: id.clone(),
+                    reason,
+                });
+            }
+            continue;
+        }
+        let mut m = mem.clone();
+        m.effective_confidence = eff;
+        if let Some(e) = explain.as_mut() {
+            e.per_result.insert(
+                id.clone(),
+                ResultExplain {
+                    vector_rank: None,
+                    vector_distance: None,
+                    fts_rank: None,
+                    term_rank: None,
+                    rrf: None,
+                    effective_confidence: eff,
+                    score: eff,
+                },
+            );
+        }
+        items.push((m, eff));
+    }
+    let by_score = |(a, sa): &(MemoryRow, f64), (b, sb): &(MemoryRow, f64)| {
+        sb.total_cmp(sa)
+            .then_with(|| b.created_utc.cmp(&a.created_utc))
+            .then_with(|| a.id.cmp(&b.id))
+    };
+    items.sort_by(by_score);
+    let mut vias = HashMap::new();
+    if filter.expand_relations {
+        let expanded = expand(conn, &items, filter, clock)?;
+        vias = expanded.vias;
+        items.extend(expanded.items);
+        items.sort_by(by_score);
+    }
+    Ok(Ranked {
+        items,
+        vias,
+        explain,
+    })
+}
+
 /// Direct hydration by IDs — no search, no filtering of the requested memories
 /// themselves (a caller that knows an ID may read it, whatever its state).
 ///
@@ -831,6 +1020,21 @@ pub fn recall_by_ids(
     conn: &Connection,
     ids: &[String],
     group: &str,
+    config: &SearchConfig,
+) -> Result<RecallResponse> {
+    recall_by_ids_vis(
+        conn,
+        ids,
+        &super::visibility::Visibility::wall(group),
+        config,
+    )
+}
+
+/// [`recall_by_ids`] under an explicit policy.
+pub fn recall_by_ids_vis(
+    conn: &Connection,
+    ids: &[String],
+    vis: &super::visibility::Visibility,
     config: &SearchConfig,
 ) -> Result<RecallResponse> {
     let relation_preview_limit = config.relation_preview_limit;
@@ -844,7 +1048,7 @@ pub fn recall_by_ids(
     for id in ids {
         if let Some(mem) = memories.get(id.as_str()) {
             let relations = if mem.memory_type == "entity" {
-                fetch_relation_previews(conn, &mem.id, group, relation_preview_limit)?
+                fetch_relation_previews(conn, &mem.id, vis, relation_preview_limit)?
             } else {
                 None
             };
@@ -868,7 +1072,7 @@ pub fn recall_by_ids(
                 metadata: mem.metadata.clone(),
                 relations,
                 superseded_by: mem.superseded_by.clone(),
-                successor_status: successor_status(conn, mem.superseded_by.as_deref(), group)?,
+                successor_status: successor_status(conn, mem.superseded_by.as_deref(), vis)?,
                 via: None,
                 truncated: false,
                 explain: None,
@@ -925,6 +1129,41 @@ pub fn to_summary(response: &RecallResponse) -> RecallSummaryResponse {
     }
 }
 
+/// [`inspect_memory`] plus `about` links and, for an entity, inbound structural
+/// relations and its linked-memory count, under the caller's policy.
+pub fn inspect_with_links(
+    conn: &Connection,
+    memory_id: &str,
+    include_relations: bool,
+    include_log: bool,
+    half_lives: super::decay::HalfLives,
+    vis: &super::visibility::Visibility,
+) -> Result<InspectResponse> {
+    let mut r = inspect_memory(conn, memory_id, include_relations, include_log, half_lives)?;
+    let links = super::about::effective_links(conn, memory_id, vis)?;
+    r.about = (!links.is_empty()).then_some(links);
+    if r.memory.memory_type == "entity" {
+        if include_relations {
+            let mut stmt = conn.prepare(
+                "SELECT er.predicate, m.id, m.type, m.content, er.id \
+                 FROM entity_relations er JOIN memories m ON er.subject_id = m.id \
+                 WHERE er.object_id = ?1 AND er.predicate <> 'about' ORDER BY er.created_at, er.id",
+            )?;
+            let rows: Vec<RelationEntry> = stmt
+                .query_map(params![memory_id], relation_entry_from_row)?
+                .collect::<Result<_, _>>()?;
+            r.inbound = (!rows.is_empty()).then_some(rows);
+        }
+        // Counted from the current visible version, so history agrees with pull.
+        if let super::entities::Resolution::Resolved { id } =
+            super::entities::current(conn, memory_id, vis)?
+        {
+            r.linked_memories = Some(super::about::link_count(conn, &id, vis)?);
+        }
+    }
+    Ok(r)
+}
+
 /// Inspect a single memory by ID with optional relations and audit log.
 pub fn inspect_memory(
     conn: &Connection,
@@ -947,6 +1186,8 @@ pub fn inspect_memory(
                     id: row.get(0)?,
                     memory_type: row.get(1)?,
                     content: row.get(2)?,
+                    source_group: row.get(3)?,
+                    scope: row.get(4)?,
                     confidence: row.get(5)?,
                     effective_confidence: 0.0,
                     access_count: row.get(6)?,
@@ -1006,6 +1247,9 @@ pub fn inspect_memory(
         memory,
         relations,
         log,
+        about: None,
+        inbound: None,
+        linked_memories: None,
     })
 }
 
@@ -1028,7 +1272,7 @@ fn state_of(superseded_by: Option<&str>) -> &'static str {
 fn successor_status(
     conn: &Connection,
     superseded_by: Option<&str>,
-    group: &str,
+    vis: &super::visibility::Visibility,
 ) -> Result<Option<&'static str>> {
     let successor = match superseded_by {
         None | Some("forgotten") => return Ok(None),
@@ -1041,11 +1285,7 @@ fn successor_status(
         .optional()?;
     Ok(Some(match row {
         None => "missing",
-        Some((_, scope, source_group))
-            if !visible_to_group(&scope, source_group.as_deref(), group) =>
-        {
-            "missing"
-        }
+        Some((_, scope, source_group)) if !vis.sees(&scope, source_group.as_deref()) => "missing",
         Some((None, _, _)) => "active",
         Some((Some(s), _, _)) if s == "forgotten" => "forgotten",
         Some((Some(_), _, _)) => "superseded",
@@ -1077,17 +1317,19 @@ pub fn expansion_neighbours(
     let sql = format!(
         "SELECT n.nb, n.predicate, n.dir FROM ( \
            SELECT er.object_id AS nb, er.predicate, 'outgoing' AS dir, er.created_at, er.id AS rid \
-             FROM entity_relations er WHERE er.subject_id = ?1 AND er.object_id <> ?1 \
+             FROM entity_relations er WHERE er.subject_id = ?1 AND er.object_id <> ?1 AND er.predicate <> 'about' \
            UNION ALL \
            SELECT er.subject_id, er.predicate, 'incoming', er.created_at, er.id \
-             FROM entity_relations er WHERE er.object_id = ?1 AND er.subject_id <> ?1 \
+             FROM entity_relations er WHERE er.object_id = ?1 AND er.subject_id <> ?1 AND er.predicate <> 'about' \
          ) n JOIN memories m ON m.id = n.nb \
          WHERE m.superseded_by IS NULL \
-           AND {VISIBLE_TO_GROUP_SQL} \
+           AND {vis} \
            AND (?3 IS NULL OR m.type = ?3) \
            AND (?4 IS NULL OR m.scope = ?4) \
+           AND (?6 IS NULL OR n.nb IN (SELECT value FROM json_each(?6))) \
          ORDER BY n.created_at DESC, n.rid \
-         LIMIT ?5"
+         LIMIT ?5",
+        vis = filter.vis().sql("m")
     );
     let limit = i64::try_from(EXPANSION_NEIGHBOURS).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -1098,7 +1340,8 @@ pub fn expansion_neighbours(
                 filter.group,
                 filter.memory_type.as_ref().map(|t| t.as_str()),
                 filter.scope.as_ref().map(|s| s.as_str()),
-                limit
+                limit,
+                filter.about_json()
             ],
             |r| {
                 let dir: String = r.get(2)?;
@@ -1297,24 +1540,6 @@ pub fn ranking_score(rrf: f64, effective_confidence: f64, weight: f64) -> f64 {
 /// Default cap on relation previews per entity result in recall.
 pub const DEFAULT_RELATION_PREVIEW_LIMIT: usize = 10;
 
-/// Whether a memory with this scope and source group is visible to `group`: global
-/// memories are visible everywhere, group-scoped ones only in their own group.
-///
-/// This is scope visibility only. Lifecycle (active / superseded / forgotten) is a
-/// separate, per-surface decision made by each caller.
-pub(crate) fn visible_to_group(scope: &str, source_group: Option<&str>, group: &str) -> bool {
-    match scope {
-        "global" => true,
-        "group" => source_group == Some(group),
-        _ => false,
-    }
-}
-
-/// SQL form of [`visible_to_group`] for a memories table aliased `m`, with the caller's
-/// group bound to `?2`. Kept next to the Rust helper; a unit test checks they agree.
-pub(crate) const VISIBLE_TO_GROUP_SQL: &str =
-    "(m.scope = 'global' OR (m.scope = 'group' AND m.source_group = ?2))";
-
 /// Outbound relation previews for recall results: only targets that are active and
 /// visible to `group`, newest relation first, at most `limit`. Previews are pointers,
 /// not results, so they are not filtered by `min_confidence`.
@@ -1323,23 +1548,27 @@ pub(crate) const VISIBLE_TO_GROUP_SQL: &str =
 fn fetch_relation_previews(
     conn: &Connection,
     memory_id: &str,
-    group: &str,
+    vis: &super::visibility::Visibility,
     limit: usize,
 ) -> Result<Option<Vec<RelationEntry>>> {
     let sql = format!(
         "SELECT er.predicate, m.id, m.type, m.content, er.id \
          FROM entity_relations er \
          JOIN memories m ON er.object_id = m.id \
-         WHERE er.subject_id = ?1 \
+         WHERE er.subject_id = ?1 AND er.predicate <> 'about' \
            AND m.superseded_by IS NULL \
-           AND {VISIBLE_TO_GROUP_SQL} \
+           AND {} \
          ORDER BY er.created_at DESC, er.id \
-         LIMIT ?3"
+         LIMIT ?3",
+        vis.sql("m")
     );
     let mut stmt = conn.prepare(&sql)?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows: Vec<RelationEntry> = stmt
-        .query_map(params![memory_id, group, limit], relation_entry_from_row)?
+        .query_map(
+            params![memory_id, rusqlite::types::Null, limit],
+            relation_entry_from_row,
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(if rows.is_empty() { None } else { Some(rows) })
 }
@@ -1371,7 +1600,7 @@ fn fetch_outbound_relations(
         "SELECT er.predicate, m.id, m.type, m.content, er.id \
          FROM entity_relations er \
          JOIN memories m ON er.object_id = m.id \
-         WHERE er.subject_id = ?1",
+         WHERE er.subject_id = ?1 AND er.predicate <> 'about'",
     )?;
     let rows: Vec<RelationEntry> = stmt
         .query_map(params![memory_id], relation_entry_from_row)?
@@ -1399,6 +1628,39 @@ fn vector_search(conn: &Connection, embedding: &[f32], limit: usize) -> Result<V
     Ok(results)
 }
 
+/// Vector scores for `ids` only, by brute force: cosine clamped to `[-1, 1]` and
+/// converted to the KNN channel's L2 distance, nearest first, at most `limit`.
+fn vector_search_within(
+    conn: &Connection,
+    embedding: &[f32],
+    ids: &[String],
+    limit: usize,
+) -> Result<Vec<(String, f64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, embedding FROM memories_vec WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut out: Vec<(String, f64)> = stmt
+        .query_map(params![serde_json::to_string(ids)?], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .map(|row| {
+            let (id, blob) = row?;
+            let dot: f64 = blob
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(embedding)
+                .map(|(b, q)| f64::from(f32::from_le_bytes(*b)) * f64::from(*q))
+                .sum();
+            let cos = dot.clamp(-1.0, 1.0);
+            Ok((id, (2.0 * (1.0 - cos)).max(0.0).sqrt()))
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(limit);
+    Ok(out)
+}
+
 /// FTS5 BM25 keyword search.
 ///
 /// Returns (id, rank) pairs. FTS5 rank is negative (more negative = better),
@@ -1408,6 +1670,7 @@ fn fts_search(
     query_text: &str,
     limit: usize,
     any_word: bool,
+    within: Option<&str>,
 ) -> Result<Vec<(String, f64)>> {
     // Escape the query for FTS5: wrap each word in double quotes to avoid syntax errors
     let mut escaped = escape_fts_query(query_text);
@@ -1418,12 +1681,15 @@ fn fts_search(
         escaped = escaped.split(' ').collect::<Vec<_>>().join(" OR ");
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT id, rank FROM memories_fts \
-         WHERE memories_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+    let mut stmt = conn.prepare_cached(
+        "SELECT memories_fts.id, memories_fts.rank FROM memories_fts \
+         JOIN memories m ON m.rowid = memories_fts.rowid \
+         WHERE memories_fts MATCH ?1 \
+           AND (?3 IS NULL OR m.id IN (SELECT value FROM json_each(?3))) \
+         ORDER BY memories_fts.rank LIMIT ?2",
     )?;
     let results = stmt
-        .query_map(params![escaped, limit as i64], |row| {
+        .query_map(params![escaped, limit as i64, within], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1627,6 +1893,8 @@ mod tests {
             include_superseded: false,
             expand_relations: false,
             meta: Default::default(),
+            visibility: None,
+            about: None,
         }
     }
 
@@ -1698,7 +1966,7 @@ mod tests {
             &embedding_b(),
         );
 
-        let results = fts_search(&conn, "quantum computer", 10, false).unwrap();
+        let results = fts_search(&conn, "quantum computer", 10, false, None).unwrap();
         assert!(!results.is_empty());
         assert_eq!(results[0].0, id_a);
     }
@@ -1796,6 +2064,8 @@ mod tests {
             include_superseded: false,
             expand_relations: false,
             meta: Default::default(),
+            visibility: None,
+            about: None,
         };
 
         let response = recall_by_query(
@@ -2227,27 +2497,6 @@ mod tests {
             .expect("semantic memory should be in results");
 
         assert!(result.relations.is_none());
-    }
-
-    #[test]
-    fn visibility_sql_matches_rust_helper() {
-        let conn = Connection::open_in_memory().unwrap();
-        for scope in ["global", "group", "other"] {
-            for sg in [None, Some("alpha"), Some("beta")] {
-                let sql = format!(
-                    "SELECT COUNT(*) FROM (SELECT ?1 AS scope, ?3 AS source_group) m \
-                     WHERE {VISIBLE_TO_GROUP_SQL}"
-                );
-                let n: i64 = conn
-                    .query_row(&sql, params![scope, "alpha", sg], |r| r.get(0))
-                    .unwrap();
-                assert_eq!(
-                    n == 1,
-                    visible_to_group(scope, sg, "alpha"),
-                    "scope={scope} source_group={sg:?}"
-                );
-            }
-        }
     }
 
     fn row(id: &str, created_at: &str) -> MemoryRow {

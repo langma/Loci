@@ -62,6 +62,7 @@ fn store_params(content: &str, supersedes: Option<String>) -> StoreMemoryParams 
         confidence: None,
         metadata: Some(serde_json::json!({"k": "synthetic"})),
         supersedes,
+        about: None,
     }
 }
 

@@ -19,7 +19,7 @@ graph TB
         direction TB
         MCP["MCP Tool Interface<br/><i>rmcp · stdio · JSON-RPC</i>"]
 
-        subgraph Tools["10 MCP Tools"]
+        subgraph Tools["11 MCP Tools"]
             SM[store_memory]
             RM[recall_memory]
             FM[forget_memory]
@@ -30,6 +30,7 @@ graph TB
             CM[consolidate_memories]
             DR[delete_relation]
             MC[memory_context]
+            MR[memory_review]
         end
 
         subgraph Engine["Memory Engine"]
@@ -156,6 +157,9 @@ A `vec0` virtual table (`memories_vec`) stores 384-dimensional float embeddings.
 
 ### Entity Relations
 A lightweight triple store (`entity_relations`) links entity memories: `(subject_id, predicate, object_id)`. Foreign keys cascade deletes. Deduplicated on the full triple.
+
+### Catalog
+Catalog rows are entities with `metadata.catalog.key`, written only by `loci map seed` (`memory/seed.rs`) from source snapshot files; agents may change only `metadata.local`. Identity is by key, behind one resolver (`entities::resolve_chain`): every version carrying a key is one entity, so links, rejections and pins never run into the 64-hop chain limit. `memory/catalog.rs` holds the write rules and moves edges and outgoing links on every catalog supersession. `memory/map.rs` turns a working directory into anchors (config prefixes, the git checkout's repository entity, path entries) and renders the map.
 
 ### Audit Log
 Memory mutations (create, update, supersede, compact, delete) are logged in `memory_log` with a JSON details blob. `decay` rows exist only in databases from before 0.5, when decay was a per-run pass.
@@ -315,7 +319,7 @@ Loci uses the `rmcp` crate (3.x) for the MCP server, over stdio (JSON-RPC over s
 
 Pull (the MCP tools) depends on the model deciding to look; push doesn't. Client hooks call `loci hook <event>` (`src/cli/hook.rs`, logic in `src/memory/push.rs`), which reads the hook JSON and prints what to inject:
 
-- `session-start`: the working-set block (pins, then top facts and procedures); with `--guide`, the server instructions too.
+- `session-start`: the map for the hook's `cwd` (at most `map.share` of `push.session_budget`), then the working-set block (pins, then top facts and procedures, anchor-linked first); every emitted byte counts against the budget. With `--guide`, the server instructions too.
 - `prompt`: up to 5 memories relevant to the prompt, as pointers (`[type, date] preview (id)`), above `push.min_similarity` (0.4), never twice per session, nothing for short or bare-assent prompts.
 - `subagent-start`: both, with novelty of its own.
 - `stop`: once per new tool failure since the last store, a request to record a procedural lesson.
@@ -364,6 +368,11 @@ graph TB
         STORE["store.rs<br/><small>write path + dedup</small>"]
         SEARCH["search.rs<br/><small>hybrid search + RRF</small>"]
         RELS["relations.rs<br/><small>entity graph</small>"]
+        ABOUT["about.rs / entities.rs<br/><small>about links, names, key identity</small>"]
+        CAT["catalog.rs / seed.rs<br/><small>catalog rows, loci map seed</small>"]
+        MAP["map.rs<br/><small>anchors, session map</small>"]
+        VIS["visibility.rs<br/><small>wall / rank policy</small>"]
+        REV["review.rs<br/><small>maintenance queues</small>"]
         FORGET["forget.rs<br/><small>soft/hard delete</small>"]
         STATS["stats.rs<br/><small>aggregations</small>"]
         MAINT["maintenance.rs<br/><small>compact, promote, cleanup</small>"]
@@ -386,6 +395,7 @@ graph TB
         T8["consolidate_memories.rs"]
         T9["delete_relation.rs"]
         T10["memory_context.rs"]
+        T11["memory_review.rs"]
     end
 
     subgraph CLI["cli/"]

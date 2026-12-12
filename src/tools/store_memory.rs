@@ -7,13 +7,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StoreMemoryParams {
     /// The natural language content of the memory.
-    #[schemars(description = "The natural language content of the memory")]
+    #[schemars(
+        description = "The natural language content of the memory. Required, except when superseding a catalog entity, whose content is kept."
+    )]
+    #[serde(default)]
     pub content: String,
 
     /// Memory type: `"episodic"`, `"semantic"`, `"procedural"`, or `"entity"`.
     #[schemars(
         description = "Memory type: 'episodic' (events/experiences), 'semantic' (facts/knowledge), 'procedural' (how-to/processes), 'entity' (people/places/things)"
     )]
+    #[serde(default)]
     pub r#type: String,
 
     /// Optional group/project this memory belongs to.
@@ -39,4 +43,10 @@ pub struct StoreMemoryParams {
         description = "ID of an active memory this replaces. The old memory's superseded_by will be set to the new ID. Similarity dedup is skipped for replacements. Fails if the target is already superseded (the error names its successor; supersede that one instead) or forgotten."
     )]
     pub supersedes: Option<String>,
+
+    /// Entities this memory is about.
+    #[schemars(
+        description = "Entities this memory is about: entity IDs, names or aliases. Each is linked with the reserved `about` predicate in the same transaction; a bad handle or a link deleted earlier fails the whole store."
+    )]
+    pub about: Option<Vec<String>>,
 }

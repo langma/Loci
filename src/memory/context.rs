@@ -13,12 +13,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::HashSet;
 
-use super::search::{VISIBLE_TO_GROUP_SQL, visible_to_group};
-
 /// Default context budget, in estimated tokens.
 pub const DEFAULT_CONTEXT_BUDGET: usize = 2000;
-/// Longest supersession chain a pin follows.
-const MAX_CHAIN: usize = 64;
 
 /// How a pin resolves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -32,7 +28,7 @@ pub enum Resolution {
     Forgotten { at: String },
     /// The chain loops.
     Cycle,
-    /// The chain is longer than the resolver follows (64 links).
+    /// The chain is longer than the resolver follows (64 edges).
     TooLong,
 }
 
@@ -48,31 +44,17 @@ impl std::fmt::Display for Resolution {
     }
 }
 
-/// Follow `superseded_by` from `id` to the active memory it resolves to.
+/// Follow `superseded_by` from `id` to the active memory it resolves to, through
+/// [`crate::memory::entities::resolve_chain`] so a pin on a catalog row follows its key.
 pub fn resolve(conn: &Connection, id: &str) -> Result<Resolution> {
-    let mut seen = HashSet::new();
-    let mut current = id.to_string();
-    loop {
-        if !seen.insert(current.clone()) {
-            return Ok(Resolution::Cycle);
-        }
-        if seen.len() > MAX_CHAIN {
-            return Ok(Resolution::TooLong);
-        }
-        let next: Option<Option<String>> = conn
-            .query_row(
-                "SELECT superseded_by FROM memories WHERE id = ?1",
-                params![current],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match next {
-            None => return Ok(Resolution::Missing { at: current }),
-            Some(None) => return Ok(Resolution::Ok { id: current }),
-            Some(Some(s)) if s == "forgotten" => return Ok(Resolution::Forgotten { at: current }),
-            Some(Some(s)) => current = s,
-        }
-    }
+    use crate::memory::entities::End;
+    Ok(match crate::memory::entities::resolve_chain(conn, id)? {
+        End::Active(id) => Resolution::Ok { id },
+        End::Missing(at) => Resolution::Missing { at },
+        End::Forgotten(at) => Resolution::Forgotten { at },
+        End::Cycle(_) => Resolution::Cycle,
+        End::TooLong => Resolution::TooLong,
+    })
 }
 
 /// A pin and how it resolves now.
@@ -156,6 +138,8 @@ pub struct ContextEntry {
 pub struct ContextBlock {
     /// Resolved pins visible to the group, in pin order.
     pub pinned: Vec<ContextEntry>,
+    /// The map for the caller's working directory (`memory_context` with `cwd`).
+    pub map: Vec<super::map::MapEntry>,
     /// Top active semantic and procedural memories, by effective confidence.
     pub top: Vec<ContextEntry>,
     /// Pins that didn't resolve (shown so they can be fixed; never in `pinned`).
@@ -164,7 +148,8 @@ pub struct ContextBlock {
     /// Broken pins on memories hidden from the caller's group (counted, not named).
     #[serde(skip_serializing_if = "is_zero")]
     pub hidden_broken_pins: usize,
-    /// Estimated tokens of `pinned` and `top` (serialized bytes / 4, per entry).
+    /// Estimated tokens of `map`, `pinned` and `top` (serialized bytes / 4); empty
+    /// containers are not charged.
     pub token_estimate: usize,
     /// Entries left out because the budget was reached.
     pub omitted: usize,
@@ -219,7 +204,8 @@ struct Budget {
 
 impl Budget {
     fn fits(&mut self, e: &ContextEntry) -> bool {
-        let t = super::search::estimate_tokens(e);
+        // One token more than the entry's own JSON covers its array separator.
+        let t = super::search::estimate_tokens(e) + 1;
         if self.used + t > self.budget {
             self.omitted += 1;
             false
@@ -241,6 +227,33 @@ pub fn context_at(
     half_lives: super::decay::HalfLives,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ContextBlock> {
+    let vis = super::visibility::Visibility::wall(group);
+    context_at_vis(conn, &vis, budget, preview, half_lives, now)
+}
+
+/// [`context_at`] under an explicit policy.
+pub fn context_at_vis(
+    conn: &Connection,
+    vis: &super::visibility::Visibility,
+    budget: usize,
+    preview: Option<usize>,
+    half_lives: super::decay::HalfLives,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ContextBlock> {
+    context_at_pref(conn, vis, budget, preview, half_lives, now, &HashSet::new())
+}
+
+/// [`context_at_vis`] with `prefer` (memories linked to the map's anchors) ranked first.
+pub fn context_at_pref(
+    conn: &Connection,
+    vis: &super::visibility::Visibility,
+    budget: usize,
+    preview: Option<usize>,
+    half_lives: super::decay::HalfLives,
+    now: chrono::DateTime<chrono::Utc>,
+    prefer: &HashSet<String>,
+) -> Result<ContextBlock> {
+    let group = vis.group.as_str();
     let clock = super::decay::DecayClock::load(conn, half_lives, now);
     let entry = |r: Row, pinned_as: Option<String>| ContextEntry {
         effective_confidence: clock
@@ -272,7 +285,7 @@ pub fn context_at(
             // visible to the group. Others are counted.
             let visible = match row(conn, &p.memory_id)? {
                 None => true,
-                Some(r) => visible_to_group(&r.scope, r.source_group.as_deref(), group),
+                Some(r) => vis.sees(&r.scope, r.source_group.as_deref()),
             };
             if visible {
                 broken_pins.push(p);
@@ -283,8 +296,7 @@ pub fn context_at(
         };
         let Some(r) = row(conn, id)? else { continue };
         // A pin never shows another group's group-scoped memory.
-        if !visible_to_group(&r.scope, r.source_group.as_deref(), group) || !seen.insert(id.clone())
-        {
+        if !vis.sees(&r.scope, r.source_group.as_deref()) || !seen.insert(id.clone()) {
             continue;
         }
         let pinned_as = (p.memory_id != *id).then(|| p.memory_id.clone());
@@ -298,17 +310,21 @@ pub fn context_at(
         "SELECT id, type, content, confidence, last_accessed, created_at, scope, source_group \
          FROM memories m \
          WHERE m.superseded_by IS NULL AND m.type IN ('semantic', 'procedural') \
-           AND ?1 IS NOT NULL AND {VISIBLE_TO_GROUP_SQL}"
+           AND ?1 IS NOT NULL AND ?2 IS NOT NULL AND {}",
+        vis.sql("m")
     );
     let candidates: Vec<Row> = conn
         .prepare(&sql)?
         .query_map(params![1, group], row_from)?
         .collect::<Result<_, _>>()?;
-    let mut ranked: Vec<(bool, ContextEntry)> = candidates
+    let mut ranked: Vec<((bool, bool), ContextEntry)> = candidates
         .into_iter()
         .filter(|r| !seen.contains(&r.id))
         .map(|mut r| {
-            let own = r.source_group.as_deref() == Some(group);
+            let own = (
+                prefer.contains(&r.id),
+                r.source_group.as_deref() == Some(group),
+            );
             if let Some(n) = preview {
                 r.content = super::search::truncate_preview(&one_line(&r.content), n);
             }
@@ -352,6 +368,7 @@ pub fn context_at(
     }
     Ok(ContextBlock {
         pinned,
+        map: Vec::new(),
         top,
         broken_pins,
         hidden_broken_pins,

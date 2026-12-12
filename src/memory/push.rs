@@ -67,7 +67,7 @@ fn identifier_like(w: &str) -> bool {
 }
 
 /// Push settings (`[push]` in config).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PushConfig {
     /// Memories pushed per prompt, at most.
     pub max_results: usize,
@@ -97,6 +97,16 @@ pub struct PushConfig {
     pub hub_weight: f64,
     /// Sentence segments embedded per prompt, at most.
     pub max_segments: usize,
+    /// `storage.group_visibility`, applied with the hook's group.
+    pub group_visibility: super::visibility::Mode,
+    /// `storage.isolated_groups`.
+    pub isolated_groups: Vec<String>,
+}
+
+impl PushConfig {
+    fn visibility(&self, group: &str) -> super::visibility::Visibility {
+        super::visibility::Visibility::new(group, self.group_visibility, &self.isolated_groups)
+    }
 }
 
 impl Default for PushConfig {
@@ -112,6 +122,8 @@ impl Default for PushConfig {
             hub_penalty: 0.01,
             hub_weight: 1.0,
             max_segments: 8,
+            group_visibility: super::visibility::Mode::Wall,
+            isolated_groups: Vec::new(),
         }
     }
 }
@@ -536,6 +548,8 @@ pub fn candidates(
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: Some(cfg.visibility(group)),
+        about: None,
     };
     let mut picked: Vec<(f64, super::search::SearchResult)> = Vec::new();
     if prepared.embeddings.is_empty() {
@@ -756,53 +770,88 @@ fn lexical_candidates(
     Ok(())
 }
 
-/// The session-start block: pinned and top memories (the working-set context). Pushed
-/// IDs are not yet recorded; see [`record`].
+/// The map shown at session start: its entries, the share of the budget it may take,
+/// and the memories linked to its anchors (ranked first in top).
+#[derive(Debug, Clone, Default)]
+pub struct SessionMap {
+    pub entries: Vec<super::map::MapEntry>,
+    pub share: f64,
+    pub linked: std::collections::HashSet<String>,
+}
+
+/// The session-start block: the map, then pinned and top memories (the working-set
+/// context). Pushed IDs are not yet recorded; see [`record`]. Map entities never are.
 ///
-/// Memories already pushed in `session` are left out before rendering. Pinned memories
-/// are shown in full (the user chose them as the working set); the top facts and
-/// procedures are pointers, like a prompt push.
+/// Every emitted byte counts against `session_budget`: headers, lines and notices.
+/// Pinned memories are shown in full; top facts and procedures are pointers.
 pub fn session_push(
     conn: &Connection,
     group: &str,
     session: &str,
     half_lives: super::decay::HalfLives,
     cfg: &PushConfig,
+    map: Option<&SessionMap>,
 ) -> Result<Push> {
+    use super::map::{fit_text, render, text_tokens};
+    let budget = cfg.session_budget;
+    let map_text = match map {
+        Some(m) if !m.entries.is_empty() => {
+            let cap = ((budget as f64) * m.share).floor() as usize;
+            render(&fit_text(&m.entries, cap))
+        }
+        _ => String::new(),
+    };
+    let rest = budget.saturating_sub(text_tokens(&map_text));
+    let empty = std::collections::HashSet::new();
+    let prefer = map.map_or(&empty, |m| &m.linked);
     let seen = seen(conn, session)?;
-    let block = super::context::context_at(
+    // Candidates come unbudgeted: a JSON budget would cut entries whose text fits.
+    let block = super::context::context_at_pref(
         conn,
-        group,
-        cfg.session_budget,
+        &cfg.visibility(group),
+        usize::MAX / 4,
         Some(PREVIEW_CHARS),
         half_lives,
         crate::clock::now(),
+        prefer,
     )?;
-    let mut push = Push::default();
-    let pinned: Vec<_> = block
-        .pinned
-        .iter()
-        .filter(|e| !seen.contains(&e.id))
-        .collect();
-    let top: Vec<_> = block.top.iter().filter(|e| !seen.contains(&e.id)).collect();
-    if !pinned.is_empty() {
-        push.context.push_str("## Loci memory: pinned\n");
-        for e in &pinned {
-            let content = e.content.split_whitespace().collect::<Vec<_>>().join(" ");
-            push.context
-                .push_str(&format!("- [{}] {content} ({})\n", e.memory_type, e.id));
+    const PINNED: &str = "## Loci memory: pinned\n";
+    const TOP: &str =
+        "## Loci memory: top facts and procedures (previews; hydrate with recall_memory ids)\n";
+    // Greedy over the rendered text, header included with a section's first line; an
+    // entry that doesn't fit is skipped and a smaller later one may still fit.
+    let mut text = String::new();
+    let mut pinned = Vec::new();
+    let mut top = Vec::new();
+    for e in block.pinned.iter().filter(|e| !seen.contains(&e.id)) {
+        let content = e.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = format!("- [{}] {content} ({})\n", e.memory_type, e.id);
+        let add = if pinned.is_empty() {
+            format!("{PINNED}{line}")
+        } else {
+            line
+        };
+        if (text.len() + add.len()).div_ceil(4) <= rest {
+            text.push_str(&add);
+            pinned.push(e);
         }
     }
-    if !top.is_empty() {
-        push.context.push_str(
-            "## Loci memory: top facts and procedures (previews; hydrate with recall_memory ids)\n",
-        );
-        // Already cut to previews by context_at, so budgeted at the size shown.
-        for e in &top {
-            push.context
-                .push_str(&format!("- [{}] {} ({})\n", e.memory_type, e.content, e.id));
+    for e in block.top.iter().filter(|e| !seen.contains(&e.id)) {
+        let line = format!("- [{}] {} ({})\n", e.memory_type, e.content, e.id);
+        let add = if top.is_empty() {
+            format!("{TOP}{line}")
+        } else {
+            line
+        };
+        if (text.len() + add.len()).div_ceil(4) <= rest {
+            text.push_str(&add);
+            top.push(e);
         }
     }
+    let mut push = Push {
+        context: format!("{map_text}{text}"),
+        ..Push::default()
+    };
     push.ids = pinned.iter().chain(&top).map(|e| e.id.clone()).collect();
     Ok(push)
 }

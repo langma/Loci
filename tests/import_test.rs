@@ -228,13 +228,15 @@ fn import_skips_locally_hard_deleted_ids() {
 }
 
 #[test]
-fn relation_with_missing_endpoint_is_skipped_not_fatal() {
+fn relation_with_missing_endpoint_is_deferred_not_fatal() {
     let a = populated_source();
     let mut data = collect_export(&a).unwrap();
     data.relations[0].object_id = "0190ffff-0000-7000-8000-00000000dead".into();
     let mut b = test_db();
     let mut emb = FakeEmbedder { calls: 0 };
     let s = import_data(&mut b, &data, &mut |t| emb.embed(t)).unwrap();
-    assert_eq!(s.relations_skipped, 1);
+    assert_eq!(s.relations_deferred, 1);
+    assert_eq!(s.relations_skipped, 0);
     assert_eq!(count(&b, "entity_relations"), 0);
+    assert_eq!(count(&b, "deferred_ops"), 1);
 }

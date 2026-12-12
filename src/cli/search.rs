@@ -39,6 +39,8 @@ pub async fn search(
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: Some(config.visibility(&config.storage.default_group)),
+        about: None,
     };
 
     let mut search_config = config.search_config(

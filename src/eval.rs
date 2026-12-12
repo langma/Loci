@@ -44,6 +44,12 @@ pub struct Fixture {
     /// built-in default; `loci eval --min-similarity` overrides it, for calibration.
     #[serde(default)]
     pub min_similarity: Option<f64>,
+    /// `storage.group_visibility` for every query (`wall` by default).
+    #[serde(default)]
+    pub group_visibility: Option<String>,
+    /// `storage.isolated_groups`.
+    #[serde(default)]
+    pub isolated_groups: Vec<String>,
     /// Steps, applied in order.
     pub steps: Vec<Step>,
 }
@@ -78,6 +84,39 @@ pub enum Step {
         /// Key of the memory this one replaces.
         #[serde(default)]
         supersedes: Option<String>,
+        /// Metadata, e.g. an entity's `name` and `kind`.
+        #[serde(default)]
+        metadata: Option<serde_json::Value>,
+        /// Keys of entities this memory is about.
+        #[serde(default)]
+        about: Vec<String>,
+    },
+    /// Store a relation between two stored keys (`about` or structural).
+    Relate {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        subject: String,
+        predicate: String,
+        object: String,
+    },
+    /// Run `loci map seed` on inline snapshots. Each seeded entity's catalog key
+    /// (`<source>:<key>`) becomes a fixture key for its head.
+    Seed {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        snapshots: Vec<serde_json::Value>,
+    },
+    /// Resolve anchors for a directory under the scratch root, with `[map.anchors]`
+    /// prefixes relative to it, and compare with the expected keys in order.
+    Anchors {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        dir: String,
+        anchors: std::collections::BTreeMap<String, Vec<String>>,
+        expect: Vec<String>,
     },
     /// Forget a memory.
     Forget {
@@ -107,6 +146,9 @@ pub enum Step {
         include_superseded: bool,
         #[serde(default)]
         min_confidence: Option<f64>,
+        /// Keys of entities to pull from (`recall_memory(about=...)`).
+        #[serde(default)]
+        about: Vec<String>,
         /// Keys expected in the top `k`, in no particular order.
         #[serde(default)]
         expect: Vec<Expect>,
@@ -148,8 +190,20 @@ pub struct Report {
     /// same memory as `into`.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub dedup_hits: Vec<DedupHit>,
+    /// Anchor resolutions checked by `anchors` steps.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub anchor_checks: Vec<AnchorCheck>,
     /// Wall-clock query latency, excluding query embedding. Reported, never compared.
     pub latency_ms: Latency,
+}
+
+/// One `anchors` step: expected and resolved keys, deepest first.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnchorCheck {
+    pub dir: String,
+    pub expected: Vec<String>,
+    pub got: Vec<String>,
+    pub ok: bool,
 }
 
 /// Aggregate quality metrics. All deterministic for a given fixture and embedder.
@@ -321,6 +375,14 @@ pub fn run_fixture(
     if !(min_similarity.is_finite() && (0.0..=1.0).contains(&min_similarity)) {
         bail!("min_similarity must be in [0, 1] (got {min_similarity})");
     }
+    let mode = match fixture.group_visibility.as_deref() {
+        None => crate::memory::visibility::Mode::Wall,
+        Some(m) => crate::memory::visibility::Mode::parse(m)
+            .ok_or_else(|| anyhow::anyhow!("group_visibility must be wall or rank (got {m:?})"))?,
+    };
+    let visibility = |group: &str| {
+        crate::memory::visibility::Visibility::new(group, mode, &fixture.isolated_groups)
+    };
     let scratch = scratch_dir()?;
     let sync_dir = scratch.0.join("sync");
     let first = fixture
@@ -337,6 +399,7 @@ pub fn run_fixture(
     // names it in reports, independent of HashMap order.
     let mut key_order: Vec<(String, String)> = Vec::new();
     let mut dedup_hits = Vec::new();
+    let mut anchor_checks = Vec::new();
     let mut previous_at: Option<DateTime<Utc>> = None;
     let mut queries = Vec::new();
     let mut latencies = Vec::new();
@@ -362,27 +425,42 @@ pub fn run_fixture(
                 scope,
                 confidence,
                 supersedes,
+                metadata,
+                about,
                 ..
             } => {
                 let conn = open(&mut dbs, &scratch.0, db)?;
                 let t: MemoryType = memory_type.parse().map_err(anyhow::Error::msg)?;
+                let group_name = group.as_deref().unwrap_or("default");
+                let vis = visibility(group_name);
+                let about = about
+                    .iter()
+                    .map(|k| id_of(&keys, k))
+                    .collect::<Result<Vec<_>>>()?;
                 let scope = match scope {
                     Some(s) => s.parse::<Scope>().map_err(anyhow::Error::msg)?,
                     None => t.default_scope(),
                 };
                 let supersedes = supersedes.as_ref().map(|k| id_of(&keys, k)).transpose()?;
                 let embedding = embed(content)?;
-                let r = crate::memory::store::store_memory(
-                    conn,
+                let mut new = crate::memory::store::NewMemory::new(
                     content,
                     t,
                     scope,
-                    Some(group.as_deref().unwrap_or("default")),
+                    Some(group_name),
                     confidence.unwrap_or(1.0),
-                    None,
-                    supersedes.as_deref(),
+                    metadata.as_ref(),
+                );
+                new.supersedes = supersedes.as_deref();
+                new.dedup_filter = crate::memory::store::DedupFilter::Visible(&vis);
+                new.visibility = Some(&vis);
+                let (r, _) = crate::memory::store::store_with_links(
+                    conn,
+                    &new,
                     &embedding,
-                    crate::config::RetrievalConfig::default().dedup_threshold,
+                    Some(crate::config::RetrievalConfig::default().dedup_threshold),
+                    &about,
+                    &vis,
                 )
                 .with_context(|| format!("store {key}"))?;
                 if r.deduplicated
@@ -395,6 +473,104 @@ pub fn run_fixture(
                 }
                 keys.insert(key.clone(), r.id.clone());
                 key_order.push((key.clone(), r.id));
+            }
+            Step::Relate {
+                db,
+                subject,
+                predicate,
+                object,
+                ..
+            } => {
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let spec = crate::memory::relations::RelationSpec {
+                    subject_id: id_of(&keys, subject)?,
+                    predicate: predicate.clone(),
+                    object_id: id_of(&keys, object)?,
+                };
+                crate::memory::relations::store_relations(conn, &[spec], &visibility("default"))
+                    .with_context(|| format!("relate {subject} {predicate} {object}"))?;
+            }
+            Step::Seed { db, snapshots, .. } => {
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let snaps: Vec<crate::memory::seed::Snapshot> = snapshots
+                    .iter()
+                    .map(|s| serde_json::from_value(s.clone()))
+                    .collect::<Result<_, _>>()?;
+                let embed_one = |t: &str| embedder.embed(t);
+                let today = crate::clock::now().format("%Y-%m-%d").to_string();
+                crate::memory::seed::seed(
+                    conn,
+                    &snaps,
+                    &embed_one,
+                    &fixture.isolated_groups,
+                    &today,
+                    false,
+                )?;
+                for s in &snaps {
+                    for e in &s.entities {
+                        let k = format!("{}:{}", s.source, e.key);
+                        if let Some(h) = crate::memory::entities::key_heads(conn, &k)?
+                            .into_iter()
+                            .next()
+                        {
+                            keys.insert(k.clone(), h.clone());
+                            key_order.push((k, h));
+                        }
+                    }
+                }
+            }
+            Step::Anchors {
+                db,
+                dir,
+                anchors,
+                expect,
+                ..
+            } => {
+                // Fixture paths stay inside the scratch tree.
+                for p in std::iter::once(dir).chain(anchors.keys()) {
+                    let path = Path::new(p);
+                    if path.is_absolute()
+                        || path
+                            .components()
+                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                    {
+                        bail!("anchors: {p:?} must be a relative path without . or ..");
+                    }
+                }
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let root = scratch.0.join("tree");
+                let target = root.join(dir);
+                std::fs::create_dir_all(&target)?;
+                let map: std::collections::BTreeMap<String, Vec<String>> = anchors
+                    .iter()
+                    .map(|(p, hs)| {
+                        let hs = hs
+                            .iter()
+                            .map(|h| keys.get(h).cloned().unwrap_or_else(|| h.clone()))
+                            .collect();
+                        (root.join(p).display().to_string(), hs)
+                    })
+                    .collect();
+                let cfg = crate::memory::map::AnchorConfig {
+                    anchors: &map,
+                    from_git: false,
+                };
+                let ids = crate::memory::map::anchors(conn, &cfg, &target, &visibility("default"))?;
+                let got: Vec<String> = ids
+                    .iter()
+                    .map(|id| {
+                        key_order
+                            .iter()
+                            .find(|(_, v)| v == id)
+                            .map_or_else(|| id.clone(), |(k, _)| k.clone())
+                    })
+                    .collect();
+                anchor_checks.push(AnchorCheck {
+                    dir: dir.clone(),
+                    ok: &got == expect,
+                    expected: expect.clone(),
+                    got,
+                });
             }
             Step::Forget { db, key, hard, .. } => {
                 let conn = open(&mut dbs, &scratch.0, db)?;
@@ -418,10 +594,26 @@ pub fn run_fixture(
                 memory_type,
                 include_superseded,
                 min_confidence,
+                about,
                 expect,
                 ..
             } => {
                 let conn = open(&mut dbs, &scratch.0, db)?;
+                let vis = visibility(group.as_deref().unwrap_or("default"));
+                let about_ids = if about.is_empty() {
+                    None
+                } else {
+                    let handles = about
+                        .iter()
+                        .map(|k| id_of(&keys, k))
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(crate::memory::search::linked_set(
+                        conn,
+                        &handles,
+                        &vis,
+                        *include_superseded,
+                    )?)
+                };
                 let filter = SearchFilter {
                     memory_type: memory_type
                         .as_deref()
@@ -433,6 +625,8 @@ pub fn run_fixture(
                     include_superseded: *include_superseded,
                     expand_relations: false,
                     meta: Default::default(),
+                    visibility: Some(vis),
+                    about: about_ids,
                 };
                 let config = SearchConfig {
                     max_results: fixture.k,
@@ -453,7 +647,11 @@ pub fn run_fixture(
                     .iter()
                     .map(|x| by_id.get(x.id.as_str()).unwrap_or(&"?").to_string())
                     .collect();
-                let push_cfg = crate::memory::push::PushConfig::default();
+                let push_cfg = crate::memory::push::PushConfig {
+                    group_visibility: mode,
+                    isolated_groups: fixture.isolated_groups.clone(),
+                    ..Default::default()
+                };
                 let prepared = crate::memory::push::prepare(query, Some(embedder), &push_cfg);
                 let push = crate::memory::push::prompt_push(
                     conn,
@@ -509,6 +707,7 @@ pub fn run_fixture(
         metrics: metrics(&queries),
         queries,
         dedup_hits,
+        anchor_checks,
         latency_ms: latency(&mut latencies),
     })
 }
@@ -516,6 +715,9 @@ pub fn run_fixture(
 fn step_at(s: &Step) -> &str {
     match s {
         Step::Store { at, .. }
+        | Step::Relate { at, .. }
+        | Step::Seed { at, .. }
+        | Step::Anchors { at, .. }
         | Step::Forget { at, .. }
         | Step::Sync { at, .. }
         | Step::Query { at, .. } => at,

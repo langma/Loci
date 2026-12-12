@@ -120,6 +120,8 @@ fn filter() -> SearchFilter {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     }
 }
 
@@ -288,6 +290,7 @@ async fn the_tool_accepts_track_access_and_explain_in_both_modes() {
     let before = dump(&db.lock().unwrap());
     let params =
         |ids: Option<Vec<String>>, track: Option<bool>, explain: Option<bool>| RecallMemoryParams {
+            about: None,
             query: ids.is_none().then(|| "zebra".to_string()),
             ids,
             r#type: Some("semantic".into()),
@@ -461,6 +464,8 @@ fn scope_filter_and_expanded_neighbours_are_explained_and_explain_changes_no_out
         memory_type: Some(MemoryType::Entity),
         expand_relations: true,
         meta: Default::default(),
+        visibility: None,
+        about: None,
         min_confidence: 0.0,
         ..filter()
     };

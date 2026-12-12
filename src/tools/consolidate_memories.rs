@@ -43,12 +43,14 @@ impl ConsolidateMemoriesParams {
         &'a self,
         memory_type: crate::memory::types::MemoryType,
         group: &'a str,
+        visibility: Option<&'a crate::memory::visibility::Visibility>,
     ) -> crate::memory::consolidate::ConsolidateRequest<'a> {
         crate::memory::consolidate::ConsolidateRequest {
             source_ids: &self.source_ids,
             content: &self.content,
             memory_type,
             group,
+            visibility,
             confidence: self.confidence.unwrap_or(1.0),
             metadata: self.metadata.as_ref(),
             supersede_sources: self.supersede_sources.unwrap_or(false),

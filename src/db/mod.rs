@@ -49,6 +49,8 @@ pub fn open_database(path: impl AsRef<Path>) -> Result<Connection> {
         )
     })?;
 
+    migrations::check_not_newer(&conn)?;
+
     // Enable WAL mode for better concurrent read performance
     conn.pragma_update(None, "journal_mode", "WAL")?;
     // Enable foreign keys

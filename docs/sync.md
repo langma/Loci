@@ -88,8 +88,8 @@ never runs similarity dedup.
 | `memory.supersede` | Sets `superseded_by` if unset. Old memory missing: deferred. Already forgotten or hard-deleted: ignored. Already superseded by a *different* memory: fork (below). |
 | `memory.forget` soft | Tombstone; sets `superseded_by = 'forgotten'` if the memory exists. |
 | `memory.forget` hard | Tombstone; removes the memory, its FTS and vector rows and its relations, and scrubs content from the local op log. |
-| `relation.put` | Idempotent on the ID and on `(subject, predicate, object)`. Missing endpoint: deferred and retried on later syncs. Endpoint hard-deleted: dropped. |
-| `relation.delete` | Removes the relation; a later `relation.put` of the same ID is ignored. |
+| `relation.put` | Idempotent on the ID; structural edges also on `(subject, predicate, object)`, `about` rows on the ID only. Structural predicates need two entities; `about` needs any memory as subject and an entity as object. Endpoints may be superseded or forgotten; nothing is forwarded or canonicalized. Missing endpoint: deferred and retried on later syncs. Endpoint hard-deleted: dropped. |
+| `relation.delete` | Records `rel:<id>` and removes that raw ID only, even if it never arrived; a later `relation.put` of the same ID is ignored. |
 
 ## Conflicts
 
@@ -190,3 +190,11 @@ Caller metadata conventions (`source`, `event_at`, `tags`, `aliases`) and `deriv
 The browsing and filter structures of schema v6 (`memories.created_utc`, `memories.event_utc` and the `memory_terms` alias/tag index) are local and derived from replicated columns. They never enter ops, exports or sync files; every machine computes its own.
 
 Pins (`loci pin`, schema v7) are local to each machine and never replicated.
+
+## `about` links (0.10)
+
+`about` links use the existing `relation.put` and `relation.delete` ops; the op format stays `v: 1`. An `about` link's ID is deterministic (a UUIDv8 of subject and object), so two machines that link the same pair produce one row. Deleting an `about` pair locally tombstones the canonical ID even if no row exists, plus every raw row of the pair, and emits one `relation.delete` each; the receiver applies them raw. Whether a pair counts is decided when reading: a pair is rejected if any of its raw IDs, or the canonical ID of any version of the entity, is tombstoned. That is why rejection converges whatever order the ops arrive in.
+
+Schema v9 adds indexes only; the op log, cursors, applied and deferred ops and the sync files are kept as they are. Mixed versions are not supported: stop every Loci process on every machine, upgrade all of them, then start and sync. A 0.9.0 process that applies an `about` op records it as an invalid relation and never retries it.
+
+An imported relation whose endpoint is missing is published once and kept in `deferred_ops` under the same envelope, in one transaction; importing it again reuses the envelope. The end of every import and every sync apply it, without emitting it again, once its endpoints are present.

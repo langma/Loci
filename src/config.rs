@@ -9,6 +9,24 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+impl LociConfig {
+    /// `[push]` settings with the storage visibility policy.
+    pub fn push_config(&self) -> crate::memory::push::PushConfig {
+        let mut c = self.push.config();
+        c.group_visibility = crate::memory::visibility::Mode::parse(&self.storage.group_visibility)
+            .unwrap_or_default();
+        c.isolated_groups = self.storage.isolated_groups.clone();
+        c
+    }
+
+    /// The visibility policy for a caller in `group`.
+    pub fn visibility(&self, group: &str) -> crate::memory::visibility::Visibility {
+        let mode = crate::memory::visibility::Mode::parse(&self.storage.group_visibility)
+            .unwrap_or_default();
+        crate::memory::visibility::Visibility::new(group, mode, &self.storage.isolated_groups)
+    }
+}
+
 /// Top-level Loci configuration, deserialized from `config.toml`.
 #[derive(Debug, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -27,6 +45,37 @@ pub struct LociConfig {
     pub sync: SyncConfig,
     /// Context pushed by client hooks (`loci hook`).
     pub push: PushSettings,
+    /// Entity names for `about` suggestions.
+    pub map: MapConfig,
+}
+
+/// `[map]`: which entity names `suggested_about` may match.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct MapConfig {
+    /// Names shorter than 4 characters that may still be suggested.
+    pub link_allow: Vec<String>,
+    /// Names never suggested.
+    pub link_deny: Vec<String>,
+    /// Anchor on the working directory's repository entity and its path entries.
+    pub anchor_from_git: bool,
+    /// Most of the session budget the map may take, `[0, 1]` (default 0.4).
+    pub share: f64,
+    /// Working-directory prefixes (`~` expanded) mapped to entity handles; `[]`
+    /// suppresses every anchor at or above that depth.
+    pub anchors: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Default for MapConfig {
+    fn default() -> Self {
+        Self {
+            link_allow: Vec::new(),
+            link_deny: Vec::new(),
+            anchor_from_git: true,
+            share: 0.4,
+            anchors: Default::default(),
+        }
+    }
 }
 
 /// `[push]`: what `loci hook` injects. See [`crate::memory::push`].
@@ -86,6 +135,7 @@ impl PushSettings {
             hub_penalty: self.hub_penalty,
             hub_weight: self.hub_weight,
             max_segments: self.max_segments,
+            ..Default::default()
         }
     }
 }
@@ -131,6 +181,11 @@ pub struct StorageConfig {
     /// `LOCI_GROUP` was set: an explicit group that the working directory never overrides.
     #[serde(skip)]
     pub group_from_env: bool,
+    /// `"wall"` (default): group-scoped memories stay in their group. `"rank"`: groups
+    /// only rank, except `isolated_groups`.
+    pub group_visibility: String,
+    /// Groups that stay walled in `rank` mode, in both directions.
+    pub isolated_groups: Vec<String>,
 }
 
 /// Embedding model configuration.
@@ -230,6 +285,8 @@ impl Default for StorageConfig {
             group_paths: Default::default(),
             group_from_git: false,
             group_from_env: false,
+            group_visibility: "wall".into(),
+            isolated_groups: Vec::new(),
         }
     }
 }
@@ -321,6 +378,12 @@ impl LociConfig {
     /// Reject values that would make decay or ranking meaningless (NaN, infinity,
     /// zero or negative half-lives). The error names the key.
     pub fn validate(&self) -> Result<()> {
+        if crate::memory::visibility::Mode::parse(&self.storage.group_visibility).is_none() {
+            anyhow::bail!(
+                "invalid config: storage.group_visibility must be \"wall\" or \"rank\" (got {:?})",
+                self.storage.group_visibility
+            );
+        }
         for (key, v) in [
             (
                 "maintenance.episodic_half_life_days",
@@ -369,6 +432,7 @@ impl LociConfig {
             ("push.min_standout", self.push.min_standout),
             ("push.margin", self.push.margin),
             ("push.hub_penalty", self.push.hub_penalty),
+            ("map.share", self.map.share),
         ] {
             if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
                 anyhow::bail!("invalid config: {key} must be in [0, 1] (got {v})");
@@ -468,19 +532,14 @@ impl LociConfig {
         if self.storage.group_from_env {
             return None;
         }
-        let dir = resolve_path(dir);
-        let mapped = self
-            .storage
-            .group_paths
-            .iter()
-            .map(|(prefix, group)| (resolve_path(&expand_tilde(prefix)), group))
-            .filter(|(prefix, _)| dir.starts_with(prefix))
-            .max_by_key(|(prefix, _)| prefix.components().count())
+        let mapped = prefixes_containing(dir, &self.storage.group_paths)
+            .into_iter()
+            .max_by_key(|(depth, _)| *depth)
             .map(|(_, group)| group.clone());
         mapped.or_else(|| {
             self.storage
                 .group_from_git
-                .then(|| git_repo_name(&dir))
+                .then(|| git_repo_name(&resolve_path(dir)))
                 .flatten()
         })
     }
@@ -489,6 +548,55 @@ impl LociConfig {
     pub fn resolved_db_path(&self) -> PathBuf {
         expand_tilde(&self.storage.db_path)
     }
+}
+
+/// Every entry of `map` whose key (`~` expanded, resolved) contains `dir` by component,
+/// with the key's depth in components.
+pub fn prefixes_containing<'a, T>(
+    dir: &Path,
+    map: &'a std::collections::BTreeMap<String, T>,
+) -> Vec<(usize, &'a T)> {
+    let dir = resolve_path(dir);
+    map.iter()
+        .map(|(prefix, v)| (resolve_path(&expand_tilde(prefix)), v))
+        .filter(|(prefix, _)| dir.starts_with(prefix))
+        .map(|(prefix, v)| (prefix.components().count(), v))
+        .collect()
+}
+
+/// The git checkout containing a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    /// [`git_repo_name`]: a linked worktree names its main repository.
+    pub identity: String,
+    /// The working tree's own top level, where relative paths start.
+    pub root: PathBuf,
+}
+
+impl Repo {
+    /// `dir`'s path below the root, as components; `None` outside the root.
+    pub fn relative(&self, dir: &Path) -> Option<Vec<String>> {
+        let rel = resolve_path(dir)
+            .strip_prefix(&self.root)
+            .ok()?
+            .to_path_buf();
+        Some(
+            rel.components()
+                .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+                .collect(),
+        )
+    }
+}
+
+/// The checkout containing `dir`, if any.
+pub fn git_repo(dir: &Path) -> Option<Repo> {
+    let dir = resolve_path(dir);
+    let identity = git_repo_name(&dir)?;
+    let root = dir
+        .ancestors()
+        .find(|d| d.join(".git").exists() || is_git_dir(d))?
+        .to_path_buf();
+    Some(Repo { identity, root })
 }
 
 /// The physical path when it exists, else `.` and `..` resolved lexically, so a

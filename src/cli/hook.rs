@@ -124,19 +124,17 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
         serde_json::from_str(&raw)?
     };
     let mut conn = crate::db::open_database(config.resolved_db_path())?;
+    let cwd = match &input.cwd {
+        Some(c) => Some(std::path::PathBuf::from(c)),
+        None => std::env::current_dir().ok(),
+    };
     let group = args
         .group
         .clone()
-        .or_else(|| {
-            let cwd = match &input.cwd {
-                Some(c) => std::path::PathBuf::from(c),
-                None => std::env::current_dir().ok()?,
-            };
-            config.group_for_dir(&cwd)
-        })
+        .or_else(|| config.group_for_dir(cwd.as_deref()?))
         .unwrap_or_else(|| config.storage.default_group.clone());
     let session = input.session_key();
-    let cfg = config.push.config();
+    let cfg = config.push_config();
 
     if args.event == HookEvent::Stop {
         if input.stop_hook_active {
@@ -191,7 +189,17 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut out = Push::default();
     if with_session {
-        out = push::session_push(&tx, &group, &session, config.half_lives(), &cfg)?;
+        let map = cwd
+            .as_deref()
+            .and_then(|d| session_map(&tx, config, d, &config.visibility(&group)));
+        out = push::session_push(
+            &tx,
+            &group,
+            &session,
+            config.half_lives(),
+            &cfg,
+            map.as_ref(),
+        )?;
         push::record(&tx, &session, args.event.name(), &out.ids)?;
     }
     if prepared.is_some() {
@@ -227,6 +235,24 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
                 .to_string(),
             )
         }
+    })
+}
+
+/// The map for `cwd`, or `None` when there are no anchors. A failure drops the map
+/// only, never the rest of the block.
+pub fn session_map(
+    conn: &rusqlite::Connection,
+    config: &LociConfig,
+    cwd: &std::path::Path,
+    vis: &crate::memory::visibility::Visibility,
+) -> Option<push::SessionMap> {
+    let cfg = crate::memory::map::AnchorConfig {
+        anchors: &config.map.anchors,
+        from_git: config.map.anchor_from_git,
+    };
+    crate::memory::map::session_map(conn, &cfg, config.map.share, cwd, vis).unwrap_or_else(|e| {
+        eprintln!("loci hook: map skipped: {e:#}");
+        None
     })
 }
 

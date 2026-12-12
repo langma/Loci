@@ -9,8 +9,14 @@ pub fn inspect(config: &LociConfig, id: &str) -> Result<()> {
     let db_path = config.resolved_db_path();
     let conn = crate::db::open_database(&db_path)?;
 
-    let response =
-        crate::memory::search::inspect_memory(&conn, id, true, true, config.half_lives())?;
+    let response = crate::memory::search::inspect_with_links(
+        &conn,
+        id,
+        true,
+        true,
+        config.half_lives(),
+        &config.visibility(&config.storage.default_group),
+    )?;
 
     let m = &response.memory;
     println!("Memory: {}", m.id);

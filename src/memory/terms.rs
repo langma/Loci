@@ -74,17 +74,20 @@ pub(crate) fn search(
     conn: &Connection,
     fts_query: &str,
     limit: usize,
+    within: Option<&str>,
 ) -> Result<Vec<(String, f64)>> {
     if fts_query.is_empty() {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached(
         "SELECT m.id, t.rank FROM memory_terms t JOIN memories m ON m.rowid = t.rowid \
-         WHERE memory_terms MATCH ?1 ORDER BY t.rank, m.id LIMIT ?2",
+         WHERE memory_terms MATCH ?1 \
+           AND (?3 IS NULL OR m.id IN (SELECT value FROM json_each(?3))) \
+         ORDER BY t.rank, m.id LIMIT ?2",
     )?;
     let rows = stmt
         .query_map(
-            params![fts_query, i64::try_from(limit).unwrap_or(i64::MAX)],
+            params![fts_query, i64::try_from(limit).unwrap_or(i64::MAX), within],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
         .collect::<Result<Vec<_>, _>>()?;

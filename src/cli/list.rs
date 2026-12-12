@@ -11,6 +11,9 @@ pub struct ListArgs {
     /// Your group (default: `[storage] default_group`)
     #[arg(long)]
     pub group: Option<String>,
+    /// Only memories linked to this entity (ID, name or alias); repeatable
+    #[arg(long)]
+    pub about: Vec<String>,
     /// episodic, semantic, procedural or entity
     #[arg(long = "type")]
     pub memory_type: Option<String>,
@@ -91,6 +94,14 @@ pub fn list(config: &LociConfig, args: &ListArgs) -> Result<()> {
             .map_err(anyhow::Error::msg)?
             .unwrap_or_default(),
         meta,
+        visibility: Some(
+            config.visibility(
+                args.group
+                    .as_deref()
+                    .unwrap_or(&config.storage.default_group),
+            ),
+        ),
+        about: (!args.about.is_empty()).then(|| args.about.clone()),
     };
     let page = list_memories(&conn, &filter, args.limit, args.cursor.as_deref())?;
     if args.json {

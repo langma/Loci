@@ -67,6 +67,7 @@ fn the_similar_memory_repair_leaves_exactly_one_active_memory() {
             content: "synthetic port 9090",
             memory_type: MemoryType::Semantic,
             group: "g",
+            visibility: None,
             confidence: 1.0,
             metadata: None,
             supersede_sources: true,
@@ -94,6 +95,8 @@ fn group_scope_keeps_project_knowledge_out_of_other_projects() {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     };
     for (content, scope) in [
         ("zorblat build flag global", Scope::Global),

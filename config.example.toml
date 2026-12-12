@@ -11,9 +11,19 @@ log_level = "info"                        # "error" | "warn" | "info" | "debug" 
 [storage]
 db_path = "~/.loci/memory.db"             # Path to SQLite database
 default_group = "default"                 # Default memory group
+group_visibility = "wall"                 # "wall": group-scoped memories stay in their group; "rank": groups only rank
+isolated_groups = []                      # Groups that stay walled in "rank" mode, in both directions
 # group_from_git = true                   # Group = the cwd's git repository name (worktrees count as their main repo)
 # [storage.group_paths]                   # cwd prefix -> group; longest match wins, beats group_from_git
 # "~/work/acme" = "acme"                  # LOCI_GROUP, when set, beats both
+
+[map]
+link_allow = []                           # Entity names under 4 characters that suggested_about may match
+link_deny = []                            # Entity names suggested_about never matches
+anchor_from_git = true                    # Anchor on the cwd's repository entity and its path entries
+share = 0.4                               # Most of the session budget the map may take
+# [map.anchors]                           # cwd prefix -> entity handles; deepest first, at most 3; [] suppresses
+# "~/work" = ["Acme"]
 
 [embedding]
 provider = "local"                        # Only "local" (ONNX on this machine) is supported

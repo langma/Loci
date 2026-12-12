@@ -10,11 +10,12 @@ Quick reference for all Loci MCP tools, CLI commands, hooks and configuration. A
 | `recall_memory` | Search by query (hybrid or keyword) or fetch by ID; summaries first, then full content |
 | `forget_memory` | Hide a memory (soft) or delete its content (hard) |
 | `list_memories` | Browse newest first with date, type, tag and source filters (no model needed) |
-| `memory_inspect` | Everything about one memory: content, metadata, relations, audit log |
+| `memory_inspect` | Everything about one memory: content, scope, group, metadata, `about` links, relations, audit log |
 | `memory_stats` | Counts, size, timestamps and sync status |
 | `memory_context` | A bounded working set: pinned memories, then top facts and procedures |
-| `store_relation` | Link two entity memories (`works_at`, `part_of`, ...) |
-| `delete_relation` | Delete a relation by ID (replicates; stays deleted) |
+| `store_relation` | Link entities (`owns`, `part_of`, ...) or link any memory `about` an entity; batches of 100 |
+| `delete_relation` | Delete a relation by ID, or reject an `about` pair for good; batches of 100 |
+| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned |
 | `consolidate_memories` | Commit a summary the agent wrote from existing memories |
 
 ---
@@ -169,16 +170,17 @@ Returns: full content, metadata, stored and effective confidence, access history
 
 ### memory_context
 
-The working set for the start of a task: pinned memories (followed through supersessions to their current version), then the top active semantic and procedural memories by effective confidence, within a token budget. Changes nothing and needs no model. Pins are managed with `loci pin`.
+The working set for the start of a task: with `cwd`, the map (the entities the directory is about and what surrounds them, at most `map.share` of the budget), then pinned memories (followed through supersessions to their current version), then the top active semantic and procedural memories (those linked to the map's anchors first), within a token budget. Changes nothing and needs no model. Pins are managed with `loci pin`.
 
 ```json
-{ "budget": 1500 }
+{ "budget": 1500, "cwd": "/home/me/work/repo/services/api" }
 ```
 
 | Param | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
 | `group` | string | no | env/config | Your group |
 | `budget` | int | no | 2000 | Estimated tokens |
+| `cwd` | string | no | — | Your working directory, for the map |
 
 ---
 
@@ -210,9 +212,10 @@ Also `group`, `confidence` (default 1.0) and `metadata`. Sources must be active 
 
 ```json
 { "id": "<relation id from memory_inspect>" }
+{ "subject_id": "<memory id>", "object_id": "Scene Automod" }
 ```
 
-Deletes and replicates; the ID never comes back through sync or import.
+Deletes and replicates; the ID never comes back through sync or import. The pair form rejects an `about` link for good, whether or not it exists: to link that memory to that entity again, supersede the memory. `relations: [...]` takes up to 100 items of either form in one transaction.
 
 ---
 
@@ -230,7 +233,39 @@ Link two entity memories.
 
 Both IDs must reference entity-type memories. Deduplicated on the full triple.
 
-**Common predicates:** `works_at`, `manages`, `part_of`, `related_to`, `depends_on`, `created_by`, `owns`
+**Common predicates:** `owns`, `owns_service`, `part_of`, `contains_service`, `uses`, `calls`, `depends_on`
+
+**`about`** links any memory to the entity it concerns; the object can be a name or alias:
+
+```json
+{ "subject_id": "<memory id>", "predicate": "about", "object_id": "Scene Automod" }
+```
+
+Or link while storing: `store_memory` with `"about": ["Scene Automod"]`. Give entities `metadata.name` and `metadata.kind` (`org`, `product`, `repo`, `service`, `system`, `person`, `tool`, `other`); an entity stored again under the same name returns the existing one.
+
+---
+
+### Pull
+
+```json
+{ "query": "retry a stuck decision", "about": ["Scene Automod"] }
+```
+
+Ranks only memories linked to the entity. Without `query`, the linked set is ordered by effective confidence and no model is needed. `list_memories` takes `about` too. When nothing qualifies, retry without `about`.
+
+---
+
+### memory_review
+
+```json
+{}
+{ "queue": "structure" }
+{ "queue": "unlinked", "cursor": "<next_cursor>" }
+```
+
+Counts per queue, or a 16 KiB page of items with a suggested fix each. Fix with `store_memory` (`supersedes`), `store_relation` and `delete_relation`; a fixed or rejected item is gone on the next call. `loci review` prints the same.
+
+Catalog entities (`metadata.catalog`) come from `loci map seed`; agents change only their `metadata.local` (`aliases`, `paths`), by superseding with the current content.
 
 ---
 
@@ -273,6 +308,10 @@ loci export > backup.json           # Export (no embeddings)
 loci import backup.json             # Import (ID-preserving, idempotent; re-embeds)
 loci sync [DIR]                     # Replicate with other machines via a shared directory (docs/sync.md)
 loci reset                          # Delete everything (confirms)
+
+# Catalog
+loci map seed ros.json workspace.json --dry-run   # Preview a seed from source snapshots (JSON report)
+loci map seed ros.json workspace.json             # Write it, one transaction
 
 # Maintenance
 loci compact                        # Compact + promote (decay is computed at read time)
@@ -329,6 +368,8 @@ log_level = "info"
 db_path = "~/.loci/memory.db"
 default_group = "default"      # Your project; LOCI_GROUP overrides it
 group_from_git = false         # Group = the cwd's git repository name (worktrees count as their main repo)
+group_visibility = "wall"      # "rank": groups only rank, except isolated_groups
+isolated_groups = []           # Walled in "rank" mode, both directions
 # [storage.group_paths]        # cwd prefix -> group; longest match wins, beats group_from_git
 # "~/work/acme" = "acme"
 

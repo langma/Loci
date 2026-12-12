@@ -282,6 +282,7 @@ async fn the_store_tool_reports_similar_memories() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     let first: serde_json::Value = serde_json::from_str(
         &tools

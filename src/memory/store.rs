@@ -9,6 +9,7 @@ use rusqlite::{Connection, Transaction, params};
 use serde::Serialize;
 
 use crate::memory::types::{MemoryType, Scope};
+use crate::memory::visibility::Visibility;
 
 /// Result returned from a store operation.
 #[derive(Debug, Serialize)]
@@ -32,6 +33,10 @@ pub struct StoreMemoryResult {
     /// the 20 nearest vectors are considered. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub similar: Vec<SimilarMemory>,
+    /// Structural edges moved to the new head when a catalog row was replaced. Local
+    /// only; never serialized.
+    #[serde(skip)]
+    pub carried: usize,
 }
 
 /// A near-duplicate reported by [`StoreMemoryResult::similar`].
@@ -78,6 +83,38 @@ pub struct NewMemory<'a> {
     /// Report near-duplicates with cosine in `[similar_threshold, dedup_threshold)` in
     /// the result. `None` (import, sync, maintenance) skips the check.
     pub similar_threshold: Option<f64>,
+    /// Which neighbours similarity dedup may update.
+    pub dedup_filter: DedupFilter<'a>,
+    /// The caller's policy, for name-based entity dedup. `None`: the wall rule.
+    pub visibility: Option<&'a Visibility>,
+    /// Agents may change only `metadata.local` on a catalog row.
+    pub author: crate::memory::catalog::Author,
+}
+
+/// Which existing memories similarity dedup may update.
+#[derive(Debug, Clone, Copy)]
+pub enum DedupFilter<'a> {
+    /// Any active memory of the same type.
+    Any,
+    /// Memories the caller can see.
+    Visible(&'a Visibility),
+    /// The same source group (NULL matches NULL) and scope: promotion.
+    SameGroup {
+        group: Option<&'a str>,
+        scope: Scope,
+    },
+}
+
+impl DedupFilter<'_> {
+    fn admits(&self, n: &Neighbor) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Visible(v) => v.sees(&n.scope, n.source_group.as_deref()),
+            Self::SameGroup { group, scope } => {
+                n.source_group.as_deref() == *group && n.scope == scope.as_str()
+            }
+        }
+    }
 }
 
 impl<'a> NewMemory<'a> {
@@ -104,6 +141,9 @@ impl<'a> NewMemory<'a> {
             emit: true,
             initial_last_accessed: None,
             similar_threshold: None,
+            dedup_filter: DedupFilter::Any,
+            visibility: None,
+            author: crate::memory::catalog::Author::System,
         }
     }
 }
@@ -147,6 +187,26 @@ pub fn store_new_memory(
     Ok(result)
 }
 
+/// [`store_new_memory`] plus `about` links on the stored (or retained) memory, all in
+/// one transaction: a bad link rolls back the store and any dedup bump.
+pub fn store_with_links(
+    conn: &mut Connection,
+    new: &NewMemory<'_>,
+    embedding: &[f32],
+    dedup_threshold: Option<f64>,
+    about: &[String],
+    vis: &Visibility,
+) -> Result<(StoreMemoryResult, Vec<crate::memory::about::LinkResult>)> {
+    let tx = conn.transaction()?;
+    let result = store_new_memory_tx(&tx, new, embedding, dedup_threshold)?;
+    let mut links = Vec::with_capacity(about.len());
+    for h in about {
+        links.push(crate::memory::about::link_tx(&tx, &result.id, h, vis)?);
+    }
+    tx.commit()?;
+    Ok((result, links))
+}
+
 /// Transaction-scoped body of [`store_new_memory`].
 pub(crate) fn store_new_memory_tx(
     tx: &Transaction<'_>,
@@ -154,6 +214,37 @@ pub(crate) fn store_new_memory_tx(
     embedding: &[f32],
     dedup_threshold: Option<f64>,
 ) -> Result<StoreMemoryResult> {
+    let merged;
+    let owned;
+    let new = match new.author {
+        crate::memory::catalog::Author::Agent => {
+            match crate::memory::catalog::check_agent_write(tx, new)? {
+                Some(m) => {
+                    merged = m;
+                    owned = NewMemory {
+                        metadata: Some(&merged),
+                        ..new.clone()
+                    };
+                    &owned
+                }
+                None => new,
+            }
+        }
+        crate::memory::catalog::Author::System => new,
+    };
+    // Agents' entity metadata is checked whatever the dedup setting.
+    if new.author == crate::memory::catalog::Author::Agent && new.memory_type == MemoryType::Entity
+    {
+        crate::memory::entities::validate_entity_metadata(new.metadata)?;
+    }
+    // A local replacement of a catalog row keeps its edges and links on the new head.
+    let catalog_old = match new.supersedes {
+        Some(o) if new.emit => crate::memory::entities::key_of_row(tx, o)?.map(|_| o.to_string()),
+        _ => None,
+    };
+    if let Some(o) = &catalog_old {
+        crate::memory::catalog::check_bound(tx, o)?;
+    }
     let memory_type = new.memory_type;
 
     // 0. Explicit ID that already exists: ignore (idempotent).
@@ -171,6 +262,7 @@ pub(crate) fn store_new_memory_tx(
                 superseded: None,
                 already_exists: true,
                 similar: Vec::new(),
+                carried: 0,
             });
         }
     }
@@ -182,6 +274,52 @@ pub(crate) fn store_new_memory_tx(
         validate_supersede_target(tx, old_id)?;
     }
 
+    // 1b. Named entities deduplicate by name, not by vector (local stores only).
+    let names = if memory_type == MemoryType::Entity && dedup_threshold.is_some() {
+        crate::memory::entities::validate_entity_metadata(new.metadata)?;
+        crate::memory::entities::names_of(new.metadata)
+    } else {
+        Vec::new()
+    };
+    if !names.is_empty() {
+        let wall;
+        let vis = match new.visibility {
+            Some(v) => v,
+            None => {
+                wall = Visibility::wall(new.group.unwrap_or_default());
+                &wall
+            }
+        };
+        let hits = crate::memory::entities::find_by_names(tx, &names, vis, new.supersedes)?;
+        if new.supersedes.is_some() {
+            if let Some(other) = hits.first() {
+                bail!("name or alias collides with active entity {other}");
+            }
+        } else if hits.len() > 1 {
+            bail!(
+                "ambiguous entity name: matches {}; supersede one of them instead",
+                hits.join(", ")
+            );
+        } else if let Some(existing_id) = hits.into_iter().next() {
+            update_dedup_match(tx, &existing_id)?;
+            write_audit_log(
+                tx,
+                "update",
+                &existing_id,
+                Some(&serde_json::json!({"reason": "name deduplication"})),
+            )?;
+            return Ok(StoreMemoryResult {
+                id: existing_id,
+                memory_type: memory_type.as_str().to_string(),
+                deduplicated: true,
+                superseded: None,
+                already_exists: false,
+                similar: Vec::new(),
+                carried: 0,
+            });
+        }
+    }
+
     // 2. One KNN fetch serves both the dedup gate and the similar warnings.
     let neighbors = if dedup_threshold.is_some() || new.similar_threshold.is_some() {
         nearest_neighbors(tx, embedding)?
@@ -191,8 +329,10 @@ pub(crate) fn store_new_memory_tx(
 
     // 3. Dedup gate (skipped for explicit replacements)
     if new.supersedes.is_none()
+        && names.is_empty()
         && let Some(threshold) = dedup_threshold
-        && let Some(existing_id) = dedup_match(&neighbors, memory_type, threshold)
+        && let Some(existing_id) =
+            dedup_match(&neighbors, memory_type, threshold, &new.dedup_filter)
     {
         update_dedup_match(tx, &existing_id)?;
         write_audit_log(
@@ -208,6 +348,7 @@ pub(crate) fn store_new_memory_tx(
             superseded: None,
             already_exists: false,
             similar: Vec::new(),
+            carried: 0,
         });
     }
 
@@ -216,7 +357,9 @@ pub(crate) fn store_new_memory_tx(
         Some(lo) => similar_matches(
             &neighbors,
             memory_type,
-            new.group.unwrap_or_default(),
+            &new.visibility
+                .cloned()
+                .unwrap_or_else(|| Visibility::wall(new.group.unwrap_or_default())),
             lo,
             dedup_threshold.unwrap_or(1.0),
             new.supersedes,
@@ -270,6 +413,11 @@ pub(crate) fn store_new_memory_tx(
         }
     }
 
+    let carried = match &catalog_old {
+        Some(o) => crate::memory::catalog::carry_links(tx, o, &id)?,
+        None => 0,
+    };
+
     Ok(StoreMemoryResult {
         id,
         memory_type: memory_type.as_str().to_string(),
@@ -277,6 +425,7 @@ pub(crate) fn store_new_memory_tx(
         superseded,
         already_exists: false,
         similar,
+        carried,
     })
 }
 
@@ -299,10 +448,11 @@ pub(crate) fn find_dedup_match(
     embedding: &[f32],
     memory_type: MemoryType,
     threshold: f64,
+    filter: &DedupFilter<'_>,
 ) -> Result<Option<(String, f64)>> {
     let neighbors = nearest_neighbors(conn, embedding)?;
     Ok(
-        dedup_match(&neighbors, memory_type, threshold).and_then(|id| {
+        dedup_match(&neighbors, memory_type, threshold, filter).and_then(|id| {
             neighbors
                 .iter()
                 .find(|n| n.id == id)
@@ -342,14 +492,19 @@ pub(crate) fn l2_to_cosine(distance: f64) -> f64 {
     1.0 - distance * distance / 2.0
 }
 
-/// Dedup: the nearest active memory of the same type with cosine ≥ `threshold`
-/// (any group). Unchanged policy.
-fn dedup_match(neighbors: &[Neighbor], memory_type: MemoryType, threshold: f64) -> Option<String> {
+/// Dedup: the nearest active memory of the same type with cosine ≥ `threshold` that
+/// `filter` admits.
+fn dedup_match(
+    neighbors: &[Neighbor],
+    memory_type: MemoryType,
+    threshold: f64,
+    filter: &DedupFilter<'_>,
+) -> Option<String> {
     let max_distance = super::cosine_threshold_to_l2(threshold);
     neighbors
         .iter()
         .take_while(|n| n.distance <= max_distance)
-        .find(|n| n.active && n.memory_type == memory_type.as_str())
+        .find(|n| n.active && n.memory_type == memory_type.as_str() && filter.admits(n))
         .map(|n| n.id.clone())
 }
 
@@ -359,7 +514,7 @@ fn dedup_match(neighbors: &[Neighbor], memory_type: MemoryType, threshold: f64) 
 fn similar_matches(
     neighbors: &[Neighbor],
     memory_type: MemoryType,
-    group: &str,
+    vis: &Visibility,
     lo: f64,
     hi: f64,
     exclude: Option<&str>,
@@ -368,9 +523,7 @@ fn similar_matches(
         .iter()
         .filter(|n| n.active && n.memory_type == memory_type.as_str())
         .filter(|n| Some(n.id.as_str()) != exclude)
-        .filter(|n| {
-            crate::memory::search::visible_to_group(&n.scope, n.source_group.as_deref(), group)
-        })
+        .filter(|n| vis.sees(&n.scope, n.source_group.as_deref()))
         .map(|n| (n, l2_to_cosine(n.distance)))
         .filter(|(_, cos)| *cos >= lo && *cos < hi)
         .take(MAX_SIMILAR)

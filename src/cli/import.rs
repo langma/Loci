@@ -33,6 +33,8 @@ pub struct ImportSummary {
     pub relations_existing: u64,
     /// Relations skipped because an endpoint is missing or invalid.
     pub relations_skipped: u64,
+    /// Relations whose endpoints are not here yet: published once, retried on sync.
+    pub relations_deferred: u64,
 }
 
 /// Apply an export to `conn`. `embed` produces the embedding for a memory's content
@@ -122,7 +124,29 @@ pub fn import_data(
         summary.supersessions_applied += 1;
     }
 
+    // Land earlier deferred intents first, so a relation repeated in this export finds
+    // its row and is not published a second time.
+    summary.relations_created += drain_deferred_relations(conn)?;
     for rel in &data.relations {
+        let missing = [&rel.subject_id, &rel.object_id].into_iter().any(|id| {
+            conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        });
+        if missing {
+            if crate::sync::log::tombstone(conn, &crate::sync::log::relation_key(&rel.id))?
+                .is_some()
+            {
+                summary.relations_skipped += 1;
+            } else {
+                defer_relation(conn, rel)?;
+                summary.relations_deferred += 1;
+            }
+            continue;
+        }
         match store_relation_with_id(
             conn,
             &rel.id,
@@ -155,7 +179,93 @@ pub fn import_data(
         }
     }
 
+    summary.relations_created += drain_deferred_relations(conn)?;
     Ok(summary)
+}
+
+/// Publish a relation whose endpoint is missing and keep the same envelope in
+/// `deferred_ops`, atomically and once per relation ID: a repeated import reuses it.
+fn defer_relation(conn: &mut Connection, rel: &crate::memory::types::EntityRelation) -> Result<()> {
+    let tx = conn.transaction()?;
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deferred_ops \
+         WHERE json_extract(body, '$.op') = 'relation.put' \
+           AND json_extract(body, '$.relation.id') = ?1)",
+        [&rel.id],
+        |r| r.get(0),
+    )?;
+    if !pending {
+        let env = crate::sync::log::emit_envelope(
+            &tx,
+            Op::RelationPut {
+                relation: PutRelation {
+                    id: rel.id.clone(),
+                    subject_id: rel.subject_id.clone(),
+                    predicate: rel.predicate.clone(),
+                    object_id: rel.object_id.clone(),
+                    created_at: rel.created_at.clone(),
+                },
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO deferred_ops (op_id, ts, origin, body, reason, deferred_at) \
+             VALUES (?1, ?2, ?3, ?4, 'import: relation endpoint not present yet', ?2)",
+            rusqlite::params![env.op_id, env.ts, env.origin, serde_json::to_string(&env)?],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Apply this machine's deferred relations whose endpoints are now present, without
+/// emitting: their op was published when they were deferred. Returns how many landed.
+fn drain_deferred_relations(conn: &mut Connection) -> Result<u64> {
+    let me = crate::db::migrations::get_machine_id(conn)?;
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT op_id, body FROM deferred_ops \
+             WHERE origin = ?1 AND json_extract(body, '$.op') = 'relation.put' ORDER BY ts, op_id",
+        )?
+        .query_map([&me], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut landed = 0;
+    for (op_id, body) in rows {
+        let Ok(env) = serde_json::from_str::<crate::sync::ops::OpEnvelope>(&body) else {
+            continue;
+        };
+        let Op::RelationPut { relation: r } = env.op else {
+            continue;
+        };
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1) \
+               AND EXISTS(SELECT 1 FROM memories WHERE id = ?2)",
+            rusqlite::params![r.subject_id, r.object_id],
+            |row| row.get(0),
+        )?;
+        if !present {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        match store_relation_with_id(
+            &tx,
+            &r.id,
+            &r.subject_id,
+            &r.predicate,
+            &r.object_id,
+            &r.created_at,
+        ) {
+            Ok(RelationInsert::Inserted) => landed += 1,
+            Ok(_) => {}
+            // A storage failure keeps the intent for a retry; only bad data is dropped.
+            Err(e) if e.downcast_ref::<rusqlite::Error>().is_some() => return Err(e),
+            Err(e) => {
+                tracing::warn!(relation = %r.id, error = %e, "deferred relation invalid; dropped")
+            }
+        }
+        tx.execute("DELETE FROM deferred_ops WHERE op_id = ?1", [&op_id])?;
+        tx.commit()?;
+    }
+    Ok(landed)
 }
 
 /// Import memories from a JSON file.
@@ -204,6 +314,12 @@ pub async fn import(config: &LociConfig, file: &Path) -> Result<()> {
         println!(
             "  Relations already present: {}",
             summary.relations_existing
+        );
+    }
+    if summary.relations_deferred > 0 {
+        println!(
+            "  Relations deferred (endpoint not present yet; retried on sync): {}",
+            summary.relations_deferred
         );
     }
     if summary.relations_skipped > 0 {

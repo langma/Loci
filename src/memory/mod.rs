@@ -4,21 +4,31 @@
 //! entity graph ([`relations`]), deletion ([`forget`]), statistics ([`stats`]),
 //! and lifecycle management ([`maintenance`]). Type definitions live in [`types`].
 
+pub mod about;
+pub mod catalog;
 pub mod consolidate;
 pub mod context;
 pub mod decay;
+pub mod entities;
 pub mod filters;
 pub mod forget;
 pub mod list;
 pub mod maintenance;
+pub mod map;
 pub mod metadata;
 pub mod push;
 pub mod relations;
+pub mod review;
 pub mod search;
+pub mod seed;
 pub mod stats;
 pub mod store;
 pub mod terms;
 pub mod types;
+pub mod visibility;
+
+/// `superseded_by` value of a soft-forgotten memory.
+pub const FORGOTTEN_MARKER: &str = "forgotten";
 
 /// Convert an f32 embedding slice to raw bytes for sqlite-vec.
 pub fn embedding_to_bytes(embedding: &[f32]) -> &[u8] {

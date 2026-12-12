@@ -14,6 +14,67 @@ pub struct StoreRelationResult {
     pub id: String,
     /// `true` if this exact (subject, predicate, object) triple already existed.
     pub deduplicated: bool,
+    /// For `about`: the current entity the link points at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+}
+
+/// One relation to write: an `about` link (any subject, the object a handle) or a
+/// structural edge between entities.
+#[derive(Debug, Clone)]
+pub struct RelationSpec {
+    pub subject_id: String,
+    pub predicate: String,
+    pub object_id: String,
+}
+
+/// Most relations one batch call takes.
+pub const MAX_BATCH: usize = 100;
+
+/// Write relations in one transaction, all or nothing. Errors name the item index.
+pub fn store_relations(
+    conn: &mut Connection,
+    items: &[RelationSpec],
+    vis: &crate::memory::visibility::Visibility,
+) -> Result<Vec<StoreRelationResult>> {
+    if items.is_empty() || items.len() > MAX_BATCH {
+        bail!("relations must hold 1 to {MAX_BATCH} items");
+    }
+    let tx = conn.transaction()?;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let r = store_relation_tx(&tx, item, vis)
+            .map_err(|e| anyhow::anyhow!("relations[{i}]: {e}"))?;
+        out.push(r);
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+/// One relation inside the caller's transaction.
+pub fn store_relation_tx(
+    tx: &Connection,
+    item: &RelationSpec,
+    vis: &crate::memory::visibility::Visibility,
+) -> Result<StoreRelationResult> {
+    for (field, v) in [
+        ("subject_id", &item.subject_id),
+        ("predicate", &item.predicate),
+        ("object_id", &item.object_id),
+    ] {
+        if v.is_empty() {
+            bail!("{field} must not be empty");
+        }
+    }
+    if item.predicate == crate::memory::about::ABOUT {
+        let l = crate::memory::about::link_tx(tx, &item.subject_id, &item.object_id, vis)?;
+        return Ok(StoreRelationResult {
+            id: l.relation_id,
+            deduplicated: l.status == "existing",
+            entity: Some(l.entity),
+        });
+    }
+    insert_structural(tx, &item.subject_id, &item.predicate, &item.object_id)
 }
 
 /// Store a relationship between two entity memories.
@@ -27,13 +88,25 @@ pub fn store_relation(
     predicate: &str,
     object_id: &str,
 ) -> Result<StoreRelationResult> {
-    // Validate subject exists and is entity type
-    validate_entity(conn, subject_id, "subject")?;
+    if predicate == crate::memory::about::ABOUT {
+        bail!("`about` links are written through the about writer");
+    }
+    let tx = conn.unchecked_transaction()?;
+    let r = insert_structural(&tx, subject_id, predicate, object_id)?;
+    tx.commit()?;
+    Ok(r)
+}
 
-    // Validate object exists and is entity type
+/// A structural edge between two entities, deduplicated on the triple.
+pub(crate) fn insert_structural(
+    conn: &Connection,
+    subject_id: &str,
+    predicate: &str,
+    object_id: &str,
+) -> Result<StoreRelationResult> {
+    validate_entity(conn, subject_id, "subject")?;
     validate_entity(conn, object_id, "object")?;
 
-    // Dedup: check for existing (subject, predicate, object) tuple
     let existing_id: Option<String> = conn
         .query_row(
             "SELECT id FROM entity_relations \
@@ -47,21 +120,19 @@ pub fn store_relation(
         return Ok(StoreRelationResult {
             id,
             deduplicated: true,
+            entity: None,
         });
     }
 
-    // Insert new relation
     let id = crate::clock::new_id();
     let now = crate::clock::now().to_rfc3339();
-
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO entity_relations (id, subject_id, predicate, object_id, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![id, subject_id, predicate, object_id, now],
     )?;
     crate::sync::log::emit(
-        &tx,
+        conn,
         crate::sync::ops::Op::RelationPut {
             relation: crate::sync::ops::PutRelation {
                 id: id.clone(),
@@ -72,11 +143,10 @@ pub fn store_relation(
             },
         },
     )?;
-    tx.commit()?;
-
     Ok(StoreRelationResult {
         id,
         deduplicated: false,
+        entity: None,
     })
 }
 
@@ -107,12 +177,18 @@ pub fn store_relation_with_id(
     if crate::sync::log::tombstone(conn, &crate::sync::log::relation_key(id))?.is_some() {
         return Ok(RelationInsert::Deleted);
     }
-    validate_entity(conn, subject_id, "subject")?;
+    if predicate == crate::memory::about::ABOUT {
+        validate_exists(conn, subject_id, "subject")?;
+    } else {
+        validate_entity(conn, subject_id, "subject")?;
+    }
     validate_entity(conn, object_id, "object")?;
 
+    // `about` rows are raw claims kept by ID, so every delivery order keeps the same
+    // set; structural edges keep the triple dedup.
     let exists: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM entity_relations WHERE id = ?1 \
-         OR (subject_id = ?2 AND predicate = ?3 AND object_id = ?4)",
+         OR (?3 <> 'about' AND subject_id = ?2 AND predicate = ?3 AND object_id = ?4)",
         params![id, subject_id, predicate, object_id],
         |row| row.get(0),
     )?;
@@ -128,19 +204,111 @@ pub fn store_relation_with_id(
     Ok(RelationInsert::Inserted)
 }
 
-/// Delete a relation by ID: in one transaction, remove the row, write the same
+/// Delete a relation by ID under the wall rule (structural edges; `about` rows prefer
+/// [`delete_relations`] with the caller's policy). In one transaction, remove the row, write the same
 /// `rel:<id>` tombstone that remote apply writes, and emit `relation.delete`. Errors if
 /// no relation has this ID. Deleting one ID never touches another relation with the
 /// same triple (two machines that each created it hold two IDs).
 pub fn delete_relation(conn: &mut Connection, id: &str) -> Result<()> {
     let tx = conn.transaction()?;
+    delete_relation_tx(
+        &tx,
+        &DeleteTarget::Id(id.to_string()),
+        &crate::memory::visibility::Visibility::wall(""),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// What `delete_relation` removes.
+#[derive(Debug, Clone)]
+pub enum DeleteTarget {
+    /// A relation ID. An `about` row is deleted as its whole pair.
+    Id(String),
+    /// An `about` pair, whether or not a link exists.
+    Pair {
+        subject_id: String,
+        object_id: String,
+    },
+}
+
+/// Outcome of one deletion.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteResult {
+    /// Relation IDs tombstoned.
+    pub deleted: Vec<String>,
+    /// For an `about` pair: the entity the rejection is recorded against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_about: Option<String>,
+}
+
+/// Delete several targets in one transaction, all or nothing.
+pub fn delete_relations(
+    conn: &mut Connection,
+    targets: &[DeleteTarget],
+    vis: &crate::memory::visibility::Visibility,
+) -> Result<Vec<DeleteResult>> {
+    if targets.is_empty() || targets.len() > MAX_BATCH {
+        bail!("relations must hold 1 to {MAX_BATCH} items");
+    }
+    let tx = conn.transaction()?;
+    let mut out = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
+        out.push(
+            delete_relation_tx(&tx, t, vis).map_err(|e| anyhow::anyhow!("relations[{i}]: {e}"))?,
+        );
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+/// One deletion inside the caller's transaction.
+pub fn delete_relation_tx(
+    tx: &Connection,
+    target: &DeleteTarget,
+    vis: &crate::memory::visibility::Visibility,
+) -> Result<DeleteResult> {
+    let (subject, object) = match target {
+        DeleteTarget::Pair {
+            subject_id,
+            object_id,
+        } => (subject_id.clone(), object_id.clone()),
+        DeleteTarget::Id(id) => {
+            let row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT subject_id, predicate, object_id FROM entity_relations WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match row {
+                Some((s, p, o)) if p == crate::memory::about::ABOUT => (s, o),
+                Some(_) => {
+                    delete_structural_tx(tx, id)?;
+                    return Ok(DeleteResult {
+                        deleted: vec![id.clone()],
+                        rejected_about: None,
+                    });
+                }
+                None => bail!("relation not found: {id}"),
+            }
+        }
+    };
+    let u = crate::memory::about::unlink_pair_tx(tx, &subject, &object, vis)?;
+    Ok(DeleteResult {
+        deleted: u.tombstoned,
+        rejected_about: Some(u.entity),
+    })
+}
+
+pub(crate) fn delete_structural_tx(tx: &Connection, id: &str) -> Result<()> {
     let n = tx.execute("DELETE FROM entity_relations WHERE id = ?1", params![id])?;
     if n == 0 {
         bail!("relation not found: {id}");
     }
     let now = crate::clock::now().to_rfc3339();
     crate::sync::log::record_tombstone(
-        &tx,
+        tx,
         &crate::sync::log::relation_key(id),
         true,
         &now,
@@ -148,10 +316,22 @@ pub fn delete_relation(conn: &mut Connection, id: &str) -> Result<()> {
         None,
     )?;
     crate::sync::log::emit(
-        &tx,
+        tx,
         crate::sync::ops::Op::RelationDelete { id: id.to_string() },
     )?;
-    tx.commit()?;
+    Ok(())
+}
+
+/// Validate that a memory ID exists, of any type.
+fn validate_exists(conn: &Connection, memory_id: &str, role: &str) -> Result<()> {
+    let n: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
+        params![memory_id],
+        |row| row.get(0),
+    )?;
+    if !n {
+        bail!("{role} memory not found: {memory_id}");
+    }
     Ok(())
 }
 

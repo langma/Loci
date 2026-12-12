@@ -11,6 +11,11 @@ pub struct ListMemoriesParams {
         description = "Your group: group-scoped memories of other groups are never listed, even if nothing else matches."
     )]
     pub group: Option<String>,
+    /// Only memories linked to these entities.
+    #[schemars(
+        description = "Only memories linked with `about` to these entities (IDs, names or aliases; a union). The set is re-resolved on every page."
+    )]
+    pub about: Option<Vec<String>>,
     /// Memory type filter.
     #[schemars(description = "Filter by type: 'episodic', 'semantic', 'procedural', 'entity'")]
     pub r#type: Option<String>,

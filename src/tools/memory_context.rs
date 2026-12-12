@@ -14,4 +14,9 @@ pub struct MemoryContextParams {
         description = "Token budget for the block (serialized bytes / 4). Defaults to 2000."
     )]
     pub budget: Option<usize>,
+    /// The caller's working directory, for the map.
+    #[schemars(
+        description = "Your working directory. With it, the block starts with the map: the entities this directory is about (anchors) and what surrounds them."
+    )]
+    pub cwd: Option<String>,
 }

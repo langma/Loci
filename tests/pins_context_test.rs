@@ -458,6 +458,7 @@ async fn the_context_tool_needs_no_model() {
             .memory_context(Parameters(MemoryContextParams {
                 group: None,
                 budget: Some(500),
+                cwd: None,
             }))
             .await
             .unwrap(),

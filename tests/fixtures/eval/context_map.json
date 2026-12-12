@@ -1,0 +1,141 @@
+{
+  "name": "context_map",
+  "k": 3,
+  "group_visibility": "rank",
+  "isolated_groups": [
+    "diary"
+  ],
+  "steps": [
+    {
+      "op": "store",
+      "at": "2025-01-01T09:00:00Z",
+      "key": "org-gs",
+      "type": "entity",
+      "content": "Game Safety, the engineering org that owns in-experience moderation",
+      "metadata": {
+        "name": "Game Safety",
+        "kind": "org"
+      }
+    },
+    {
+      "op": "store",
+      "at": "2025-01-01T09:01:00Z",
+      "key": "svc-automod",
+      "type": "entity",
+      "content": "Scene automod service that decides on bundled scenes",
+      "metadata": {
+        "name": "Scene Automod",
+        "kind": "service"
+      }
+    },
+    {
+      "op": "store",
+      "at": "2025-01-01T09:02:00Z",
+      "key": "svc-filter",
+      "type": "entity",
+      "content": "Evidence filter service that screens uploaded screenshots",
+      "metadata": {
+        "name": "Evidence Filter",
+        "kind": "service"
+      }
+    },
+    {
+      "op": "relate",
+      "at": "2025-01-01T09:03:00Z",
+      "subject": "org-gs",
+      "predicate": "owns_service",
+      "object": "svc-automod"
+    },
+    {
+      "op": "relate",
+      "at": "2025-01-01T09:03:00Z",
+      "subject": "org-gs",
+      "predicate": "owns_service",
+      "object": "svc-filter"
+    },
+    {
+      "op": "store",
+      "at": "2025-01-02T09:00:00Z",
+      "key": "automod-retry",
+      "type": "procedural",
+      "content": "Retry a stuck decision by replaying the scene from the decision queue",
+      "about": [
+        "svc-automod"
+      ]
+    },
+    {
+      "op": "store",
+      "at": "2025-01-02T09:01:00Z",
+      "key": "filter-retry",
+      "type": "procedural",
+      "content": "Retry a stuck screenshot by replaying it from the upload queue",
+      "about": [
+        "svc-filter"
+      ]
+    },
+    {
+      "op": "store",
+      "at": "2025-01-02T09:02:00Z",
+      "key": "automod-threshold",
+      "type": "semantic",
+      "content": "The scene automod rejection threshold is tuned per experience genre",
+      "about": [
+        "svc-automod"
+      ]
+    },
+    {
+      "op": "store",
+      "at": "2025-01-02T09:03:00Z",
+      "key": "diary",
+      "type": "semantic",
+      "content": "Retry the gym session on Friday",
+      "group": "diary",
+      "scope": "group"
+    },
+    {
+      "op": "query",
+      "at": "2025-02-01T09:00:00Z",
+      "label": "retry, no about",
+      "query": "retry a stuck item",
+      "group": "rm3",
+      "expect": [
+        {
+          "key": "automod-retry"
+        },
+        {
+          "key": "filter-retry"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-02-01T09:00:00Z",
+      "label": "retry, about automod",
+      "query": "retry a stuck item",
+      "group": "rm3",
+      "about": [
+        "svc-automod"
+      ],
+      "expect": [
+        {
+          "key": "automod-retry"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2025-02-01T09:00:00Z",
+      "label": "about automod, no query text match",
+      "query": "genre",
+      "group": "rm3",
+      "about": [
+        "svc-automod"
+      ],
+      "expect": [
+        {
+          "key": "automod-threshold"
+        }
+      ]
+    }
+  ]
+}

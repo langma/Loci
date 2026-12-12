@@ -22,7 +22,7 @@ Loci is a cognitive memory MCP server built in Rust. It gives AI agents persiste
 MCP Client (Claude Code, etc.)
   ↕ stdio
 Loci MCP Server
-  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories, consolidate_memories, delete_relation, memory_context
+  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories, consolidate_memories, delete_relation, memory_context, memory_review
   ├── Memory Engine: write path (embed → dedup → store), read path (hybrid search → RRF → budget)
   ├── Storage: rusqlite (SQLite + FTS5 + sqlite-vec)
   └── Embeddings: ort (ONNX Runtime) + all-MiniLM-L6-v2
@@ -98,14 +98,21 @@ loci/
 │   ├── db/
 │   │   ├── mod.rs                 # DB init, sqlite-vec loading, health check
 │   │   ├── schema.rs              # SQL CREATE statements (v1 base schema)
-│   │   └── migrations.rs          # Schema versioning (v2–v8: model, sync tables, decay epoch, lookup index, pins, push log)
+│   │   └── migrations.rs          # Schema versioning (v2–v9: model, sync tables, decay epoch, lookup index, pins, push log, about and catalog-key indexes)
 │   ├── memory/
 │   │   ├── mod.rs                 # Public API, shared helpers
 │   │   ├── types.rs               # MemoryType, Memory, Scope enums/structs
 │   │   ├── store.rs               # Write path + dedup + supersession
 │   │   ├── search.rs              # Hybrid search + RRF, hydration, inspect
 │   │   ├── forget.rs              # Soft and hard forget
-│   │   ├── relations.rs           # Entity relation CRUD
+│   │   ├── relations.rs           # Entity relation CRUD, batches
+│   │   ├── about.rs               # `about` links: deterministic IDs, rejection, linked sets
+│   │   ├── entities.rs            # Entity names, kinds, handle resolution, key identity (resolve_chain, lineage)
+│   │   ├── catalog.rs             # Catalog rows: write rules, shape, edge carry on supersession
+│   │   ├── seed.rs                # `loci map seed`: catalog rows from source snapshots
+│   │   ├── map.rs                 # Anchors for a directory, the session-start map
+│   │   ├── visibility.rs          # wall / rank visibility policy
+│   │   ├── review.rs              # memory_review queues
 │   │   ├── stats.rs               # memory_stats aggregation
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
 │   │   ├── consolidate.rs         # Caller-written consolidation
@@ -139,6 +146,7 @@ loci/
 │   │   ├── consolidate_memories.rs
 │   │   ├── delete_relation.rs
 │   │   ├── memory_context.rs
+│   │   ├── memory_review.rs
 │   │   ├── instructions.md        # Server instructions sent to agents at connect (no CLAUDE.md snippet needed)
 │   │   └── filter_params.rs       # Filters shared by recall and list
 │   └── cli/
@@ -152,6 +160,8 @@ loci/
 │       ├── export.rs
 │       ├── import.rs
 │       ├── reset.rs
+│       ├── review.rs              # `loci review`
+│       ├── map.rs                 # `loci map seed`
 │       ├── maintenance.rs         # compact, cleanup
 │       ├── sync.rs
 │       ├── doctor.rs

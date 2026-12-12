@@ -54,6 +54,7 @@ async fn store_memory_happy_path() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
 
     let result = tools.store_memory(Parameters(params)).await;
@@ -75,6 +76,7 @@ async fn store_memory_empty_content_rejected() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
 
     let result = tools.store_memory(Parameters(params)).await;
@@ -93,6 +95,7 @@ async fn store_memory_invalid_type_rejected() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
 
     let result = tools.store_memory(Parameters(params)).await;
@@ -110,6 +113,7 @@ async fn store_memory_confidence_out_of_range_rejected() {
         confidence: Some(1.5),
         metadata: None,
         supersedes: None,
+        about: None,
     };
 
     let result = tools.store_memory(Parameters(params)).await;
@@ -128,6 +132,7 @@ async fn store_memory_with_metadata() {
         confidence: Some(0.9),
         metadata: Some(serde_json::json!({"attendees": ["alice", "bob"]})),
         supersedes: None,
+        about: None,
     };
 
     let result = tools.store_memory(Parameters(params)).await;
@@ -140,6 +145,7 @@ async fn store_memory_with_metadata() {
 async fn recall_memory_missing_query_and_ids_rejected() {
     let tools = test_tools();
     let params = loci::tools::recall_memory::RecallMemoryParams {
+        about: None,
         query: None,
         ids: None,
         r#type: None,
@@ -160,7 +166,11 @@ async fn recall_memory_missing_query_and_ids_rejected() {
 
     let result = tools.recall_memory(Parameters(params)).await;
     assert!(result.is_err());
-    assert!(result.unwrap_err().contains("either 'query' or 'ids'"));
+    assert!(
+        result
+            .unwrap_err()
+            .contains("either 'query', 'ids' or 'about'")
+    );
 }
 
 #[tokio::test]
@@ -176,11 +186,13 @@ async fn recall_memory_by_query() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     tools.store_memory(Parameters(store_params)).await.unwrap();
 
     // Recall it
     let recall_params = loci::tools::recall_memory::RecallMemoryParams {
+        about: None,
         query: Some("SQLite storage".into()),
         ids: None,
         r#type: None,
@@ -219,6 +231,7 @@ async fn recall_memory_by_ids() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     let stored: serde_json::Value =
         serde_json::from_str(&tools.store_memory(Parameters(store_params)).await.unwrap()).unwrap();
@@ -226,6 +239,7 @@ async fn recall_memory_by_ids() {
 
     // Recall by ID
     let recall_params = loci::tools::recall_memory::RecallMemoryParams {
+        about: None,
         query: None,
         ids: Some(vec![id.clone()]),
         r#type: None,
@@ -266,11 +280,13 @@ async fn recall_memory_summary_only() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     tools.store_memory(Parameters(store_params)).await.unwrap();
 
     // Recall with summary_only
     let recall_params = loci::tools::recall_memory::RecallMemoryParams {
+        about: None,
         query: Some("long memory".into()),
         ids: None,
         r#type: None,
@@ -335,6 +351,7 @@ async fn forget_memory_soft_delete() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     let stored: serde_json::Value =
         serde_json::from_str(&tools.store_memory(Parameters(store_params)).await.unwrap()).unwrap();
@@ -367,6 +384,7 @@ async fn forget_memory_hard_delete() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     let stored: serde_json::Value =
         serde_json::from_str(&tools.store_memory(Parameters(store_params)).await.unwrap()).unwrap();
@@ -413,6 +431,7 @@ async fn memory_stats_after_store() {
             confidence: None,
             metadata: None,
             supersedes: None,
+            about: None,
         };
         tools.store_memory(Parameters(params)).await.unwrap();
     }
@@ -440,6 +459,7 @@ async fn memory_inspect_happy_path() {
         confidence: None,
         metadata: None,
         supersedes: None,
+        about: None,
     };
     let stored: serde_json::Value =
         serde_json::from_str(&tools.store_memory(Parameters(store_params)).await.unwrap()).unwrap();
@@ -482,25 +502,28 @@ async fn store_relation_empty_fields_rejected() {
 
     // Empty subject_id
     let params = loci::tools::store_relation::StoreRelationParams {
-        subject_id: "".into(),
-        predicate: "works_at".into(),
-        object_id: "some-id".into(),
+        subject_id: Some("".into()),
+        predicate: Some("works_at".into()),
+        object_id: Some("some-id".into()),
+        ..Default::default()
     };
     assert!(tools.store_relation(Parameters(params)).await.is_err());
 
     // Empty predicate
     let params = loci::tools::store_relation::StoreRelationParams {
-        subject_id: "some-id".into(),
-        predicate: "".into(),
-        object_id: "some-id".into(),
+        subject_id: Some("some-id".into()),
+        predicate: Some("".into()),
+        object_id: Some("some-id".into()),
+        ..Default::default()
     };
     assert!(tools.store_relation(Parameters(params)).await.is_err());
 
     // Empty object_id
     let params = loci::tools::store_relation::StoreRelationParams {
-        subject_id: "some-id".into(),
-        predicate: "works_at".into(),
-        object_id: "".into(),
+        subject_id: Some("some-id".into()),
+        predicate: Some("works_at".into()),
+        object_id: Some("".into()),
+        ..Default::default()
     };
     assert!(tools.store_relation(Parameters(params)).await.is_err());
 }
@@ -520,6 +543,7 @@ async fn store_relation_between_entities() {
             confidence: None,
             metadata: None,
             supersedes: None,
+            about: None,
         };
         let stored: serde_json::Value =
             serde_json::from_str(&tools.store_memory(Parameters(params)).await.unwrap()).unwrap();
@@ -528,9 +552,10 @@ async fn store_relation_between_entities() {
 
     // Create relation
     let params = loci::tools::store_relation::StoreRelationParams {
-        subject_id: ids[0].clone(),
-        predicate: "works_at".into(),
-        object_id: ids[1].clone(),
+        subject_id: Some(ids[0].clone()),
+        predicate: Some("works_at".into()),
+        object_id: Some(ids[1].clone()),
+        ..Default::default()
     };
 
     let result = tools.store_relation(Parameters(params)).await;
@@ -556,6 +581,7 @@ async fn full_lifecycle_store_recall_inspect_forget() {
         confidence: Some(0.95),
         metadata: None,
         supersedes: None,
+        about: None,
     };
     let stored: serde_json::Value =
         serde_json::from_str(&tools.store_memory(Parameters(store_params)).await.unwrap()).unwrap();
@@ -563,6 +589,7 @@ async fn full_lifecycle_store_recall_inspect_forget() {
 
     // 2. Recall by query
     let recall_params = loci::tools::recall_memory::RecallMemoryParams {
+        about: None,
         query: Some("capital France".into()),
         ids: None,
         r#type: Some("semantic".into()),
@@ -620,6 +647,7 @@ async fn full_lifecycle_store_recall_inspect_forget() {
 
     // 5. Verify it no longer appears in search
     let recall_params = loci::tools::recall_memory::RecallMemoryParams {
+        about: None,
         query: Some("capital France".into()),
         ids: None,
         r#type: None,

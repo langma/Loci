@@ -11,6 +11,11 @@ use super::ops::{OP_VERSION, Op, OpEnvelope, PutMemory};
 /// Callers pass the same transaction as the mutation so the state change and its op
 /// commit (or roll back) together.
 pub fn emit(conn: &Connection, op: Op) -> Result<()> {
+    emit_envelope(conn, op).map(|_| ())
+}
+
+/// [`emit`], returning the envelope written.
+pub fn emit_envelope(conn: &Connection, op: Op) -> Result<OpEnvelope> {
     let origin = crate::db::migrations::get_machine_id(conn)?;
     let env = OpEnvelope {
         v: OP_VERSION,
@@ -22,7 +27,8 @@ pub fn emit(conn: &Connection, op: Op) -> Result<()> {
     if let Op::MemorySupersede { old_id, new_id } = &env.op {
         record_supersession(conn, old_id, new_id, &env.ts, &env.op_id)?;
     }
-    insert_op_log(conn, &env)
+    insert_op_log(conn, &env)?;
+    Ok(env)
 }
 
 /// Remember which op (by `ts`, `op_id`) set `old_id`'s `superseded_by`.

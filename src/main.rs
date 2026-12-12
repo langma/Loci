@@ -36,6 +36,21 @@ enum RelationAction {
     },
 }
 
+/// `loci map` subcommands.
+#[derive(Subcommand)]
+enum MapCommand {
+    /// Write catalog rows from source snapshot files, in one transaction; prints a JSON
+    /// report. Rows are matched by catalog key, then adopted by name
+    Seed {
+        /// Snapshot files, at most one per source
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+        /// Run the whole seed and roll it back
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Start the MCP server (transport from config or --transport flag)
@@ -71,6 +86,26 @@ enum Command {
     List {
         #[command(flatten)]
         args: Box<cli::list::ListArgs>,
+    },
+    /// The context map's catalog
+    Map {
+        #[command(subcommand)]
+        command: MapCommand,
+    },
+    /// Maintenance queues (structure, unlinked, mentions, orphaned); counts without a
+    /// queue. Read-only; fixes go through the MCP write tools
+    Review {
+        /// Queue to page through
+        queue: Option<String>,
+        /// next_cursor from the previous page
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Group (default: `[storage] default_group`)
+        #[arg(long)]
+        group: Option<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Print the working-set block (pins, then top facts and procedures) for a
     /// session-start hook; a read that changes nothing
@@ -292,9 +327,9 @@ async fn main() -> Result<()> {
         } => {
             let conn = loci::db::open_database(config.resolved_db_path())?;
             let group = group.unwrap_or_else(|| config.storage.default_group.clone());
-            let block = loci::memory::context::context_at(
+            let block = loci::memory::context::context_at_vis(
                 &conn,
-                &group,
+                &config.visibility(&group),
                 budget,
                 None,
                 config.half_lives(),
@@ -353,7 +388,11 @@ async fn main() -> Result<()> {
             action: RelationAction::Rm { id },
         } => {
             let mut conn = loci::db::open_database(config.resolved_db_path())?;
-            loci::memory::relations::delete_relation(&mut conn, &id)?;
+            loci::memory::relations::delete_relations(
+                &mut conn,
+                &[loci::memory::relations::DeleteTarget::Id(id.clone())],
+                &config.visibility(&config.storage.default_group),
+            )?;
             println!("Deleted relation {id}.");
         }
         Command::Stats { group } => {
@@ -394,6 +433,25 @@ async fn main() -> Result<()> {
         }
         Command::Sync { dir } => {
             cli::sync::sync(&config, dir.as_deref())?;
+        }
+        Command::Map {
+            command: MapCommand::Seed { files, dry_run },
+        } => {
+            cli::map::seed(&config, &files, dry_run)?;
+        }
+        Command::Review {
+            queue,
+            cursor,
+            group,
+            json,
+        } => {
+            cli::review::review(
+                &config,
+                queue.as_deref(),
+                cursor.as_deref(),
+                group.as_deref(),
+                json,
+            )?;
         }
         Command::Doctor { rebuild_index } => {
             if rebuild_index {

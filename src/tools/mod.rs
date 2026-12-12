@@ -11,6 +11,7 @@ pub mod forget_memory;
 pub mod list_memories;
 pub mod memory_context;
 pub mod memory_inspect;
+pub mod memory_review;
 pub mod memory_stats;
 pub mod recall_memory;
 pub mod store_memory;
@@ -31,6 +32,9 @@ use store_relation::StoreRelationParams;
 use crate::config::LociConfig;
 use crate::embedding::EmbeddingProvider;
 use crate::memory::types::{MemoryType, Scope};
+
+/// A replaced memory's scope and group, and for a catalog row its type and content.
+type Replaced = (String, Option<String>, Option<(String, String)>);
 
 /// The Loci MCP tool handler. Holds shared state (db connection, embedding provider,
 /// config) and exposes all MCP tools via the `#[tool_router]` macro.
@@ -59,18 +63,60 @@ impl LociTools {
 
     /// Store a new memory in the cognitive memory system.
     #[tool(
-        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. The new memory is already stored; if it replaces one of them, call consolidate_memories with source_ids [new ID, old ID], the current text and supersede_sources true, so one active memory remains (storing it again with `supersedes` would leave two copies). To replace a known fact, recall it first and store once with `supersedes`. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. For procedural lessons, cover what applies of: trigger, environment (tool/OS/version), failure, fix, verification, limits, source."
+        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. The new memory is already stored; if it replaces one of them, call consolidate_memories with source_ids [new ID, old ID], the current text and supersede_sources true, so one active memory remains (storing it again with `supersedes` would leave two copies). To replace a known fact, recall it first and store once with `supersedes`. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. Entities with `metadata.catalog` are written by `loci map seed`: to change one, supersede it with its current content and only `metadata.local` (`aliases`, `paths`) changed. For procedural lessons, cover what applies of: trigger, environment (tool/OS/version), failure, fix, verification, limits, source."
     )]
     pub async fn store_memory(
         &self,
         Parameters(params): Parameters<StoreMemoryParams>,
     ) -> Result<String, String> {
+        // A replacement keeps the replaced memory's scope and group unless given; a
+        // catalog row's replacement also keeps its type and content.
+        let mut params = params;
+        let replaced = match &params.supersedes {
+            Some(old) => {
+                let db = Arc::clone(&self.db);
+                let old = old.clone();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Replaced>> {
+                    let conn = db
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+                    use rusqlite::OptionalExtension;
+                    let row: Option<(String, Option<String>, String, String)> = conn
+                        .query_row(
+                            "SELECT scope, source_group, type, content FROM memories WHERE id = ?1",
+                            [&old],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    let Some((scope, group, ty, content)) = row else {
+                        return Ok(None);
+                    };
+                    let catalog =
+                        crate::memory::entities::key_of_row(&conn, &old)?.map(|_| (ty, content));
+                    Ok(Some((scope, group, catalog)))
+                })
+                .await
+                .map_err(|e| format!("db task failed: {e}"))?
+                .map_err(|e| format!("store failed: {e}"))?
+            }
+            None => None,
+        };
+        if let Some((_, _, Some((ty, content)))) = &replaced {
+            if params.r#type.is_empty() {
+                params.r#type = ty.clone();
+            }
+            if params.content.is_empty() {
+                params.content = content.clone();
+            }
+        }
+        let replaced = replaced.map(|(s, g, _)| (s, g));
+
         // 1. Validate inputs
         let memory_type: MemoryType = params.r#type.parse().map_err(|e: String| e)?;
-
-        let scope = match &params.scope {
-            Some(s) => s.parse::<Scope>().map_err(|e: String| e)?,
-            None => memory_type.default_scope(),
+        let scope = match (&params.scope, &replaced) {
+            (Some(s), _) => s.parse::<Scope>().map_err(|e: String| e)?,
+            (None, Some((s, _))) => s.parse::<Scope>().map_err(|e: String| e)?,
+            (None, None) => memory_type.default_scope(),
         };
 
         let confidence = params.confidence.unwrap_or(1.0);
@@ -85,10 +131,39 @@ impl LociTools {
             crate::memory::metadata::validate_caller_metadata(meta)?;
         }
 
-        let group = params
+        // The caller's context and the row's destination are separate: a replacement
+        // inherits the replaced memory's group (NULL included), the caller does not.
+        let caller = params
             .group
-            .as_deref()
-            .unwrap_or(&self.config.storage.default_group);
+            .clone()
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let destination: Option<String> = match (&params.group, &replaced) {
+            (Some(g), _) => Some(g.clone()),
+            (None, Some((_, inherited))) => inherited.clone(),
+            (None, None) => Some(self.config.storage.default_group.clone()),
+        };
+        let group = destination.as_deref().unwrap_or("");
+        let vis = self.config.visibility(&caller);
+        let about = params.about.clone().unwrap_or_default();
+        if params.about.as_ref().is_some_and(Vec::is_empty) {
+            return Err("about must not be empty when given".into());
+        }
+        if !about.is_empty() {
+            let db = Arc::clone(&self.db);
+            let (about, vis) = (about.clone(), vis.clone());
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let conn = db
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+                for h in &about {
+                    crate::memory::entities::resolve(&conn, h, &vis)?.require(h)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("db task failed: {e}"))?
+            .map_err(|e| format!("store failed: {e}"))?;
+        }
 
         tracing::info!(
             content_len = params.content.len(),
@@ -114,9 +189,9 @@ impl LociTools {
         let content = params.content;
         let metadata = params.metadata;
         let supersedes = params.supersedes;
-        let group_owned = group.to_string();
+        let map = self.config.map.clone();
 
-        let result = tokio::task::spawn_blocking(move || {
+        let (result, links, suggested) = tokio::task::spawn_blocking(move || {
             let mut conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
@@ -124,18 +199,38 @@ impl LociTools {
                 &content,
                 memory_type,
                 scope,
-                Some(&group_owned),
+                destination.as_deref(),
                 confidence,
                 metadata.as_ref(),
             );
             new.supersedes = supersedes.as_deref();
             new.similar_threshold = Some(similar_threshold);
-            crate::memory::store::store_new_memory(
+            new.dedup_filter = crate::memory::store::DedupFilter::Visible(&vis);
+            new.visibility = Some(&vis);
+            new.author = crate::memory::catalog::Author::Agent;
+            let (result, links) = crate::memory::store::store_with_links(
                 &mut conn,
                 &new,
                 &embedding,
                 Some(dedup_threshold),
+                &about,
+                &vis,
+            )?;
+            // Best-effort hint: the store is committed, so a failure here is not a failure.
+            let suggested = crate::memory::about::suggest(
+                &conn,
+                Some(&result.id),
+                &content,
+                metadata.as_ref(),
+                &vis,
+                &map.link_allow,
+                &map.link_deny,
             )
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "suggested_about skipped");
+                Vec::new()
+            });
+            anyhow::Ok((result, links, suggested))
         })
         .await
         .map_err(|e| format!("db task failed: {e}"))?
@@ -147,7 +242,15 @@ impl LociTools {
             "memory stored"
         );
 
-        serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
+        let mut out =
+            serde_json::to_value(&result).map_err(|e| format!("serialization failed: {e}"))?;
+        if !links.is_empty() {
+            out["about"] = serde_json::to_value(&links).unwrap_or_default();
+        }
+        if !suggested.is_empty() {
+            out["suggested_about"] = serde_json::to_value(&suggested).unwrap_or_default();
+        }
+        serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
     }
 
     /// Search and retrieve memories using natural language queries.
@@ -158,9 +261,12 @@ impl LociTools {
         &self,
         Parameters(params): Parameters<RecallMemoryParams>,
     ) -> Result<String, String> {
-        // Validate: at least one of query or ids must be provided
-        if params.query.is_none() && params.ids.is_none() {
-            return Err("either 'query' or 'ids' must be provided".into());
+        // Validate: at least one of query, ids or about must be provided
+        if params.query.is_none() && params.ids.is_none() && params.about.is_none() {
+            return Err("either 'query', 'ids' or 'about' must be provided".into());
+        }
+        if params.ids.is_some() && params.about.is_some() {
+            return Err("'about' cannot be combined with 'ids'".into());
         }
 
         let group = params
@@ -192,12 +298,12 @@ impl LociTools {
             let mut ids_config = self.config.search_config(ids.len(), usize::MAX);
             ids_config.track_access = track_access;
             ids_config.explain = explain;
-            let group_for_ids = group.clone();
+            let vis = self.config.visibility(&group);
             let response = tokio::task::spawn_blocking(move || {
                 let conn = db
                     .lock()
                     .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-                crate::memory::search::recall_by_ids(&conn, &ids, &group_for_ids, &ids_config)
+                crate::memory::search::recall_by_ids_vis(&conn, &ids, &vis, &ids_config)
             })
             .await
             .map_err(|e| format!("task failed: {e}"))?
@@ -212,8 +318,14 @@ impl LociTools {
                 .map_err(|e| format!("serialization failed: {e}"));
         }
 
-        // Query search mode
-        let query = params.query.unwrap(); // safe: validated above
+        // Query search mode (about alone has no query and needs no model)
+        let about_only = params.query.is_none();
+        let query = params.query.clone().unwrap_or_default();
+        let mode = if about_only {
+            crate::memory::search::RetrievalMode::Lexical
+        } else {
+            mode
+        };
         tracing::info!(query = %query, ?mode, "recall_memory: search");
 
         // Embed the query (hybrid only: lexical never needs the model)
@@ -252,14 +364,36 @@ impl LociTools {
 
         let min_confidence = params.min_confidence.unwrap_or(0.1);
 
+        let vis = self.config.visibility(&group);
+        let include_superseded = params.include_superseded.unwrap_or(false);
+        let about_ids = match params.about.clone() {
+            Some(handles) => {
+                let db = Arc::clone(&self.db);
+                let vis = vis.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let conn = db
+                            .lock()
+                            .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+                        crate::memory::search::linked_set(&conn, &handles, &vis, include_superseded)
+                    })
+                    .await
+                    .map_err(|e| format!("task failed: {e}"))?
+                    .map_err(|e| format!("recall failed: {e}"))?,
+                )
+            }
+            None => None,
+        };
         let filter = crate::memory::search::SearchFilter {
             memory_type,
             scope,
             group,
             min_confidence,
-            include_superseded: params.include_superseded.unwrap_or(false),
+            include_superseded,
             expand_relations: params.expand_relations.unwrap_or(false),
             meta: params.filters.to_filter()?,
+            visibility: Some(vis),
+            about: about_ids,
         };
 
         let mut search_config = self.config.search_config(max_results, token_budget);
@@ -375,8 +509,9 @@ impl LociTools {
             .group
             .clone()
             .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let vis = self.config.visibility(&group);
         // Cheap checks before embedding.
-        crate::memory::consolidate::precheck(&params.request(memory_type, &group))
+        crate::memory::consolidate::precheck(&params.request(memory_type, &group, Some(&vis)))
             .map_err(|e| e.to_string())?;
         let embedding_provider = Arc::clone(&self.embedding);
         let content = params.content.clone();
@@ -391,7 +526,7 @@ impl LociTools {
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
             crate::memory::consolidate::consolidate(
                 &mut conn,
-                &params.request(memory_type, &group),
+                &params.request(memory_type, &group, Some(&vis)),
                 &embedding,
             )
         })
@@ -403,7 +538,7 @@ impl LociTools {
 
     /// The working-set block for session start.
     #[tool(
-        description = "Get a bounded working-set block for this group: pinned memories first (pins are resolved through supersessions to the current version; broken pins are listed separately), then the top active semantic and procedural memories by effective confidence, within a token budget. A read that changes nothing and needs no embedding model. Pins are managed locally with `loci pin add|rm|ls`."
+        description = "Get a bounded working-set block for this group. With `cwd`, it starts with the map: the entities that directory is about (anchors, with IDs to pass as `about`) and what surrounds them, within `map.share` of the budget. Then pinned memories (pins are resolved through supersessions to the current version; broken pins are listed separately), then the top active semantic and procedural memories (those linked to the anchors first) by effective confidence, within a token budget. A read that changes nothing and needs no embedding model. Pins are managed locally with `loci pin add|rm|ls`."
     )]
     pub async fn memory_context(
         &self,
@@ -416,18 +551,24 @@ impl LociTools {
             .budget
             .unwrap_or(crate::memory::context::DEFAULT_CONTEXT_BUDGET);
         let half_lives = self.config.half_lives();
+        let vis = self.config.visibility(&group);
         let db = Arc::clone(&self.db);
+        let config = Arc::clone(&self.config);
+        let cwd = params.cwd;
         let block = tokio::task::spawn_blocking(move || {
             let conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::context::context_at(
+            let map = cwd.as_deref().and_then(|d| {
+                crate::cli::hook::session_map(&conn, &config, std::path::Path::new(d), &vis)
+            });
+            crate::memory::map::context_with_map(
                 &conn,
-                &group,
+                &vis,
                 budget,
-                None,
                 half_lives,
                 crate::clock::now(),
+                map.as_ref(),
             )
         })
         .await
@@ -438,28 +579,67 @@ impl LociTools {
 
     /// Delete a relation by ID.
     #[tool(
-        description = "Delete an entity relation by its ID. The deletion replicates and is permanent: the same relation ID never comes back through sync or import. Another relation with the same subject, predicate and object created independently on another machine has its own ID, is kept there, and must be deleted there. Relation IDs are shown in memory_inspect and in entity results of recall_memory."
+        description = "Delete relations. Give `id`, or `subject_id` + `object_id` for an 'about' pair, or `relations` (at most 100 items of either form, one transaction, all or nothing). Deletion replicates and is permanent. Deleting an 'about' link rejects the pair for good: it covers every version of the entity still kept, works even if no link exists, and the memory can only be linked to that entity again by superseding the memory. A structural relation created independently on another machine has its own ID and must be deleted there."
     )]
     pub async fn delete_relation(
         &self,
         Parameters(params): Parameters<delete_relation::DeleteRelationParams>,
     ) -> Result<String, String> {
-        if params.id.is_empty() {
-            return Err("id must not be empty".into());
-        }
+        let single = delete_relation::DeleteItem {
+            id: params.id.clone(),
+            subject_id: params.subject_id.clone(),
+            object_id: params.object_id.clone(),
+        };
+        let has_single =
+            single.id.is_some() || single.subject_id.is_some() || single.object_id.is_some();
+        let batch = match (&params.relations, has_single) {
+            (Some(_), true) => {
+                return Err("relations is exclusive with id, subject_id and object_id".into());
+            }
+            (Some(items), false) => items.clone(),
+            (None, _) => vec![single],
+        };
+        let targets = batch
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                it.target().map_err(|e| {
+                    if params.relations.is_some() {
+                        format!("relations[{i}]: {e}")
+                    } else {
+                        e
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let group = params
+            .group
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let vis = self.config.visibility(&group);
         let db = Arc::clone(&self.db);
-        let id = params.id.clone();
-        tokio::task::spawn_blocking(move || {
+        let results = tokio::task::spawn_blocking(move || {
             let mut conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::relations::delete_relation(&mut conn, &id)
+            crate::memory::relations::delete_relations(&mut conn, &targets, &vis)
         })
         .await
         .map_err(|e| format!("task failed: {e}"))?
         .map_err(|e| format!("delete failed: {e}"))?;
-        serde_json::to_string(&serde_json::json!({ "id": params.id, "deleted": true }))
-            .map_err(|e| format!("serialization failed: {e}"))
+        let out = if params.relations.is_some() {
+            serde_json::json!({ "results": results })
+        } else {
+            let r = &results[0];
+            let mut v = serde_json::json!({ "deleted": true, "ids": r.deleted });
+            if let Some(id) = &params.id {
+                v["id"] = serde_json::json!(id);
+            }
+            if let Some(e) = &r.rejected_about {
+                v["rejected_about"] = serde_json::json!(e);
+            }
+            v
+        };
+        serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
     }
 
     /// Browse memories deterministically, newest first, with keyset pagination.
@@ -492,6 +672,15 @@ impl LociTools {
                 .transpose()?
                 .unwrap_or_default(),
             meta: params.filters.to_filter()?,
+            visibility: Some(
+                self.config.visibility(
+                    params
+                        .group
+                        .as_deref()
+                        .unwrap_or(&self.config.storage.default_group),
+                ),
+            ),
+            about: params.about.clone(),
         };
         let limit = params
             .limit
@@ -539,7 +728,7 @@ impl LociTools {
 
     /// Inspect a specific memory by ID.
     #[tool(
-        description = "Inspect a memory by ID. Returns full content, metadata, confidence, access history, and optionally related entities and audit log."
+        description = "Inspect a memory by ID. Returns full content, scope, source_group, metadata, confidence and access history, its effective `about` links, and optionally its structural relations and audit log. For an entity, also the structural relations pointing at it and how many active memories are linked to it. Use it before superseding, to carry scope, group and metadata over faithfully."
     )]
     pub async fn memory_inspect(
         &self,
@@ -552,17 +741,19 @@ impl LociTools {
         let memory_id = params.memory_id;
 
         let half_lives = self.config.half_lives();
+        let vis = self.config.visibility(&self.config.storage.default_group);
         let db = Arc::clone(&self.db);
         let response = tokio::task::spawn_blocking(move || {
             let conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::search::inspect_memory(
+            crate::memory::search::inspect_with_links(
                 &conn,
                 &memory_id,
                 include_relations,
                 include_log,
                 half_lives,
+                &vis,
             )
         })
         .await
@@ -572,53 +763,110 @@ impl LociTools {
         serde_json::to_string(&response).map_err(|e| format!("serialization failed: {e}"))
     }
 
-    /// Store a relationship between two entity memories.
+    /// Store relationships: structural edges between entities, or `about` links.
     #[tool(
-        description = "Create a relationship between two entity memories (e.g. 'works_at', 'manages', 'part_of'). Both IDs must refer to entity-type memories. Idempotent on (subject, predicate, object)."
+        description = "Create relations. Structural predicates (e.g. 'owns', 'part_of', 'uses', 'contains_service') link two entity memories and are idempotent on (subject, predicate, object). The reserved predicate 'about' links any memory to the entity it concerns; its object may be an entity ID, name or alias, and is linked to the entity's current version. Give the single fields or `relations` (at most 100, one transaction, all or nothing)."
     )]
     pub async fn store_relation(
         &self,
         Parameters(params): Parameters<StoreRelationParams>,
     ) -> Result<String, String> {
-        if params.subject_id.is_empty() {
-            return Err("subject_id must not be empty".into());
-        }
-        if params.predicate.is_empty() {
-            return Err("predicate must not be empty".into());
-        }
-        if params.object_id.is_empty() {
-            return Err("object_id must not be empty".into());
-        }
-
-        tracing::info!(
-            subject = %params.subject_id,
-            predicate = %params.predicate,
-            object = %params.object_id,
-            "store_relation called"
-        );
-
+        let has_single =
+            params.subject_id.is_some() || params.predicate.is_some() || params.object_id.is_some();
+        let items: Vec<crate::memory::relations::RelationSpec> =
+            match (&params.relations, has_single) {
+                (Some(_), true) => {
+                    return Err(
+                        "relations is exclusive with subject_id, predicate and object_id".into(),
+                    );
+                }
+                (Some(items), false) => items
+                    .iter()
+                    .map(|r| crate::memory::relations::RelationSpec {
+                        subject_id: r.subject_id.clone(),
+                        predicate: r.predicate.clone(),
+                        object_id: r.object_id.clone(),
+                    })
+                    .collect(),
+                (None, _) => vec![crate::memory::relations::RelationSpec {
+                    subject_id: params.subject_id.clone().unwrap_or_default(),
+                    predicate: params.predicate.clone().unwrap_or_default(),
+                    object_id: params.object_id.clone().unwrap_or_default(),
+                }],
+            };
+        let batch = params.relations.is_some();
+        let group = params
+            .group
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let vis = self.config.visibility(&group);
         let db = Arc::clone(&self.db);
-        let subject_id = params.subject_id;
-        let predicate = params.predicate;
-        let object_id = params.object_id;
-
-        let result = tokio::task::spawn_blocking(move || {
-            let conn = db
+        let results = tokio::task::spawn_blocking(move || {
+            let mut conn = db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            crate::memory::relations::store_relation(&conn, &subject_id, &predicate, &object_id)
+            if batch {
+                crate::memory::relations::store_relations(&mut conn, &items, &vis)
+            } else {
+                let tx = conn.transaction()?;
+                let r = crate::memory::relations::store_relation_tx(&tx, &items[0], &vis)?;
+                tx.commit()?;
+                Ok(vec![r])
+            }
         })
         .await
         .map_err(|e| format!("task failed: {e}"))?
         .map_err(|e| format!("store_relation failed: {e}"))?;
+        let out = if batch {
+            serde_json::json!({ "results": results })
+        } else {
+            serde_json::to_value(&results[0]).map_err(|e| format!("serialization failed: {e}"))?
+        };
+        serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
+    }
 
-        tracing::info!(
-            id = %result.id,
-            deduplicated = result.deduplicated,
-            "relation stored"
-        );
-
-        serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
+    /// Maintenance queues for an agent session.
+    #[tool(
+        description = "Read-only maintenance queues. Without `queue`: counts per queue (errors, warnings, todo) and the effective visibility policy. With `queue`: one page (at most 16 KiB) of items, each with the raw ID, a 400-character preview, the fields needed to supersede faithfully (type, scope, source_group, metadata) and a suggested fix. Fix items with store_memory (supersedes), store_relation and delete_relation; a fixed or rejected item leaves the queue on the next call. Seeding is ready when `structure` has no errors."
+    )]
+    pub async fn memory_review(
+        &self,
+        Parameters(params): Parameters<memory_review::MemoryReviewParams>,
+    ) -> Result<String, String> {
+        let group = params
+            .group
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let vis = self.config.visibility(&group);
+        let cfg = crate::memory::review::ReviewConfig {
+            link_allow: self.config.map.link_allow.clone(),
+            link_deny: self.config.map.link_deny.clone(),
+            anchors: self
+                .config
+                .map
+                .anchors
+                .values()
+                .flatten()
+                .cloned()
+                .collect(),
+        };
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            Ok(match params.queue.as_deref() {
+                None => serde_json::to_string(&crate::memory::review::summary(&conn, &vis, &cfg)?)?,
+                Some(q) => serde_json::to_string(&crate::memory::review::page(
+                    &conn,
+                    q,
+                    params.cursor.as_deref(),
+                    &vis,
+                    &cfg,
+                )?)?,
+            })
+        })
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
+        .map_err(|e| format!("review failed: {e}"))
     }
 }
 

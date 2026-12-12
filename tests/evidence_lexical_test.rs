@@ -46,6 +46,8 @@ fn filter() -> SearchFilter {
         include_superseded: true,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     }
 }
 
@@ -140,6 +142,7 @@ fn store_params(metadata: Value) -> StoreMemoryParams {
         confidence: None,
         metadata: Some(metadata),
         supersedes: None,
+        about: None,
     }
 }
 
@@ -344,6 +347,7 @@ async fn an_invalid_mode_is_rejected_in_either_mode() {
     );
     for ids in [None, Some(vec!["x".to_string()])] {
         let p = loci::tools::recall_memory::RecallMemoryParams {
+            about: None,
             query: ids.is_none().then(|| "zebra".to_string()),
             ids,
             r#type: None,

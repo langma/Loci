@@ -1,0 +1,50 @@
+{
+  "name": "catalog",
+  "k": 3,
+  "group_visibility": "rank",
+  "isolated_groups": ["diary"],
+  "steps": [
+    {"op": "store", "at": "2025-02-01T09:00:00Z", "key": "old-rm3", "type": "entity",
+     "content": "RM3, in-experience moderation from screenshots and chat",
+     "metadata": {"name": "RM3", "kind": "product", "aliases": ["realtime moderation"]}},
+    {"op": "store", "at": "2025-02-01T09:01:00Z", "key": "rm3-funnel", "type": "semantic",
+     "content": "RM3 is a narrowing funnel: cheap screening sheds volume before scene evaluation",
+     "about": ["old-rm3"]},
+    {"op": "seed", "at": "2025-02-02T09:00:00Z", "snapshots": [
+      {"source": "ros", "entities": [
+        {"key": "org:3373", "name": "Enterprise", "kind": "org", "aliases": ["Roblox"], "content": "The root org"},
+        {"key": "org:3513", "name": "Game Safety", "kind": "org", "content": "The pod that owns in-experience moderation"}
+      ], "relations": [
+        {"subject": "ros:org:3513", "predicate": "part_of", "object": "ros:org:3373"},
+        {"subject": "ros:org:3513", "predicate": "owns", "object": "workspace:rm3"}
+      ]},
+      {"source": "workspace", "complete": true, "entities": [
+        {"key": "rm3", "name": "RM3", "kind": "product", "content": "The RM3 product: in-experience content safety"},
+        {"key": "ts-asset-scanning", "name": "ts-asset-scanning", "kind": "repo", "aliases": ["TAS"],
+         "content": "Control and inference planes: evidence collection, scene automod, decisions", "extra": {"tier": "core"}}
+      ], "relations": [
+        {"subject": "workspace:ts-asset-scanning", "predicate": "part_of", "object": "ros:org:3373"}
+      ]}
+    ]},
+    {"op": "store", "at": "2025-02-03T09:00:00Z", "key": "tas-deploy", "type": "procedural",
+     "content": "Deploy the scene automod service from its repo with the bedev2 pipeline after canary",
+     "about": ["workspace:ts-asset-scanning"]},
+    {"op": "store", "at": "2025-02-03T09:01:00Z", "key": "loci-note", "type": "semantic",
+     "content": "Deploy notes for an unrelated personal project pipeline"},
+    {"op": "anchors", "at": "2025-02-04T09:00:00Z", "dir": "git/roblox",
+     "anchors": {"git/roblox": ["Roblox"], "git/roblox/rm3": ["RM3"], "git/roblox/rm3-repos/ts-asset-scanning": ["TAS"]},
+     "expect": ["ros:org:3373"]},
+    {"op": "anchors", "at": "2025-02-04T09:00:00Z", "dir": "git/roblox/rm3/agent",
+     "anchors": {"git/roblox": ["Roblox"], "git/roblox/rm3": ["RM3"], "git/roblox/rm3-repos/ts-asset-scanning": ["TAS"]},
+     "expect": ["workspace:rm3", "ros:org:3373"]},
+    {"op": "anchors", "at": "2025-02-04T09:00:00Z", "dir": "git/roblox/rm3-repos/ts-asset-scanning/services",
+     "anchors": {"git/roblox": ["Roblox"], "git/roblox/rm3-repos/ts-asset-scanning": ["TAS"], "git/roblox/rm3-repos": []},
+     "expect": ["workspace:ts-asset-scanning"]},
+    {"op": "query", "at": "2025-02-05T09:00:00Z", "label": "adopted links survive", "query": "narrowing funnel screening",
+     "about": ["workspace:rm3"], "expect": [{"key": "rm3-funnel"}]},
+    {"op": "query", "at": "2025-02-05T09:00:00Z", "label": "pull by repo", "query": "deploy pipeline",
+     "about": ["workspace:ts-asset-scanning"], "expect": [{"key": "tas-deploy"}]},
+    {"op": "query", "at": "2025-02-05T09:00:00Z", "label": "pull excludes unlinked", "query": "personal project notes",
+     "about": ["workspace:ts-asset-scanning"], "expect": []}
+  ]
+}

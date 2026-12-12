@@ -62,6 +62,32 @@ pub fn doctor(config: &LociConfig) -> Result<()> {
         println!("Integrity check:   FAILED ({})", report.integrity_details);
     }
 
+    let vis = config.visibility(&config.storage.default_group);
+    let cfg = crate::memory::review::ReviewConfig {
+        link_allow: config.map.link_allow.clone(),
+        link_deny: config.map.link_deny.clone(),
+        anchors: config.map.anchors.values().flatten().cloned().collect(),
+    };
+    let review = crate::memory::review::summary(&conn, &vis, &cfg)?;
+    println!();
+    println!(
+        "Visibility:        {} (group {}{})",
+        serde_json::to_value(vis.mode)?.as_str().unwrap_or("wall"),
+        vis.group,
+        if vis.isolated.is_empty() {
+            String::new()
+        } else {
+            format!("; isolated: {}", vis.isolated.join(", "))
+        }
+    );
+    println!("Review queues (`loci review <queue>`):");
+    for (q, c) in &review.counts {
+        println!(
+            "  {q:<16} {} errors, {} warnings, {} to do",
+            c.errors, c.warnings, c.todo
+        );
+    }
+
     if !report.integrity_ok {
         println!();
         println!("Recovery steps:");
@@ -71,6 +97,9 @@ pub fn doctor(config: &LociConfig) -> Result<()> {
         println!("     loci reset && loci import backup.json");
     }
 
+    if !review.structure_clean {
+        anyhow::bail!("structure review has errors; run `loci review structure`");
+    }
     Ok(())
 }
 

@@ -111,7 +111,7 @@ fn fixture(conn: &mut Connection) -> Fixture {
         "synthetic promo-a fact",
         MemoryType::Semantic,
         Scope::Global,
-        None,
+        Some("p"),
         None,
         &axis(10, 0.0),
     );
@@ -279,7 +279,7 @@ impl EmbeddingProvider for NearContents {
 #[test]
 fn a_later_cluster_that_dedups_into_an_earlier_clusters_new_memory() {
     let mut conn = test_db();
-    for (name, a, group) in [("first", 40, Some("x")), ("second", 60, Some("y"))] {
+    for (name, a, group) in [("first", 40, Some("x")), ("second", 60, Some("x"))] {
         for i in 0..3 {
             put(
                 &mut conn,
@@ -338,4 +338,53 @@ fn overlapping_neighbourhoods_put_each_memory_in_one_cluster_and_the_run_agrees(
     assert_eq!(members.len(), 5);
     let r = promote_episodic_to_semantic(&mut conn, &Embed, &config()).unwrap();
     assert_eq!((r.clusters_found, r.semantics_created), (1, 1));
+}
+
+#[test]
+fn promotion_never_dedups_across_groups() {
+    let mut conn = test_db();
+    for (name, a, group) in [("first", 40, Some("x")), ("second", 60, Some("y"))] {
+        for i in 0..3 {
+            put(
+                &mut conn,
+                &format!("synthetic {name} {i}"),
+                MemoryType::Episodic,
+                Scope::Group,
+                group,
+                None,
+                &axis(a, 0.01 * i as f32),
+            );
+        }
+    }
+    // A closer global semantic in no group must not absorb either promotion.
+    put(
+        &mut conn,
+        "synthetic first fact",
+        MemoryType::Semantic,
+        Scope::Global,
+        None,
+        None,
+        &axis(40, 0.0),
+    );
+    let p = preview_compact(&conn, &NearContents, &config()).unwrap();
+    assert_eq!(p.promotion.len(), 2);
+    for c in &p.promotion {
+        assert_eq!((c.dedup_hit.as_deref(), c.dedup_hit_cluster), (None, None));
+    }
+    let r = promote_episodic_to_semantic(&mut conn, &NearContents, &config()).unwrap();
+    assert_eq!((r.clusters_found, r.semantics_created), (2, 2));
+    let promoted: Vec<(Option<String>, String)> = conn
+        .prepare("SELECT source_group, scope FROM memories WHERE metadata LIKE '%promoted_from%' ORDER BY source_group")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        promoted,
+        vec![
+            (Some("x".into()), "group".into()),
+            (Some("y".into()), "group".into())
+        ]
+    );
 }

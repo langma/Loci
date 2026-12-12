@@ -53,6 +53,8 @@ fn superseded_memory_excluded_from_search() {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     };
     let config = SearchConfig {
         max_results: 10,

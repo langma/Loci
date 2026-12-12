@@ -284,6 +284,10 @@ pub fn compact_episodic(
 pub struct PromotionCluster {
     /// Cluster members, nearest to the seed first.
     pub member_ids: Vec<String>,
+    /// The members' shared `source_group`.
+    pub source_group: Option<String>,
+    /// Scope of the promoted memory: `group` if any member is group-scoped.
+    pub scope: crate::memory::types::Scope,
     /// The member whose content would be copied (the most accessed).
     pub source_id: String,
     /// The content that would be stored.
@@ -302,6 +306,8 @@ pub fn select_promotion_clusters(
         content: String,
         access_count: u32,
         embedding: Vec<f32>,
+        source_group: Option<String>,
+        scope: String,
     }
 
     let candidates: Vec<EpisodicCandidate> = {
@@ -313,6 +319,8 @@ pub fn select_promotion_clusters(
                 content: row.get(1)?,
                 access_count: row.get(2)?,
                 embedding: bytes_to_embedding(&embedding_bytes),
+                source_group: row.get(4)?,
+                scope: row.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?
@@ -324,7 +332,8 @@ pub fn select_promotion_clusters(
          WHERE embedding MATCH ?1 ORDER BY distance LIMIT 50",
     )?;
     let mut eligible_stmt = conn.prepare(
-        "SELECT type = 'episodic' AND superseded_by IS NULL FROM memories WHERE id = ?1",
+        "SELECT type = 'episodic' AND superseded_by IS NULL AND source_group IS ?2 \
+         FROM memories WHERE id = ?1",
     )?;
     let mut processed: HashSet<String> = HashSet::new();
     let mut clusters = Vec::new();
@@ -349,7 +358,9 @@ pub fn select_promotion_clusters(
                 continue;
             }
             let is_eligible: bool = eligible_stmt
-                .query_row(params![neighbor_id], |row| row.get(0))
+                .query_row(params![neighbor_id, candidate.source_group], |row| {
+                    row.get(0)
+                })
                 .unwrap_or(false);
             if is_eligible {
                 eligible_ids.push(neighbor_id.clone());
@@ -369,7 +380,17 @@ pub fn select_promotion_clusters(
             })
             .unwrap_or(candidate);
         processed.extend(eligible_ids.iter().cloned());
+        let scope = if candidates
+            .iter()
+            .any(|c| eligible_ids.contains(&c.id) && c.scope == "group")
+        {
+            crate::memory::types::Scope::Group
+        } else {
+            crate::memory::types::Scope::Global
+        };
         clusters.push(PromotionCluster {
+            source_group: candidate.source_group.clone(),
+            scope,
             member_ids: eligible_ids,
             source_id: best.id.clone(),
             content: best.content.clone(),
@@ -378,7 +399,8 @@ pub fn select_promotion_clusters(
     Ok(clusters)
 }
 
-const PROMOTION_CANDIDATES_SQL: &str = "SELECT m.id, m.content, m.access_count, v.embedding \
+const PROMOTION_CANDIDATES_SQL: &str = "SELECT m.id, m.content, m.access_count, v.embedding, \
+     m.source_group, m.scope \
      FROM memories m \
      JOIN memories_vec v ON m.id = v.id \
      WHERE m.type = 'episodic' AND m.superseded_by IS NULL \
@@ -402,18 +424,25 @@ pub fn promote_episodic_to_semantic(
     };
     for cluster in &clusters {
         let embedding = embedding_provider.embed(&cluster.content)?;
-        // Store as semantic memory (dedup gate will catch existing similar semantics)
-        let store_result = super::store::store_memory(
-            conn,
+        // Stays in the cluster's group; dedup only into the same group and scope.
+        let meta = serde_json::json!({"promoted_from": "episodic"});
+        let mut new = super::store::NewMemory::new(
             &cluster.content,
             crate::memory::types::MemoryType::Semantic,
-            crate::memory::types::Scope::Global,
-            None,
+            cluster.scope,
+            cluster.source_group.as_deref(),
             1.0,
-            Some(&serde_json::json!({"promoted_from": "episodic"})),
-            None,
+            Some(&meta),
+        );
+        new.dedup_filter = super::store::DedupFilter::SameGroup {
+            group: cluster.source_group.as_deref(),
+            scope: cluster.scope,
+        };
+        let store_result = super::store::store_new_memory(
+            conn,
+            &new,
             &embedding,
-            config.promotion_similarity,
+            Some(config.promotion_similarity),
         )?;
         if !store_result.deduplicated {
             write_audit_log(
@@ -552,7 +581,8 @@ pub fn preview_compact(
     let mut promotion: Vec<PromotionPreview> = Vec::new();
     // Embeddings of the semantic memories earlier clusters would create: the real run
     // stores clusters one at a time, so a later cluster can dedup into one of them.
-    let mut created: Vec<(usize, Vec<f32>)> = Vec::new();
+    let mut created: Vec<(usize, Vec<f32>, Option<String>, crate::memory::types::Scope)> =
+        Vec::new();
     for cluster in select_promotion_clusters(conn, config)? {
         let embedding = embedding_provider.embed(&cluster.content)?;
         let existing = super::store::find_dedup_match(
@@ -560,10 +590,15 @@ pub fn preview_compact(
             &embedding,
             crate::memory::types::MemoryType::Semantic,
             config.promotion_similarity,
+            &super::store::DedupFilter::SameGroup {
+                group: cluster.source_group.as_deref(),
+                scope: cluster.scope,
+            },
         )?;
         let earlier = created
             .iter()
-            .map(|(n, e)| (*n, l2(e, &embedding)))
+            .filter(|(_, _, g, s)| *g == cluster.source_group && *s == cluster.scope)
+            .map(|(n, e, _, _)| (*n, l2(e, &embedding)))
             .filter(|(_, d)| *d <= max_distance)
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let (dedup_hit, dedup_hit_cluster) = match (existing, earlier) {
@@ -573,7 +608,12 @@ pub fn preview_compact(
             (None, None) => (None, None),
         };
         if dedup_hit.is_none() && dedup_hit_cluster.is_none() {
-            created.push((promotion.len() + 1, embedding));
+            created.push((
+                promotion.len() + 1,
+                embedding,
+                cluster.source_group.clone(),
+                cluster.scope,
+            ));
         }
         promotion.push(PromotionPreview {
             cluster,

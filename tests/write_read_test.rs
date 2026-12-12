@@ -50,6 +50,8 @@ fn store_and_recall_by_query() {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     };
     let config = SearchConfig {
         max_results: 10,
@@ -137,6 +139,8 @@ fn recall_with_type_filter() {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     };
     let config = SearchConfig {
         max_results: 10,
@@ -185,6 +189,8 @@ fn summary_only_truncates_content() {
         include_superseded: false,
         expand_relations: false,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     };
     let config = SearchConfig {
         max_results: 10,

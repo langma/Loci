@@ -20,6 +20,12 @@ pub struct RecallMemoryParams {
     )]
     pub ids: Option<Vec<String>>,
 
+    /// Restrict to memories linked to these entities.
+    #[schemars(
+        description = "Pull: rank only memories linked with `about` to these entities (IDs, names or aliases; several form a union), across groups as your visibility allows. With a query, every channel is restricted to the linked set; without one, the linked set is ordered by effective confidence. Not combinable with ids. When nothing in the linked set qualifies, retry without about."
+    )]
+    pub about: Option<Vec<String>>,
+
     /// Filter by memory type: `"episodic"`, `"semantic"`, `"procedural"`, `"entity"`.
     #[schemars(
         description = "Filter by memory type: 'episodic', 'semantic', 'procedural', 'entity'"

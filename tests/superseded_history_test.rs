@@ -93,6 +93,7 @@ fn tools_for(conn: Connection) -> (LociTools, Arc<Mutex<Connection>>) {
 
 fn params(ids: Option<Vec<String>>, summary: bool, flag: Option<bool>) -> RecallMemoryParams {
     RecallMemoryParams {
+        about: None,
         query: if ids.is_none() {
             Some("synthetic".into())
         } else {

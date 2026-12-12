@@ -257,6 +257,8 @@ fn group_isolation_holds_in_every_filter_combination() {
                         scope: *sc,
                         state: st,
                         meta: m.clone(),
+                        visibility: None,
+                        about: None,
                     };
                     let ids = list_all(&conn, &f, 5);
                     assert!(!ids.contains(&secret), "list leaked with {f:?}");
@@ -269,6 +271,8 @@ fn group_isolation_holds_in_every_filter_combination() {
                         include_superseded: st != StateFilter::Active,
                         expand_relations: true,
                         meta: m.clone(),
+                        visibility: None,
+                        about: None,
                     };
                     let cfg = SearchConfig {
                         mode: RetrievalMode::Lexical,
@@ -390,6 +394,8 @@ fn date_and_metadata_filters_on_list_and_recall() {
     for (m, want) in cases {
         let f = ListFilter {
             meta: m.clone(),
+            visibility: None,
+            about: None,
             ..group_filter("g")
         };
         let got = list_all(&conn, &f, 10);
@@ -402,6 +408,8 @@ fn date_and_metadata_filters_on_list_and_recall() {
             include_superseded: false,
             expand_relations: false,
             meta: m.clone(),
+            visibility: None,
+            about: None,
         };
         let cfg = SearchConfig {
             mode: RetrievalMode::Lexical,
@@ -543,6 +551,8 @@ fn alias_hits_rank_the_entity() {
         include_superseded: false,
         expand_relations: false,
         meta: MetaFilter::default(),
+        visibility: None,
+        about: None,
     };
     // Content never says "Bobby": only the alias channel finds it.
     for (mode, emb) in [
@@ -850,6 +860,8 @@ fn an_alias_inside_a_longer_query_still_hits_and_metadata_updates_reindex() {
         include_superseded: false,
         expand_relations: false,
         meta: MetaFilter::default(),
+        visibility: None,
+        about: None,
     };
     let cfg = SearchConfig {
         mode: RetrievalMode::Lexical,

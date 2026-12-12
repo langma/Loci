@@ -83,6 +83,8 @@ fn filter(expand: bool) -> SearchFilter {
         include_superseded: false,
         expand_relations: expand,
         meta: Default::default(),
+        visibility: None,
+        about: None,
     }
 }
 
