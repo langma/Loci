@@ -296,7 +296,7 @@ pub fn failures_since_store(path: &str) -> u64 {
                 }
                 Some("tool_result") => {
                     let name = b["tool_use_id"].as_str().and_then(|id| names.get(id));
-                    if b["is_error"].as_bool() == Some(true) {
+                    if b["is_error"].as_bool() == Some(true) && !is_rate_limited(&b["content"]) {
                         errors += 1;
                         pending = true;
                     } else if name.is_some_and(|n| n == CLAUDE_STORE_TOOL) {
@@ -308,6 +308,23 @@ pub fn failures_since_store(path: &str) -> u64 {
         }
     }
     if pending { errors } else { 0 }
+}
+
+/// A throttled call teaches nothing new, and retries would re-ask on every 429.
+fn is_rate_limited(content: &serde_json::Value) -> bool {
+    let text = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return false,
+    }
+    .to_ascii_lowercase();
+    ["too many requests", "rate limit", "rate-limit", "429"]
+        .iter()
+        .any(|m| text.contains(m))
 }
 
 /// `loci hook stats`: the follow-up rate over the retained history.

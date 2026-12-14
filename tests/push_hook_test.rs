@@ -178,6 +178,28 @@ fn stop_asks_once_per_new_failure() {
         claude(session("c5")).contains("block"),
         "naming the tool clears nothing"
     );
+    let throttled = |id: &str, content: Value| {
+        json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": true, "content": content}]}})
+        .to_string()
+    };
+    write(&[
+        use_("1", "mcp__slack__read"),
+        throttled("1", json!("rejected by transport: Too Many Requests")),
+        use_("2", "WebFetch"),
+        throttled("2", json!([{"type": "text", "text": "HTTP 429"}])),
+    ]);
+    assert_eq!(claude(session("c6")), "", "rate limits are not lessons");
+    write(&[
+        use_("1", "mcp__slack__read"),
+        throttled("1", json!("Too Many Requests")),
+        use_("2", "Bash"),
+        result("2", true),
+    ]);
+    assert!(
+        claude(session("c7")).contains("block"),
+        "a real failure still blocks"
+    );
 }
 
 #[test]
