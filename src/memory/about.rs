@@ -158,7 +158,7 @@ pub fn link_tx(
     vis: &Visibility,
 ) -> Result<LinkResult> {
     check_subject(tx, subject, vis)?;
-    let object = entities::resolve(tx, handle, vis)?.require(handle)?;
+    let object = entities::resolve(tx, handle, vis)?.require_for_link(handle)?;
     if object == subject {
         bail!("a memory cannot be about itself ({subject})");
     }

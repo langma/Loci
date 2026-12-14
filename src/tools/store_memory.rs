@@ -46,7 +46,7 @@ pub struct StoreMemoryParams {
 
     /// Entities this memory is about.
     #[schemars(
-        description = "Entities this memory is about: entity IDs, names or aliases. Each is linked with the reserved `about` predicate in the same transaction; a bad handle or a link deleted earlier fails the whole store."
+        description = "Entities this memory is about: entity IDs, names or aliases. Each is linked with the reserved `about` predicate in the same transaction; a bad handle or a link deleted earlier fails the whole store. A name with no entity yet fails too: store the entity first if it is real and will be referred to again, otherwise use an existing one."
     )]
     pub about: Option<Vec<String>>,
 }

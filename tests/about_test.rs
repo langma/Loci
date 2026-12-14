@@ -185,17 +185,18 @@ fn store_links_and_rolls_back_on_a_bad_handle() {
         None,
     );
     let bad = vec!["no such entity".to_string()];
-    assert!(
-        store_with_links(
-            &mut conn,
-            &new,
-            &test_embedding(3),
-            Some(0.92),
-            &bad,
-            &vis()
-        )
-        .is_err()
-    );
+    let err = store_with_links(
+        &mut conn,
+        &new,
+        &test_embedding(3),
+        Some(0.92),
+        &bad,
+        &vis(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no such entity"), "{err}");
+    assert!(err.contains("store it as an entity"), "{err}");
     let after: i64 = conn
         .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
         .unwrap();
@@ -498,7 +499,13 @@ fn pull_restricts_every_channel_to_the_linked_set() {
 #[test]
 fn pull_with_an_unknown_handle_fails() {
     let conn = test_db();
-    assert!(loci::memory::search::linked_set(&conn, &["nothing".into()], &vis(), false).is_err());
+    let err = loci::memory::search::linked_set(&conn, &["nothing".into()], &vis(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("store it as an entity"),
+        "a read never asks for one: {err}"
+    );
     assert!(loci::memory::search::linked_set(&conn, &[], &vis(), false).is_err());
 }
 

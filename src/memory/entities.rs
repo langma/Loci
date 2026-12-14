@@ -15,6 +15,11 @@ use super::visibility::Visibility;
 pub const KINDS: [&str; 8] = [
     "org", "product", "repo", "service", "system", "person", "tool", "other",
 ];
+const NO_ENTITY: &str = "no entity with that ID, name or alias";
+const CREATE_HINT: &str = "If it names a real system, tool, repo, person or org that will be \
+     referred to again, recall it first in case it has another name, then store it as an entity \
+     (type \"entity\", metadata.name and metadata.kind) and retry; otherwise use an existing \
+     entity or leave the link out.";
 /// Hops `current` follows, and depth `lineage` walks back.
 pub const MAX_CHAIN: usize = 64;
 /// Ancestors `lineage` accepts before failing.
@@ -92,6 +97,17 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    /// As `require`, for a link being written: an unknown name also says when the
+    /// entity is worth creating, so the writer neither drops the link nor mislinks it.
+    pub fn require_for_link(self, handle: &str) -> Result<String> {
+        match self {
+            Self::Unresolved { reason } if reason == NO_ENTITY => {
+                bail!("unresolved handle {handle:?}: {reason}. {CREATE_HINT}")
+            }
+            other => other.require(handle),
+        }
+    }
+
     /// The resolved ID, or an error naming the handle.
     pub fn require(self, handle: &str) -> Result<String> {
         match self {
@@ -183,7 +199,7 @@ pub fn resolve(conn: &Connection, handle: &str, vis: &Visibility) -> Result<Reso
     }
     Ok(match hits.len() {
         0 => Resolution::Unresolved {
-            reason: "no entity with that ID, name or alias".into(),
+            reason: NO_ENTITY.into(),
         },
         1 => Resolution::Resolved {
             id: hits.into_iter().next().unwrap_or_default(),

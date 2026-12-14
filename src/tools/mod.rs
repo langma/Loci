@@ -156,7 +156,7 @@ impl LociTools {
                     .lock()
                     .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
                 for h in &about {
-                    crate::memory::entities::resolve(&conn, h, &vis)?.require(h)?;
+                    crate::memory::entities::resolve(&conn, h, &vis)?.require_for_link(h)?;
                 }
                 Ok(())
             })
