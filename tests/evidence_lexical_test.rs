@@ -135,6 +135,7 @@ impl EmbeddingProvider for Embed {
 
 fn store_params(metadata: Value) -> StoreMemoryParams {
     StoreMemoryParams {
+        keep_history: None,
         content: "synthetic fact with metadata".into(),
         r#type: "semantic".into(),
         group: None,

@@ -66,7 +66,8 @@ Store a new memory or update an existing near-duplicate.
 | `scope` | string | no | by type | `global` or `group` |
 | `group` | string | no | env/config | Project context |
 | `metadata` | object | no | `{}` | Arbitrary JSON. Conventions: `source` (locator, ≤512 chars, no secrets), `event_at` (ISO 8601), `tags`, `aliases` (string arrays); fixed at creation |
-| `supersedes` | string | no | | ID of memory this replaces |
+| `supersedes` | string | no | | ID of memory this replaces (its relations and about links carry over) |
+| `keep_history` | bool | no | false | With `supersedes` and the same content and type: re-file (group, scope, metadata) keeping created_at, confidence and access stats |
 | `confidence` | float | no | 1.0 | 0.0–1.0 |
 
 > **Dedup:** If content is ≥0.92 cosine similar to an existing same-type memory, the existing one is updated (confidence boosted, timestamp bumped) instead of creating a duplicate. Skipped when `supersedes` is set.

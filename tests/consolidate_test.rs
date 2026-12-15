@@ -245,6 +245,7 @@ async fn the_tool_validates_before_embedding_and_commits() {
     // store_memory can't forge derived_from either.
     let forged = tools
         .store_memory(Parameters(loci::tools::store_memory::StoreMemoryParams {
+            keep_history: None,
             content: "synthetic forged".into(),
             r#type: "semantic".into(),
             group: None,

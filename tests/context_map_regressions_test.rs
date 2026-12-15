@@ -128,6 +128,7 @@ fn store_params(
     about: Option<Vec<String>>,
 ) -> loci::tools::store_memory::StoreMemoryParams {
     loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: content.into(),
         r#type: "semantic".into(),
         group: group.map(str::to_string),

@@ -55,6 +55,7 @@ fn ops(conn: &Connection) -> Vec<OpEnvelope> {
 
 fn store_params(content: &str, supersedes: Option<String>) -> StoreMemoryParams {
     StoreMemoryParams {
+        keep_history: None,
         content: content.into(),
         r#type: "semantic".into(),
         group: None,

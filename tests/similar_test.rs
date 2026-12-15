@@ -275,6 +275,7 @@ async fn the_store_tool_reports_similar_memories() {
         Arc::new(loci::config::LociConfig::default()),
     );
     let store = |content: &str| StoreMemoryParams {
+        keep_history: None,
         content: content.into(),
         r#type: "semantic".into(),
         group: None,

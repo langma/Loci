@@ -190,6 +190,7 @@ impl LociTools {
         let content = params.content;
         let metadata = params.metadata;
         let supersedes = params.supersedes;
+        let keep_history = params.keep_history.unwrap_or(false);
         let map = self.config.map.clone();
 
         let (result, links, suggested) = tokio::task::spawn_blocking(move || {
@@ -210,6 +211,7 @@ impl LociTools {
             new.dedup_filter = crate::memory::store::DedupFilter::Visible(&vis);
             new.visibility = Some(&vis);
             new.author = crate::memory::catalog::Author::Agent;
+            new.keep_history = keep_history;
             let (result, links) = crate::memory::store::store_with_links(
                 &mut conn,
                 &new,

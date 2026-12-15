@@ -102,6 +102,11 @@ pub struct NewMemory<'a> {
     pub visibility: Option<&'a Visibility>,
     /// Agents may change only `metadata.local` on a catalog row.
     pub author: crate::memory::catalog::Author,
+    /// Re-file without losing history: valid only with `supersedes` and the target's
+    /// exact content and type. The successor takes the target's `created_at` (which
+    /// replicates in `memory.put`), confidence, access count and last access, so its
+    /// age and effective confidence are unchanged; group, scope and metadata may differ.
+    pub keep_history: bool,
 }
 
 /// Which existing memories similarity dedup may update.
@@ -158,6 +163,7 @@ impl<'a> NewMemory<'a> {
             dedup_filter: DedupFilter::Any,
             visibility: None,
             author: crate::memory::catalog::Author::System,
+            keep_history: false,
         }
     }
 }
@@ -245,6 +251,26 @@ pub(crate) fn store_new_memory_tx(
             }
         }
         crate::memory::catalog::Author::System => new,
+    };
+    // Re-filing keeps the target's age and local state.
+    let history = if new.keep_history {
+        Some(history_of(tx, new)?)
+    } else {
+        None
+    };
+    let now_ts = crate::clock::now().to_rfc3339();
+    let kept;
+    let new = match &history {
+        Some(h) => {
+            kept = NewMemory {
+                created_at: Some(&h.created_at),
+                updated_at: Some(&now_ts),
+                confidence: h.confidence,
+                ..new.clone()
+            };
+            &kept
+        }
+        None => new,
     };
     // Agents' entity metadata is checked whatever the dedup setting.
     if new.author == crate::memory::catalog::Author::Agent && new.memory_type == MemoryType::Entity
@@ -410,6 +436,13 @@ pub(crate) fn store_new_memory_tx(
     // 6. Insert into memories table
     let rowid = insert_memory(tx, &id, new)?;
 
+    if let Some(h) = &history {
+        tx.execute(
+            "UPDATE memories SET access_count = ?1, last_accessed = ?2 WHERE id = ?3",
+            params![h.access_count, h.last_accessed, id],
+        )?;
+    }
+
     // 7. Sync FTS5 index
     insert_fts(tx, rowid, new.content, &id, memory_type)?;
 
@@ -463,6 +496,58 @@ pub(crate) fn store_new_memory_tx(
         similar,
         carried,
     })
+}
+
+/// The state a `keep_history` successor takes from its target.
+struct History {
+    created_at: String,
+    confidence: f64,
+    access_count: i64,
+    last_accessed: Option<String>,
+}
+
+/// Check a `keep_history` request and read the target's state. Errors name the
+/// mismatch; nothing has been written yet.
+fn history_of(conn: &Connection, new: &NewMemory<'_>) -> Result<History> {
+    use rusqlite::OptionalExtension;
+    let Some(old) = new.supersedes else {
+        bail!("keep_history needs supersedes: it re-files an existing memory");
+    };
+    validate_supersede_target(conn, old)?;
+    let row: Option<(String, String, History)> = conn
+        .query_row(
+            "SELECT type, content, created_at, confidence, access_count, last_accessed \
+             FROM memories WHERE id = ?1",
+            params![old],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    History {
+                        created_at: r.get(2)?,
+                        confidence: r.get(3)?,
+                        access_count: r.get(4)?,
+                        last_accessed: r.get(5)?,
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    let Some((ty, content, h)) = row else {
+        bail!("supersedes target not found: {old}");
+    };
+    if ty != new.memory_type.as_str() {
+        bail!(
+            "keep_history: type differs ({old} is {ty}, not {}); keep_history only re-files the same content and type",
+            new.memory_type.as_str()
+        );
+    }
+    if content != new.content {
+        bail!(
+            "keep_history: content differs from {old}; keep_history only re-files the same content and type (supersede without it to change the text)"
+        );
+    }
+    Ok(h)
 }
 
 /// A neighbour of the stored embedding, with what dedup and warnings need.

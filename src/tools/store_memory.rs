@@ -49,4 +49,10 @@ pub struct StoreMemoryParams {
         description = "Entities this memory is about: entity IDs, names or aliases. Each is linked with the reserved `about` predicate in the same transaction, in addition to the links a supersession carries; a bad handle or a link deleted earlier fails the whole store. A name with no entity yet fails too: store the entity first if it is real and will be referred to again, otherwise use an existing one."
     )]
     pub about: Option<Vec<String>>,
+
+    /// Re-file with history kept.
+    #[schemars(
+        description = "Only with `supersedes` and the target's exact content and type: re-file it (change group, scope or metadata) without losing its history. The new version keeps the old one's created_at, confidence, access count and last access, so its age, ranking and decay are unchanged. Defaults to false."
+    )]
+    pub keep_history: Option<bool>,
 }

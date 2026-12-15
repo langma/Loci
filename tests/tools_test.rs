@@ -47,6 +47,7 @@ fn test_tools() -> LociTools {
 async fn store_memory_happy_path() {
     let tools = test_tools();
     let params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "Rust is a systems programming language".into(),
         r#type: "semantic".into(),
         group: None,
@@ -69,6 +70,7 @@ async fn store_memory_happy_path() {
 async fn store_memory_empty_content_rejected() {
     let tools = test_tools();
     let params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "".into(),
         r#type: "semantic".into(),
         group: None,
@@ -88,6 +90,7 @@ async fn store_memory_empty_content_rejected() {
 async fn store_memory_invalid_type_rejected() {
     let tools = test_tools();
     let params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "some content".into(),
         r#type: "invalid_type".into(),
         group: None,
@@ -106,6 +109,7 @@ async fn store_memory_invalid_type_rejected() {
 async fn store_memory_confidence_out_of_range_rejected() {
     let tools = test_tools();
     let params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "some content".into(),
         r#type: "semantic".into(),
         group: None,
@@ -125,6 +129,7 @@ async fn store_memory_confidence_out_of_range_rejected() {
 async fn store_memory_with_metadata() {
     let tools = test_tools();
     let params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "meeting notes from standup".into(),
         r#type: "episodic".into(),
         group: Some("project-x".into()),
@@ -179,6 +184,7 @@ async fn recall_memory_by_query() {
 
     // Store a memory first
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "Loci uses SQLite for storage".into(),
         r#type: "semantic".into(),
         group: None,
@@ -224,6 +230,7 @@ async fn recall_memory_by_ids() {
 
     // Store a memory
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "Test memory for ID recall".into(),
         r#type: "semantic".into(),
         group: None,
@@ -273,6 +280,7 @@ async fn recall_memory_summary_only() {
 
     // Store
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "A sufficiently long memory content that should be truncated in summary mode to verify truncation works correctly".into(),
         r#type: "semantic".into(),
         group: None,
@@ -344,6 +352,7 @@ async fn forget_memory_soft_delete() {
 
     // Store then forget
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "Memory to soft delete".into(),
         r#type: "episodic".into(),
         group: None,
@@ -377,6 +386,7 @@ async fn forget_memory_hard_delete() {
 
     // Store then hard delete
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "Memory to hard delete".into(),
         r#type: "episodic".into(),
         group: None,
@@ -424,6 +434,7 @@ async fn memory_stats_after_store() {
     // Store two memories
     for content in ["fact one", "fact two"] {
         let params = loci::tools::store_memory::StoreMemoryParams {
+            keep_history: None,
             content: content.into(),
             r#type: "semantic".into(),
             group: None,
@@ -452,6 +463,7 @@ async fn memory_inspect_happy_path() {
 
     // Store
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "Memory to inspect".into(),
         r#type: "entity".into(),
         group: None,
@@ -536,6 +548,7 @@ async fn store_relation_between_entities() {
     let mut ids = Vec::new();
     for name in ["Alice", "Acme Corp"] {
         let params = loci::tools::store_memory::StoreMemoryParams {
+            keep_history: None,
             content: name.into(),
             r#type: "entity".into(),
             group: None,
@@ -574,6 +587,7 @@ async fn full_lifecycle_store_recall_inspect_forget() {
 
     // 1. Store
     let store_params = loci::tools::store_memory::StoreMemoryParams {
+        keep_history: None,
         content: "The capital of France is Paris".into(),
         r#type: "semantic".into(),
         group: Some("geography".into()),
