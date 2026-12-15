@@ -698,7 +698,7 @@ Read-only maintenance queues; fixes go through the ordinary write tools, and a f
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `queue` | string | no | — | `structure`, `unlinked`, `mentions`, `orphaned`, `duplicates` or `misfiled`. Without it: counts per queue (errors, warnings, to do), `structure_clean` and the effective policy |
+| `queue` | string | no | — | `structure`, `unlinked`, `mentions`, `orphaned`, `duplicates`, `misfiled` or `recurring`. Without it: counts per queue (errors, warnings, to do), `structure_clean` and the effective policy |
 | `cursor` | string | no | — | `next_cursor` from the previous page; bound to the queue and policy |
 | `group` | string | no | `storage.default_group` | Caller's group |
 
@@ -712,6 +712,7 @@ A page is at most 16 KiB serialized, envelope and cursor included; a lone item t
 | `orphaned` | An effective link on a superseded memory whose terminal active successor has neither that link nor its rejection, and that no version in between linked or rejected; one item per pair. Supersessions carry links, so these come from data written before 0.10.3 |
 | `duplicates` | Active same-type pairs (entities excepted; `structure` checks their names) with cosine ≥ `retrieval.similar_threshold` or a lexical score ≥ `retrieval.similar_lexical_score` (as for `similar`), each pair once under its newer member with `other`, `similarity`, `lexical` and `via`, most similar first (`created_at` is empty: the order is by similarity). A consolidation and its own `derived_from` sources are not a pair. Fix: `consolidate_memories` with both IDs and `supersede_sources: true` when they say the same thing |
 | `misfiled` | An active group-scoped memory in group G whose linked entities point at one other group H: at least one linked entity has at least `review.misfiled_min_linked` (5) active group-scoped linked memories with at least `review.misfiled_share` (0.8) of them in H, and every other linked entity agrees or has too few to say (one that points at G, elsewhere or nowhere clear rules it out). Global memories don't vote. `details` holds `group`, `suggested_group` and the voting entities. Fix: `store_memory` with `supersedes`, the same content and type, `group: H` and `keep_history: true`. Nothing moves automatically |
+| `recurring` | An active procedural memory with at least `review.recurring_min_versions` (4) distinct earlier versions: supersession predecessors and `metadata.derived_from` sources, followed back transitively, each distinct text counted once (a `keep_history` re-file is not a new lesson). `details`: `versions` and the hint "re-learned N times; consider enforcing it outside memory (config, hook, guard)". Informational |
 
 `loci review [queue] [--cursor C] [--json]` prints the same pages. `loci doctor` prints the counts and the policy, and exits non-zero when `structure` has errors. A `duplicates` queue (identical content, supersession forks) is deferred; `memory_stats`, `consolidate_memories` and `forget_memory` cover it meanwhile.
 
@@ -883,6 +884,7 @@ min_similarity = 0.3                            # Query relevance floor for resu
 [review]
 misfiled_min_linked = 5                         # misfiled queue: an entity votes with this many group-scoped linked memories...
 misfiled_share = 0.8                            # ...and this share of them in one group, (0.5, 1]
+recurring_min_versions = 4                      # recurring queue: procedures with this many earlier versions
 
 [maintenance]
 enabled = false                                 # Not read by any code (no automatic runs)
@@ -1020,7 +1022,7 @@ loci doctor                    # Schema version, model match, row counts, integr
 loci doctor --rebuild-index    # Rebuild the alias/tag index first (repair only)
 loci relation rm <id>          # Delete a relation (replicates; the ID never comes back)
 loci context [--group G] [--budget N] [--json]  # Working-set block: pins, then top facts and procedures
-loci review [QUEUE] [--cursor C] [--group G] [--json]  # memory_review queues: counts, or one page of structure|unlinked|mentions|orphaned|duplicates|misfiled
+loci review [QUEUE] [--cursor C] [--group G] [--json]  # memory_review queues: counts, or one page of structure|unlinked|mentions|orphaned|duplicates|misfiled|recurring
 loci map seed <snapshot.json>... [--dry-run]  # Catalog rows from source snapshots, one transaction; JSON report
 loci pin add|rm <id>, pin ls   # Local pins for the context block (never replicated)
 loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop

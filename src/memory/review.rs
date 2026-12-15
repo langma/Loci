@@ -15,13 +15,14 @@ use super::entities::{self, KINDS, Resolution};
 use super::visibility::Visibility;
 
 /// Queues, in the order counts are reported.
-pub const QUEUES: [&str; 6] = [
+pub const QUEUES: [&str; 7] = [
     "structure",
     "unlinked",
     "mentions",
     "orphaned",
     "duplicates",
     "misfiled",
+    "recurring",
 ];
 /// Serialized page bound.
 pub const PAGE_BYTES: usize = 16 * 1024;
@@ -157,6 +158,8 @@ pub struct ReviewConfig {
     pub misfiled_min_linked: usize,
     /// `misfiled`: the share of them that must be in that group.
     pub misfiled_share: f64,
+    /// `recurring`: distinct earlier versions that make a procedure a recurring lesson.
+    pub recurring_min_versions: usize,
 }
 
 impl Default for ReviewConfig {
@@ -170,6 +173,7 @@ impl Default for ReviewConfig {
             similar_lexical_score: r.similar_lexical_score,
             misfiled_min_linked: crate::config::ReviewSettings::default().misfiled_min_linked,
             misfiled_share: crate::config::ReviewSettings::default().misfiled_share,
+            recurring_min_versions: crate::config::ReviewSettings::default().recurring_min_versions,
         }
     }
 }
@@ -185,6 +189,7 @@ impl ReviewConfig {
             similar_lexical_score: c.retrieval.similar_lexical_score,
             misfiled_min_linked: c.review.misfiled_min_linked,
             misfiled_share: c.review.misfiled_share,
+            recurring_min_versions: c.review.recurring_min_versions,
         }
     }
 }
@@ -303,6 +308,7 @@ pub fn queue_items(
         "orphaned" => orphaned(conn, &mems, vis)?,
         "duplicates" => duplicates(conn, &mems, cfg)?,
         "misfiled" => misfiled(conn, &mems, vis, cfg)?,
+        "recurring" => recurring(conn, &mems, cfg)?,
         other => bail!(
             "unknown queue {other:?}: expected one of {}",
             QUEUES.join(", ")
@@ -1231,6 +1237,78 @@ fn misfiled(
                 "fix": format!("if it belongs to {h}: store_memory with supersedes {}, the same content and type, group {h:?} and keep_history true", m.id),
             }),
         ));
+    }
+    Ok(out)
+}
+
+/// Most earlier versions walked per memory.
+const MAX_HISTORY: usize = 256;
+
+/// Active procedures with at least `recurring_min_versions` distinct earlier versions:
+/// supersession predecessors and `metadata.derived_from` sources, followed back
+/// transitively, counting each distinct text once (a re-file with the same content is
+/// not a new lesson). A lesson stored that often may belong in config, a hook or a
+/// guard. Informational.
+fn recurring(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec<ReviewItem>> {
+    // Every memory, visible or not: history is counted, never shown.
+    let mut preds: HashMap<String, Vec<String>> = HashMap::new();
+    let mut content: HashMap<String, String> = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, superseded_by, content, metadata FROM memories")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, by, text, meta) = row?;
+        if let Some(by) = by.filter(|b| b != crate::memory::FORGOTTEN_MARKER) {
+            preds.entry(by).or_default().push(id.clone());
+        }
+        let sources = meta
+            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+            .and_then(|m| m.get("derived_from").cloned())
+            .and_then(|d| d.as_array().cloned())
+            .unwrap_or_default();
+        for src in sources.iter().filter_map(Value::as_str) {
+            preds.entry(id.clone()).or_default().push(src.to_string());
+        }
+        content.insert(id, text);
+    }
+    let mut out = Vec::new();
+    for m in mems
+        .iter()
+        .filter(|m| m.active() && m.memory_type == "procedural")
+    {
+        let mut seen: HashSet<&str> = HashSet::from([m.id.as_str()]);
+        let mut stack: Vec<&str> = vec![m.id.as_str()];
+        let mut texts: HashSet<&str> = HashSet::new();
+        while let Some(at) = stack.pop() {
+            for p in preds.get(at).into_iter().flatten() {
+                if seen.len() > MAX_HISTORY || !seen.insert(p.as_str()) {
+                    continue;
+                }
+                stack.push(p.as_str());
+                if let Some(t) = content.get(p)
+                    && *t != m.content
+                {
+                    texts.insert(t.as_str());
+                }
+            }
+        }
+        let n = texts.len();
+        if n >= cfg.recurring_min_versions {
+            out.push(m.item(
+                "recurring_lesson",
+                "todo",
+                json!({
+                    "versions": n,
+                    "hint": format!("re-learned {n} times; consider enforcing it outside memory (config, hook, guard)"),
+                }),
+            ));
+        }
     }
     Ok(out)
 }

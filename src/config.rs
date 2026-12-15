@@ -61,6 +61,9 @@ pub struct ReviewSettings {
     /// `misfiled`: ...and at least this share of them in that one group, `(0.5, 1]`
     /// (default 0.8).
     pub misfiled_share: f64,
+    /// `recurring`: distinct earlier versions (supersessions and consolidation
+    /// sources) that make a procedure a recurring lesson (default 4).
+    pub recurring_min_versions: usize,
 }
 
 impl Default for ReviewSettings {
@@ -68,6 +71,7 @@ impl Default for ReviewSettings {
         Self {
             misfiled_min_linked: 5,
             misfiled_share: 0.8,
+            recurring_min_versions: 4,
         }
     }
 }
@@ -446,6 +450,9 @@ impl LociConfig {
         let r = &self.review;
         if r.misfiled_min_linked == 0 {
             anyhow::bail!("invalid config: review.misfiled_min_linked must be at least 1");
+        }
+        if r.recurring_min_versions == 0 {
+            anyhow::bail!("invalid config: review.recurring_min_versions must be at least 1");
         }
         if !(r.misfiled_share.is_finite() && r.misfiled_share > 0.5 && r.misfiled_share <= 1.0) {
             anyhow::bail!(

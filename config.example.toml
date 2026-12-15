@@ -28,6 +28,7 @@ share = 0.4                               # Most of the session budget the map m
 [review]
 misfiled_min_linked = 5                   # misfiled queue: an entity needs this many active linked memories...
 misfiled_share = 0.8                      # ...with this share of them in one other group; (0.5, 1]
+recurring_min_versions = 4                # recurring queue: a procedure with this many earlier versions
 
 [embedding]
 provider = "local"                        # Only "local" (ONNX on this machine) is supported
