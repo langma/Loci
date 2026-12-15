@@ -32,7 +32,7 @@ pub struct ConsolidateMemoriesParams {
     pub metadata: Option<serde_json::Value>,
     /// Supersede the sources.
     #[schemars(
-        description = "If true, every source is superseded by the new memory (it replaces them). Defaults to false (the sources stay active)."
+        description = "If true, every source is superseded by the new memory (it replaces them), and their relations and about links move to it. Defaults to false (the sources stay active)."
     )]
     pub supersede_sources: Option<bool>,
 }

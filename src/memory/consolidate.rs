@@ -7,7 +7,8 @@
 //! validated supersede path. The result's scope is the narrowest of the sources': any
 //! group-scoped source (which, being visible, is in the caller's group) makes the
 //! result group-scoped, so a group-scoped source never yields a global memory.
-//! Replication: one `memory.put`, plus one `memory.supersede` per superseded source.
+//! Replication: one `memory.put`, plus one `memory.supersede` per superseded source and
+//! the `relation.put` / `relation.delete` ops of the carried edges and links.
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -47,6 +48,10 @@ pub struct ConsolidateResult {
     pub derived_from: Vec<String>,
     /// Sources superseded by the new memory (empty unless `supersede_sources`).
     pub superseded: Vec<String>,
+    /// With `supersede_sources`: the union of the sources' structural edges and `about`
+    /// links carried to the new memory. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried: Option<super::relations::Carried>,
 }
 
 /// Checks that need no database: run before embedding or opening a transaction.
@@ -185,6 +190,12 @@ pub fn consolidate(
             superseded.push(old.clone());
         }
     }
+    let carried = if req.supersede_sources {
+        let olds: Vec<&str> = req.source_ids.iter().map(String::as_str).collect();
+        Some(super::relations::carry(&tx, &olds, &stored.id)?)
+    } else {
+        None
+    };
     // Logged as a `compact` entry (the audit log's operations are fixed by a CHECK
     // constraint), like promotion.
     write_audit_log(
@@ -204,5 +215,6 @@ pub fn consolidate(
         scope: scope.as_str().to_string(),
         derived_from: req.source_ids.to_vec(),
         superseded,
+        carried,
     })
 }

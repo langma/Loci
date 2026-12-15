@@ -33,10 +33,10 @@ pub struct StoreMemoryResult {
     /// the 20 nearest vectors are considered. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub similar: Vec<SimilarMemory>,
-    /// Structural edges moved to the new head when a catalog row was replaced. Local
-    /// only; never serialized.
-    #[serde(skip)]
-    pub carried: usize,
+    /// On a supersession: the structural edges and `about` links of the replaced
+    /// memory carried to the new one. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried: Option<crate::memory::relations::Carried>,
 }
 
 /// A near-duplicate reported by [`StoreMemoryResult::similar`].
@@ -237,12 +237,11 @@ pub(crate) fn store_new_memory_tx(
     {
         crate::memory::entities::validate_entity_metadata(new.metadata)?;
     }
-    // A local replacement of a catalog row keeps its edges and links on the new head.
-    let catalog_old = match new.supersedes {
-        Some(o) if new.emit => crate::memory::entities::key_of_row(tx, o)?.map(|_| o.to_string()),
-        _ => None,
-    };
-    if let Some(o) = &catalog_old {
+    // A local replacement keeps the replaced memory's edges and links on the new head.
+    if let Some(o) = new.supersedes
+        && new.emit
+        && crate::memory::entities::key_of_row(tx, o)?.is_some()
+    {
         crate::memory::catalog::check_bound(tx, o)?;
     }
     let memory_type = new.memory_type;
@@ -262,7 +261,7 @@ pub(crate) fn store_new_memory_tx(
                 superseded: None,
                 already_exists: true,
                 similar: Vec::new(),
-                carried: 0,
+                carried: None,
             });
         }
     }
@@ -315,7 +314,7 @@ pub(crate) fn store_new_memory_tx(
                 superseded: None,
                 already_exists: false,
                 similar: Vec::new(),
-                carried: 0,
+                carried: None,
             });
         }
     }
@@ -348,7 +347,7 @@ pub(crate) fn store_new_memory_tx(
             superseded: None,
             already_exists: false,
             similar: Vec::new(),
-            carried: 0,
+            carried: None,
         });
     }
 
@@ -413,9 +412,11 @@ pub(crate) fn store_new_memory_tx(
         }
     }
 
-    let carried = match &catalog_old {
-        Some(o) => crate::memory::catalog::carry_links(tx, o, &id)?,
-        None => 0,
+    // 12. Carry edges and links to the new head (local supersessions only: a replica
+    // receives the carried relations as their own ops).
+    let carried = match new.supersedes {
+        Some(o) if new.emit => Some(crate::memory::relations::carry(tx, &[o], &id)?),
+        _ => None,
     };
 
     Ok(StoreMemoryResult {

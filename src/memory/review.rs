@@ -892,7 +892,8 @@ fn orphaned(conn: &Connection, mems: &[Mem], vis: &Visibility) -> Result<Vec<Rev
             continue;
         }
         for l in links {
-            if !eligible_id(conn, vis, &l.entity)? || about::has_pair(conn, &successor, &l.entity)?
+            if !eligible_id(conn, vis, &l.entity)?
+                || decided_downstream(conn, &m.id, &successor, &l.entity)?
             {
                 continue;
             }
@@ -908,4 +909,35 @@ fn orphaned(conn: &Connection, mems: &[Mem], vis: &Visibility) -> Result<Vec<Rev
         }
     }
     Ok(out)
+}
+
+/// Whether a version after `from`, up to and including `successor`, already has a pair
+/// (linked or rejected) with `entity`: a link rejected on an intermediate version is a
+/// decision, not an orphan, and must not be offered for re-linking on the head.
+fn decided_downstream(
+    conn: &Connection,
+    from: &str,
+    successor: &str,
+    entity: &str,
+) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let mut stmt = conn.prepare_cached("SELECT superseded_by FROM memories WHERE id = ?1")?;
+    let mut at = from.to_string();
+    for _ in 0..entities::MAX_CHAIN {
+        let next: Option<String> = stmt
+            .query_row(params![at], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let Some(next) = next.filter(|n| n != crate::memory::FORGOTTEN_MARKER) else {
+            break;
+        };
+        if about::has_pair(conn, &next, entity)? {
+            return Ok(true);
+        }
+        if next == successor {
+            return Ok(false);
+        }
+        at = next;
+    }
+    about::has_pair(conn, successor, entity)
 }

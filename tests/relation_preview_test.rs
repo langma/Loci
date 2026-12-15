@@ -113,7 +113,7 @@ fn fixture(conn: &mut Connection) -> Fixture {
         "alpha",
         6,
     );
-    for t in [&global_ok, &group_ok, &other_group, &forgotten, &superseded] {
+    for t in [&global_ok, &group_ok, &other_group, &forgotten] {
         store_relation(conn, &seed, "knows", t).unwrap();
     }
     forget_memory(conn, &forgotten, None, false).unwrap();
@@ -131,6 +131,8 @@ fn fixture(conn: &mut Connection) -> Fixture {
     )
     .unwrap()
     .id;
+    // Related only after its supersession (a supersession carries edges to the head).
+    store_relation(conn, &seed, "knows", &superseded).unwrap();
     Fixture {
         seed,
         visible: vec![global_ok, group_ok],

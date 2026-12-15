@@ -40,13 +40,13 @@ pub struct StoreMemoryParams {
 
     /// ID of memory this replaces; the old memory will be marked superseded.
     #[schemars(
-        description = "ID of an active memory this replaces. The old memory's superseded_by will be set to the new ID. Similarity dedup is skipped for replacements. Fails if the target is already superseded (the error names its successor; supersede that one instead) or forgotten."
+        description = "ID of an active memory this replaces. The old memory's superseded_by will be set to the new ID. Similarity dedup is skipped for replacements. The old memory's structural relations and about links are carried to the new one (reported as `carried`); a link rejected earlier stays rejected. Fails if the target is already superseded (the error names its successor; supersede that one instead) or forgotten."
     )]
     pub supersedes: Option<String>,
 
     /// Entities this memory is about.
     #[schemars(
-        description = "Entities this memory is about: entity IDs, names or aliases. Each is linked with the reserved `about` predicate in the same transaction; a bad handle or a link deleted earlier fails the whole store. A name with no entity yet fails too: store the entity first if it is real and will be referred to again, otherwise use an existing one."
+        description = "Entities this memory is about: entity IDs, names or aliases. Each is linked with the reserved `about` predicate in the same transaction, in addition to the links a supersession carries; a bad handle or a link deleted earlier fails the whole store. A name with no entity yet fails too: store the entity first if it is real and will be referred to again, otherwise use an existing one."
     )]
     pub about: Option<Vec<String>>,
 }

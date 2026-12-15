@@ -13,9 +13,9 @@ Store (store_memory): one self-contained fact per memory, naming the system, not
 - Optional metadata: source, event_at (ISO 8601), tags, aliases.
 
 Keep it current
-- Recall before storing a fact that may exist; if it changed, store the new version once with supersedes set to the old ID. Never keep contradicting siblings.
+- Recall before storing a fact that may exist; if it changed, store the new version once with supersedes set to the old ID (its links carry over). Never keep contradicting siblings.
 - If store_memory reports a similar memory it replaces, call consolidate_memories with both IDs and supersede_sources true.
 - forget_memory hides a wrong memory; hard_delete true deletes its content.
-- To maintain memory, call memory_review and fix its items with the write tools.
+- To maintain memory, call memory_review and fix its items.
 
 Scope: episodic defaults to group, the rest to global; use scope "group" for project-only knowledge. group (default: the configured one) selects the project.

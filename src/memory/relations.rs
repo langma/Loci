@@ -28,6 +28,81 @@ pub struct RelationSpec {
     pub object_id: String,
 }
 
+/// What a supersession moved to the new head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Carried {
+    /// Structural edges moved from a replaced version to the new head.
+    pub edges: usize,
+    /// Outgoing `about` links of a replaced version linked again from the new head.
+    pub links: usize,
+}
+
+/// Carry everything the replaced versions `olds` had to their successor `new`, inside
+/// the caller's transaction:
+///
+/// - every structural edge with an old version as an endpoint moves to `new` (create,
+///   then delete), deduplicated on the triple; an edge between two old versions would
+///   become a self-edge and is only deleted (an old version's own self-edge carries).
+///   Skipped when `new` is not an entity.
+/// - every effective outgoing `about` link of an old version is linked again from
+///   `new`, unless the pair is rejected for `new` or would point `new` at itself.
+///   Rejections made on an old version already removed its links, so they stay gone.
+///
+/// Emits the usual `relation.put` / `relation.delete` ops, so the result replicates.
+pub fn carry(conn: &Connection, olds: &[&str], new: &str) -> Result<Carried> {
+    use crate::memory::visibility::{Mode, Visibility};
+    let mut out = Carried::default();
+    let new_is_entity: bool = conn.query_row(
+        "SELECT type = 'entity' FROM memories WHERE id = ?1",
+        params![new],
+        |r| r.get(0),
+    )?;
+    let is_old = |id: &str| olds.contains(&id);
+    if new_is_entity {
+        let mut stmt = conn.prepare(
+            "SELECT id, subject_id, predicate, object_id FROM entity_relations \
+             WHERE predicate <> 'about' AND (subject_id = ?1 OR object_id = ?1) \
+             ORDER BY created_at, id",
+        )?;
+        for old in olds {
+            let edges: Vec<(String, String, String, String)> = stmt
+                .query_map(params![old], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (id, s, p, o) in edges {
+                if s != o && is_old(&s) && is_old(&o) {
+                    delete_structural_tx(conn, &id)?;
+                    continue;
+                }
+                let s = if is_old(&s) { new.to_string() } else { s };
+                let o = if is_old(&o) { new.to_string() } else { o };
+                insert_structural(conn, &s, &p, &o)?;
+                delete_structural_tx(conn, &id)?;
+                out.edges += 1;
+            }
+        }
+    }
+    let all = Visibility::new("", Mode::Rank, &[]);
+    let mut seen = std::collections::HashSet::new();
+    for old in olds {
+        for link in crate::memory::about::effective_links(conn, old, &all)? {
+            let e = link.entity;
+            if e == new || !seen.insert(e.clone()) {
+                continue;
+            }
+            let lineage = crate::memory::entities::lineage(conn, &e)?;
+            if crate::memory::about::rejected(conn, new, &lineage)? {
+                continue;
+            }
+            if crate::memory::about::link_tx(conn, new, &e, &all)?.status == "created" {
+                out.links += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Most relations one batch call takes.
 pub const MAX_BATCH: usize = 100;
 

@@ -100,9 +100,6 @@ fn a_stale_edge_suggests_its_replacement_and_create_before_delete_resumes() {
         2,
         None,
     );
-    let edge = store_relation(&conn, &org, "owns_service", &svc)
-        .unwrap()
-        .id;
     let svc2 = store(
         &mut conn,
         MemoryType::Entity,
@@ -111,6 +108,11 @@ fn a_stale_edge_suggests_its_replacement_and_create_before_delete_resumes() {
         3,
         Some(&svc),
     );
+    // An edge on the replaced version (a supersession carries its edges, so this is one
+    // that arrived late, e.g. from a replica or an older binary).
+    let edge = store_relation(&conn, &org, "owns_service", &svc)
+        .unwrap()
+        .id;
     let items = queue_items(&conn, "structure", &vis(), &cfg()).unwrap();
     let stale = items.iter().find(|i| i.kind == "stale_edge").unwrap();
     assert_eq!(stale.id, edge);
@@ -383,6 +385,19 @@ fn linking_or_rejecting_clears_unlinked_mentions_and_orphans() {
         5,
         Some(&m2),
     );
+    // Supersessions carry the link: nothing is orphaned.
+    assert!(kinds(&conn, "orphaned").is_empty());
+    assert_eq!(
+        loci::memory::about::effective_links(&conn, &m3, &vis()).unwrap()[0].entity,
+        a
+    );
+    // A successor without the link (written by an older binary): the orphan points at
+    // the terminal successor.
+    conn.execute(
+        "DELETE FROM entity_relations WHERE subject_id IN (?1, ?2) AND predicate = 'about'",
+        rusqlite::params![m2, m3],
+    )
+    .unwrap();
     let items = queue_items(&conn, "orphaned", &vis(), &cfg()).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].details["successor"], m3);

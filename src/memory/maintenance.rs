@@ -257,6 +257,8 @@ pub fn compact_episodic(
                 },
             )?;
         }
+        let members: Vec<&str> = g.member_ids.iter().map(String::as_str).collect();
+        super::relations::carry(&tx, &members, &store_result.id)?;
         write_audit_log(
             &tx,
             "compact",

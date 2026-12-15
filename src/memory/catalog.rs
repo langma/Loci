@@ -8,7 +8,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use super::entities;
-use super::visibility::{Mode, Visibility};
 
 /// Who is writing: agents through MCP, or the system (seed, import, sync apply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,44 +217,9 @@ pub fn check_bound(conn: &Connection, old_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every effective structural edge with `old` as an endpoint, moved to `new` (create,
-/// then delete); every outgoing `about` link of `old`, linked again from `new`. Returns
-/// the number of edges moved.
+/// Every structural edge with `old` as an endpoint moved to `new`, and every effective
+/// outgoing `about` link of `old` linked again from `new` (see
+/// [`super::relations::carry`]). Returns the number of edges moved.
 pub fn carry_links(conn: &Connection, old: &str, new: &str) -> Result<usize> {
-    let edges: Vec<(String, String, String, String)> = conn
-        .prepare(
-            "SELECT id, subject_id, predicate, object_id FROM entity_relations \
-             WHERE predicate <> 'about' AND (subject_id = ?1 OR object_id = ?1) \
-             ORDER BY created_at, id",
-        )?
-        .query_map(params![old], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    let mut moved = 0;
-    for (id, s, p, o) in edges {
-        let s = if s == old { new.to_string() } else { s };
-        let o = if o == old { new.to_string() } else { o };
-        super::relations::insert_structural(conn, &s, &p, &o)?;
-        super::relations::delete_structural_tx(conn, &id)?;
-        moved += 1;
-    }
-    let outgoing: Vec<String> = conn
-        .prepare(
-            "SELECT object_id FROM entity_relations WHERE subject_id = ?1 AND predicate = 'about' \
-             ORDER BY created_at, id",
-        )?
-        .query_map(params![old], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    let all = Visibility::new("", Mode::Rank, &[]);
-    for object in outgoing {
-        // A rejected or unresolvable pair stays where it is.
-        if let entities::Resolution::Resolved { id } = entities::current(conn, &object, &all)?
-            && id != new
-            && !super::about::rejected(conn, new, &entities::lineage(conn, &id)?)?
-        {
-            super::about::link_tx(conn, new, &id, &all)?;
-        }
-    }
-    Ok(moved)
+    Ok(super::relations::carry(conn, &[old], new)?.edges)
 }

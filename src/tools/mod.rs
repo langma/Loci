@@ -495,7 +495,7 @@ impl LociTools {
 
     /// Commit a summary or lesson the agent wrote from existing memories.
     #[tool(
-        description = "Store a summary or lesson you wrote from existing memories (source_ids). Loci checks, in one transaction, that every source exists, is active and is visible to your group, then stores your content as a new memory (never deduplicated) with metadata.derived_from = source_ids. The result is group-scoped if any source is group-scoped. With supersede_sources, the sources are superseded by it. Use `loci compact --candidates` to find bundles worth consolidating."
+        description = "Store a summary or lesson you wrote from existing memories (source_ids). Loci checks, in one transaction, that every source exists, is active and is visible to your group, then stores your content as a new memory (never deduplicated) with metadata.derived_from = source_ids. The result is group-scoped if any source is group-scoped. With supersede_sources, the sources are superseded by it, and the union of their structural relations and about links is carried to it (reported as `carried`). Use `loci compact --candidates` to find bundles worth consolidating."
     )]
     pub async fn consolidate_memories(
         &self,

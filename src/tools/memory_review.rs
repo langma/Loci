@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct MemoryReviewParams {
     /// Queue to page through.
     #[schemars(
-        description = "Queue: 'structure' (entity names, kinds, duplicate names, owners, stale edges), 'unlinked' (facts and procedures with no about link, with suggestions), 'mentions' (linked memories naming another entity they have no pair with), 'orphaned' (links left on a superseded memory whose successor lacks them). Omit for counts per queue and the visibility policy."
+        description = "Queue: 'structure' (entity names, kinds, duplicate names, owners, stale edges), 'unlinked' (facts and procedures with no about link, with suggestions), 'mentions' (linked memories naming another entity they have no pair with), 'orphaned' (links left on a superseded memory whose successor lacks them; supersessions carry links, so these come from older data). Omit for counts per queue and the visibility policy."
     )]
     #[serde(default)]
     pub queue: Option<String>,

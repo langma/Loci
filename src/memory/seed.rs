@@ -714,7 +714,7 @@ fn insert(
     new.supersedes = supersedes;
     new.author = Author::System;
     let r = store_new_memory_tx(tx, &new, &embedding, None)?;
-    Ok((r.id, r.carried))
+    Ok((r.id, r.carried.map_or(0, |c| c.edges)))
 }
 
 /// Active entities with no catalog key named by any of `names`.
