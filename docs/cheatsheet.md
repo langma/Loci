@@ -15,7 +15,7 @@ Quick reference for all Loci MCP tools, CLI commands, hooks and configuration. A
 | `memory_context` | A bounded working set: pinned memories, then top facts and procedures |
 | `store_relation` | Link entities (`owns`, `part_of`, ...) or link any memory `about` an entity; batches of 100 |
 | `delete_relation` | Delete a relation by ID, or reject an `about` pair for good; batches of 100 |
-| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned, duplicates |
+| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned, duplicates, misfiled |
 | `consolidate_memories` | Commit a summary the agent wrote from existing memories |
 
 ---

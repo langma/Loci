@@ -143,6 +143,14 @@ impl LociTools {
             (None, None) => Some(self.config.storage.default_group.clone()),
         };
         let group = destination.as_deref().unwrap_or("");
+        // Filed in the configured fallback group: no explicit group, nothing inherited,
+        // and no group_paths, git or LOCI_GROUP mapping for this session.
+        let fallback = scope == Scope::Group
+            && params.group.is_none()
+            && replaced.is_none()
+            && !self.config.storage.group_from_env
+            && !self.config.storage.group_mapped;
+        let fallback_group = group.to_string();
         let vis = self.config.visibility(&caller);
         let about = params.about.clone().unwrap_or_default();
         if params.about.as_ref().is_some_and(Vec::is_empty) {
@@ -253,6 +261,13 @@ impl LociTools {
         }
         if !suggested.is_empty() {
             out["suggested_about"] = serde_json::to_value(&suggested).unwrap_or_default();
+        }
+        if fallback && !result.deduplicated {
+            out["group_source"] = serde_json::json!("fallback");
+            out["hint"] = serde_json::json!(format!(
+                "group-scoped in the fallback group {fallback_group:?}: no group_paths or git mapping matched this session. If it belongs to a project, store it again with supersedes {}, keep_history true and group set to that project.",
+                result.id
+            ));
         }
         serde_json::to_string(&out).map_err(|e| format!("serialization failed: {e}"))
     }

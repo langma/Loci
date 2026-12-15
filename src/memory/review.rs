@@ -15,12 +15,13 @@ use super::entities::{self, KINDS, Resolution};
 use super::visibility::Visibility;
 
 /// Queues, in the order counts are reported.
-pub const QUEUES: [&str; 5] = [
+pub const QUEUES: [&str; 6] = [
     "structure",
     "unlinked",
     "mentions",
     "orphaned",
     "duplicates",
+    "misfiled",
 ];
 /// Serialized page bound.
 pub const PAGE_BYTES: usize = 16 * 1024;
@@ -152,6 +153,10 @@ pub struct ReviewConfig {
     /// `duplicates`: pairs with at least this lexical score
     /// (`retrieval.similar_lexical_score`; 0 turns the lexical channel off).
     pub similar_lexical_score: f64,
+    /// `misfiled`: active linked memories an entity needs to vote for a group.
+    pub misfiled_min_linked: usize,
+    /// `misfiled`: the share of them that must be in that group.
+    pub misfiled_share: f64,
 }
 
 impl Default for ReviewConfig {
@@ -163,6 +168,8 @@ impl Default for ReviewConfig {
             anchors: Vec::new(),
             similar_threshold: r.similar_threshold,
             similar_lexical_score: r.similar_lexical_score,
+            misfiled_min_linked: crate::config::ReviewSettings::default().misfiled_min_linked,
+            misfiled_share: crate::config::ReviewSettings::default().misfiled_share,
         }
     }
 }
@@ -176,6 +183,8 @@ impl ReviewConfig {
             anchors: c.map.anchors.values().flatten().cloned().collect(),
             similar_threshold: c.retrieval.similar_threshold,
             similar_lexical_score: c.retrieval.similar_lexical_score,
+            misfiled_min_linked: c.review.misfiled_min_linked,
+            misfiled_share: c.review.misfiled_share,
         }
     }
 }
@@ -293,6 +302,7 @@ pub fn queue_items(
         "mentions" => mentions(conn, &mems, vis, cfg)?,
         "orphaned" => orphaned(conn, &mems, vis)?,
         "duplicates" => duplicates(conn, &mems, cfg)?,
+        "misfiled" => misfiled(conn, &mems, vis, cfg)?,
         other => bail!(
             "unknown queue {other:?}: expected one of {}",
             QUEUES.join(", ")
@@ -1103,6 +1113,124 @@ fn duplicates(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec
         item.created_at = String::new();
         item.key = format!("{rank:010}:{}:{}", newer.id, older.id);
         out.push(item);
+    }
+    Ok(out)
+}
+
+/// The group most of an entity's active group-scoped linked memories are in: `(group,
+/// in it, all)`, when there are at least `misfiled_min_linked` of them and at least
+/// `misfiled_share` are in that one group. Global memories don't vote (their group
+/// doesn't limit who sees them); hidden ones do.
+fn majority_group(conn: &Connection, entity: &str, cfg: &ReviewConfig) -> Result<Vote> {
+    use rusqlite::OptionalExtension;
+    let mut stmt = conn.prepare_cached(
+        "SELECT source_group FROM memories WHERE id = ?1 AND superseded_by IS NULL \
+         AND scope = 'group'",
+    )?;
+    let mut total = 0;
+    let mut by_group: BTreeMap<String, usize> = BTreeMap::new();
+    for s in about::linked_subjects(conn, &[entity.to_string()])? {
+        let Some(g) = stmt
+            .query_row(params![s], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        total += 1;
+        if let Some(g) = g {
+            *by_group.entry(g).or_default() += 1;
+        }
+    }
+    if total < cfg.misfiled_min_linked {
+        return Ok(Vote::Abstain);
+    }
+    let Some((g, n)) = by_group
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+    else {
+        return Ok(Vote::Mixed);
+    };
+    Ok(if n as f64 >= cfg.misfiled_share * total as f64 {
+        Vote::Group(g, n, total)
+    } else {
+        Vote::Mixed
+    })
+}
+
+/// What one linked entity says about where a memory belongs.
+#[derive(Clone)]
+enum Vote {
+    /// Too few group-scoped linked memories to say.
+    Abstain,
+    /// Enough, but no group has the share.
+    Mixed,
+    /// `(group, in it, all)`.
+    Group(String, usize, usize),
+}
+
+/// Active group-scoped memories in group G whose linked entities point at one other
+/// group H: at least one entity has most of its group-scoped linked memories in H, and
+/// every other linked entity either agrees or has too few to say (any entity with
+/// enough that points elsewhere, at G, or nowhere clear rules it out). Probably written
+/// from a session outside H's directories. Suggests re-filing with `keep_history`.
+fn misfiled(
+    conn: &Connection,
+    mems: &[Mem],
+    vis: &Visibility,
+    cfg: &ReviewConfig,
+) -> Result<Vec<ReviewItem>> {
+    let mut cache: HashMap<String, Vote> = HashMap::new();
+    let mut out = Vec::new();
+    for m in mems
+        .iter()
+        .filter(|m| m.active() && m.scope == "group" && m.memory_type != "entity")
+    {
+        let Some(g) = m.source_group.as_deref() else {
+            continue;
+        };
+        let links = eligible_links(conn, vis, &m.id)?;
+        if links.is_empty() {
+            continue;
+        }
+        let mut target: Option<String> = None;
+        let mut votes = Vec::new();
+        let mut agreed = true;
+        for l in &links {
+            let v = match cache.get(&l.entity) {
+                Some(v) => v.clone(),
+                None => {
+                    let v = majority_group(conn, &l.entity, cfg)?;
+                    cache.insert(l.entity.clone(), v.clone());
+                    v
+                }
+            };
+            match v {
+                Vote::Abstain => {}
+                Vote::Group(h, n, total) if h != g && target.as_ref().is_none_or(|t| *t == h) => {
+                    votes.push(
+                        json!({"entity": l.entity, "name": l.name, "in_group": n, "linked": total}),
+                    );
+                    target = Some(h);
+                }
+                _ => {
+                    agreed = false;
+                    break;
+                }
+            }
+        }
+        let (true, Some(h)) = (agreed, target) else {
+            continue;
+        };
+        out.push(m.item(
+            "misfiled_group",
+            "todo",
+            json!({
+                "group": g,
+                "suggested_group": h,
+                "entities": votes,
+                "fix": format!("if it belongs to {h}: store_memory with supersedes {}, the same content and type, group {h:?} and keep_history true", m.id),
+            }),
+        ));
     }
     Ok(out)
 }

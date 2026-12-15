@@ -47,6 +47,29 @@ pub struct LociConfig {
     pub push: PushSettings,
     /// Entity names for `about` suggestions.
     pub map: MapConfig,
+    /// `memory_review` queue thresholds.
+    pub review: ReviewSettings,
+}
+
+/// `[review]`: thresholds of the `memory_review` queues.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct ReviewSettings {
+    /// `misfiled`: an entity votes for a group only with at least this many active
+    /// linked memories (default 5).
+    pub misfiled_min_linked: usize,
+    /// `misfiled`: ...and at least this share of them in that one group, `(0.5, 1]`
+    /// (default 0.8).
+    pub misfiled_share: f64,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            misfiled_min_linked: 5,
+            misfiled_share: 0.8,
+        }
+    }
 }
 
 /// `[map]`: which entity names `suggested_about` may match.
@@ -181,6 +204,10 @@ pub struct StorageConfig {
     /// `LOCI_GROUP` was set: an explicit group that the working directory never overrides.
     #[serde(skip)]
     pub group_from_env: bool,
+    /// `default_group` came from `group_paths` or the git checkout of the working
+    /// directory, not from the configured fallback.
+    #[serde(skip)]
+    pub group_mapped: bool,
     /// `"wall"` (default): group-scoped memories stay in their group. `"rank"`: groups
     /// only rank, except `isolated_groups`.
     pub group_visibility: String,
@@ -289,6 +316,7 @@ impl Default for StorageConfig {
             group_paths: Default::default(),
             group_from_git: false,
             group_from_env: false,
+            group_mapped: false,
             group_visibility: "wall".into(),
             isolated_groups: Vec::new(),
         }
@@ -413,6 +441,16 @@ impl LociConfig {
         if !(l.is_finite() && (0.0..=1.0).contains(&l)) {
             anyhow::bail!(
                 "invalid config: retrieval.similar_lexical_score must be a number in [0, 1] (got {l})"
+            );
+        }
+        let r = &self.review;
+        if r.misfiled_min_linked == 0 {
+            anyhow::bail!("invalid config: review.misfiled_min_linked must be at least 1");
+        }
+        if !(r.misfiled_share.is_finite() && r.misfiled_share > 0.5 && r.misfiled_share <= 1.0) {
+            anyhow::bail!(
+                "invalid config: review.misfiled_share must be a number in (0.5, 1] (got {})",
+                r.misfiled_share
             );
         }
         let w = self.retrieval.confidence_weight;
