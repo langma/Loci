@@ -158,6 +158,7 @@ fn apply_supersede(
                 "UPDATE memories SET superseded_by = ?1 WHERE id = ?2",
                 params![new_id, old_id],
             )?;
+            inherit_local_history(tx, old_id, new_id)?;
             record_supersession(tx, old_id, new_id, &env.ts, &env.op_id)?;
             write_audit_log(
                 tx,
@@ -197,6 +198,7 @@ fn apply_supersede(
                     "UPDATE memories SET superseded_by = ?1 WHERE id = ?2",
                     params![new_id, old_id],
                 )?;
+                inherit_local_history(tx, old_id, new_id)?;
                 record_supersession(tx, old_id, new_id, &env.ts, &env.op_id)?;
                 (new_id.to_string(), cur)
             } else {
@@ -211,6 +213,20 @@ fn apply_supersede(
             Ok(Outcome::Applied)
         }
     }
+}
+
+/// A `keep_history` re-file (same content, type and `created_at` as the memory it
+/// supersedes) takes the replaced row's local access state here too, so its decay clock
+/// doesn't restart at arrival. Local only, like every access stat.
+fn inherit_local_history(tx: &Transaction<'_>, old_id: &str, new_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE memories SET last_accessed = o.last_accessed, access_count = o.access_count \
+         FROM (SELECT content, type, created_at, last_accessed, access_count FROM memories WHERE id = ?1) o \
+         WHERE memories.id = ?2 AND memories.content = o.content AND memories.type = o.type \
+           AND memories.created_at = o.created_at",
+        params![old_id, new_id],
+    )?;
+    Ok(())
 }
 
 /// Hard-delete a memory's rows (memories, FTS, vec; relations cascade). Returns

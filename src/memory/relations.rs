@@ -31,7 +31,7 @@ pub struct RelationSpec {
 /// What a supersession moved to the new head.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Carried {
-    /// Structural edges moved from a replaced version to the new head.
+    /// Structural edges created on the new head (an edge it already had is not counted).
     pub edges: usize,
     /// Outgoing `about` links of a replaced version linked again from the new head.
     pub links: usize,
@@ -43,7 +43,8 @@ pub struct Carried {
 /// - every structural edge with an old version as an endpoint moves to `new` (create,
 ///   then delete), deduplicated on the triple; an edge between two old versions would
 ///   become a self-edge and is only deleted (an old version's own self-edge carries).
-///   Skipped when `new` is not an entity.
+///   The far endpoint moves to its current version. A `new` that is not an entity
+///   cannot hold edges: the call fails if there are any to carry.
 /// - every effective outgoing `about` link of an old version is linked again from
 ///   `new`, unless the pair is rejected for `new` or would point `new` at itself.
 ///   Rejections made on an old version already removed its links, so they stay gone.
@@ -58,12 +59,29 @@ pub fn carry(conn: &Connection, olds: &[&str], new: &str) -> Result<Carried> {
         |r| r.get(0),
     )?;
     let is_old = |id: &str| olds.contains(&id);
-    if new_is_entity {
-        let mut stmt = conn.prepare(
-            "SELECT id, subject_id, predicate, object_id FROM entity_relations \
-             WHERE predicate <> 'about' AND (subject_id = ?1 OR object_id = ?1) \
-             ORDER BY created_at, id",
-        )?;
+    let all = Visibility::new("", Mode::Rank, &[]);
+    let mut stmt = conn.prepare(
+        "SELECT id, subject_id, predicate, object_id FROM entity_relations \
+         WHERE predicate <> 'about' AND (subject_id = ?1 OR object_id = ?1) \
+         ORDER BY created_at, id",
+    )?;
+    if !new_is_entity {
+        // A non-entity cannot hold edges: refuse rather than strand them as stale edges.
+        let mut n = 0;
+        for old in olds {
+            n += stmt.query_map(params![old], |_| Ok(()))?.count();
+        }
+        if n > 0 {
+            bail!(
+                "the replaced entity has {n} structural relation(s), which a {} memory cannot hold; keep type entity, or delete_relation them first",
+                conn.query_row(
+                    "SELECT type FROM memories WHERE id = ?1",
+                    params![new],
+                    |r| r.get::<_, String>(0)
+                )?
+            );
+        }
+    } else {
         for old in olds {
             let edges: Vec<(String, String, String, String)> = stmt
                 .query_map(params![old], |r| {
@@ -75,15 +93,28 @@ pub fn carry(conn: &Connection, olds: &[&str], new: &str) -> Result<Carried> {
                     delete_structural_tx(conn, &id)?;
                     continue;
                 }
-                let s = if is_old(&s) { new.to_string() } else { s };
-                let o = if is_old(&o) { new.to_string() } else { o };
-                insert_structural(conn, &s, &p, &o)?;
+                // The far endpoint moves to its own current version when it has one.
+                let far = |x: String| -> Result<String> {
+                    Ok(match crate::memory::entities::current(conn, &x, &all)? {
+                        crate::memory::entities::Resolution::Resolved { id } => id,
+                        _ => x,
+                    })
+                };
+                let raw_self = s == o;
+                let s = if is_old(&s) { new.to_string() } else { far(s)? };
+                let o = if is_old(&o) { new.to_string() } else { far(o)? };
+                if s == o && !raw_self {
+                    // Both ends now lead to `new`: an edge within one identity.
+                    delete_structural_tx(conn, &id)?;
+                    continue;
+                }
+                if !insert_structural(conn, &s, &p, &o)?.deduplicated {
+                    out.edges += 1;
+                }
                 delete_structural_tx(conn, &id)?;
-                out.edges += 1;
             }
         }
     }
-    let all = Visibility::new("", Mode::Rank, &[]);
     let mut seen = std::collections::HashSet::new();
     for old in olds {
         for link in crate::memory::about::effective_links(conn, old, &all)? {

@@ -255,6 +255,14 @@ fn the_replica_gets_the_original_created_at() {
     let (mut a, old) = seeded();
     let mut b = test_db();
     let created = row(&a, &old).created_at;
+    run_sync(&mut a, dir.path(), &mut embed).unwrap();
+    run_sync(&mut b, dir.path(), &mut embed).unwrap();
+    // On the replica, the old version was last touched in October, four times.
+    b.execute(
+        "UPDATE memories SET last_accessed = '2026-10-01T00:00:00+00:00', access_count = 4 WHERE id = ?1",
+        params![old],
+    )
+    .unwrap();
     let r = store(
         &mut a,
         "rm3 august fact",
@@ -272,6 +280,12 @@ fn the_replica_gets_the_original_created_at() {
     }
     let on_b = row(&b, &r.id);
     assert_eq!(on_b.created_at, created);
+    // The replica's own local state of the old version carries over too.
+    assert_eq!(
+        on_b.last_accessed.as_deref(),
+        Some("2026-10-01T00:00:00+00:00")
+    );
+    assert_eq!(on_b.access_count, 4);
     assert_eq!(on_b.group.as_deref(), Some("rm3"));
     let superseded: Option<String> = b
         .query_row(

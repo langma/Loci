@@ -248,3 +248,57 @@ fn global_memories_do_not_vote_and_are_never_listed() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].0, lost);
 }
+
+#[test]
+fn isolated_groups_never_vote_or_receive() {
+    let mut conn = test_db();
+    let svc = entity(&mut conn, "Alpha Service", 1);
+    for i in 0..6u8 {
+        linked(
+            &mut conn,
+            &format!("ingested alpha note {i}"),
+            "inbox",
+            10 + i,
+            &[&svc],
+        );
+    }
+    linked(
+        &mut conn,
+        "alpha incident, filed at home",
+        "default",
+        40,
+        &[&svc],
+    );
+    // Without isolation the inbox group wins the vote.
+    assert_eq!(misfiled(&conn).len(), 1);
+    let iso = Visibility::new("default", Mode::Rank, &["inbox".to_string()]);
+    let got = queue_items(&conn, "misfiled", &iso, &ReviewConfig::default()).unwrap();
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn an_isolated_callers_own_memories_still_vote_and_never_move_out() {
+    let mut conn = test_db();
+    let svc = entity(&mut conn, "Alpha Service", 1);
+    for i in 0..10u8 {
+        linked(
+            &mut conn,
+            &format!("ingested alpha note {i}"),
+            "inbox",
+            10 + i,
+            &[&svc],
+        );
+    }
+    for i in 0..5u8 {
+        linked(
+            &mut conn,
+            &format!("alpha incident {i}"),
+            "rm3",
+            30 + i,
+            &[&svc],
+        );
+    }
+    let iso = Visibility::new("inbox", Mode::Rank, &["inbox".to_string()]);
+    let got = queue_items(&conn, "misfiled", &iso, &ReviewConfig::default()).unwrap();
+    assert!(got.is_empty(), "{got:?}");
+}

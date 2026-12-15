@@ -280,7 +280,8 @@ fn consolidating_entities_moves_edges_and_drops_edges_between_sources() {
     let meta = json!({"name": "Alpha Service", "kind": "service"});
     request.metadata = Some(&meta);
     let r = consolidate(&mut conn, &request, &test_embedding(9)).unwrap();
-    assert_eq!(r.carried.map(|c| c.edges), Some(2));
+    // Both sources `uses` Gamma: one edge on the result, counted once.
+    assert_eq!(r.carried.map(|c| c.edges), Some(1));
     assert_eq!(edges(&conn), vec![(r.id.clone(), "uses".into(), c)]);
     assert_eq!(stale_edges(&conn), 0);
 }
@@ -318,4 +319,75 @@ fn carried_relations_replicate_without_forks() {
     assert_eq!(linked(&b, &f2), sorted(&[&org2, &svc]));
     assert_eq!(stale_edges(&b), 0);
     assert!(queue(&b, "orphaned").is_empty());
+}
+
+#[test]
+fn superseding_an_entity_with_edges_by_a_fact_is_refused() {
+    let mut conn = test_db();
+    let a = entity(&mut conn, "Alpha Org", 1, None).id;
+    let b = entity(&mut conn, "Beta Service", 2, None).id;
+    store_relation(&conn, &a, "owns", &b).unwrap();
+    let mut new = NewMemory::new(
+        "alpha org was renamed",
+        MemoryType::Semantic,
+        Scope::Global,
+        Some("g"),
+        1.0,
+        None,
+    );
+    new.supersedes = Some(&a);
+    let err = store_new_memory(&mut conn, &new, &test_embedding(3), Some(0.92))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("structural relation"), "{err}");
+    assert_eq!(edges(&conn), vec![(a, "owns".into(), b)]);
+    assert_eq!(stale_edges(&conn), 0);
+}
+
+#[test]
+fn a_carried_edge_follows_its_far_endpoint_to_the_current_version() {
+    let mut conn = test_db();
+    let a = entity(&mut conn, "Alpha Org", 1, None).id;
+    let b = entity(&mut conn, "Beta Service", 2, None).id;
+    store_relation(&conn, &a, "owns", &b).unwrap();
+    let b2 = entity(&mut conn, "Beta Service", 3, Some(&b)).id;
+    // A late edge onto the superseded b, then a's own supersession.
+    store_relation(&conn, &a, "uses", &b).unwrap();
+    let a2 = entity(&mut conn, "Alpha Org", 4, Some(&a)).id;
+    let mut want = vec![
+        (a2.clone(), "owns".to_string(), b2.clone()),
+        (a2.clone(), "uses".to_string(), b2.clone()),
+    ];
+    want.sort();
+    assert_eq!(edges(&conn), want);
+    assert_eq!(stale_edges(&conn), 0);
+}
+
+#[test]
+fn a_legacy_edge_between_sources_never_becomes_a_self_edge() {
+    let mut conn = test_db();
+    let s1 = entity(&mut conn, "Alpha Service", 1, None).id;
+    let x = entity(&mut conn, "Alpha Svc", 2, None).id;
+    let c = entity(&mut conn, "Gamma Service", 3, None).id;
+    store_relation(&conn, &s1, "uses", &c).unwrap();
+    // Legacy state: s1 -owns-> x, and x was superseded by s2 without carrying it.
+    store_relation(&conn, &s1, "owns", &x).unwrap();
+    conn.execute(
+        "DELETE FROM entity_relations WHERE object_id = ?1",
+        rusqlite::params![x],
+    )
+    .unwrap();
+    let s2 = entity(&mut conn, "Alpha Svc", 4, Some(&x)).id;
+    conn.execute(
+        "INSERT INTO entity_relations (id, subject_id, predicate, object_id, created_at) \
+         VALUES ('0190aaaa-0000-7000-8000-0000000000ff', ?1, 'owns', ?2, '2026-01-01T00:00:00+00:00')",
+        rusqlite::params![s1, x],
+    )
+    .unwrap();
+    let ids = vec![s1, s2];
+    let mut request = req(&ids, "Alpha Service, merged", MemoryType::Entity, true);
+    let meta = json!({"name": "Alpha Service", "kind": "service"});
+    request.metadata = Some(&meta);
+    let r = consolidate(&mut conn, &request, &test_embedding(9)).unwrap();
+    assert_eq!(edges(&conn), vec![(r.id.clone(), "uses".into(), c)]);
 }

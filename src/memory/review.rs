@@ -1228,8 +1228,13 @@ fn duplicates(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec
 /// The group most of an entity's active group-scoped linked memories are in: `(group,
 /// in it, all)`, when there are at least `misfiled_min_linked` of them and at least
 /// `misfiled_share` are in that one group. Global memories don't vote (their group
-/// doesn't limit who sees them); hidden ones do.
-fn majority_group(conn: &Connection, entity: &str, cfg: &ReviewConfig) -> Result<Vote> {
+/// doesn't limit who sees them), nor do isolated groups' memories; other hidden ones do.
+fn majority_group(
+    conn: &Connection,
+    entity: &str,
+    vis: &Visibility,
+    cfg: &ReviewConfig,
+) -> Result<Vote> {
     use rusqlite::OptionalExtension;
     let mut stmt = conn.prepare_cached(
         "SELECT source_group FROM memories WHERE id = ?1 AND superseded_by IS NULL \
@@ -1244,6 +1249,10 @@ fn majority_group(conn: &Connection, entity: &str, cfg: &ReviewConfig) -> Result
         else {
             continue;
         };
+        // Other isolated groups neither vote nor show: a memory is never sent into one.
+        if excluded(vis, g.as_deref()) {
+            continue;
+        }
         total += 1;
         if let Some(g) = g {
             *by_group.entry(g).or_default() += 1;
@@ -1296,6 +1305,10 @@ fn misfiled(
         let Some(g) = m.source_group.as_deref() else {
             continue;
         };
+        // An isolated group's memories are never suggested for moving out of it.
+        if vis.isolated.iter().any(|i| i == g) {
+            continue;
+        }
         let links = eligible_links(conn, vis, &m.id)?;
         if links.is_empty() {
             continue;
@@ -1307,7 +1320,7 @@ fn misfiled(
             let v = match cache.get(&l.entity) {
                 Some(v) => v.clone(),
                 None => {
-                    let v = majority_group(conn, &l.entity, cfg)?;
+                    let v = majority_group(conn, &l.entity, vis, cfg)?;
                     cache.insert(l.entity.clone(), v.clone());
                     v
                 }
