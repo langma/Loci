@@ -893,13 +893,83 @@ fn unlinked(
     Ok(out)
 }
 
+/// Most member memories listed per `mentions` item.
+const MENTION_MEMBERS: usize = 20;
+
+/// Entities above every linked entity of a memory in the org tree: owners (`owns`,
+/// `owns_service`, `owned_by`) and parents (`part_of`), transitively.
+fn ancestors(parents: &HashMap<String, Vec<String>>, from: &[String]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&str> = from.iter().map(String::as_str).collect();
+    while let Some(at) = stack.pop() {
+        for p in parents.get(at).into_iter().flatten() {
+            if seen.insert(p.clone()) {
+                stack.push(p.as_str());
+            }
+        }
+    }
+    seen
+}
+
+/// Entities that linked memories name without a pair, one item per entity with the
+/// memories that name it, most memories first. A mention is a whole-word match of the
+/// entity's name or an alias of at least 4 characters (`map.link_allow` admits shorter,
+/// `map.link_deny` never matches). Person entities, the configured map anchors, orgs
+/// with orgs below them, and the org-tree ancestors of a memory's linked entities are
+/// never suggested: they are context, not what the memory is about.
 fn mentions(
     conn: &Connection,
     mems: &[Mem],
     vis: &Visibility,
     cfg: &ReviewConfig,
 ) -> Result<Vec<ReviewItem>> {
-    let mut out = Vec::new();
+    let norm = |v: &[String]| -> Vec<String> { v.iter().map(|a| entities::normalize(a)).collect() };
+    let (allow, deny) = (norm(&cfg.link_allow), norm(&cfg.link_deny));
+    let mut anchors = HashSet::new();
+    for h in &cfg.anchors {
+        if let Resolution::Resolved { id } = entities::resolve(conn, h, vis)? {
+            anchors.insert(id);
+        }
+    }
+    let candidates: Vec<(&Mem, Vec<String>)> = mems
+        .iter()
+        .filter(|m| m.memory_type == "entity" && m.active() && !anchors.contains(&m.id))
+        .filter(|m| entities::kind_of(m.metadata.as_ref()).as_deref() != Some("person"))
+        .map(|m| {
+            let names: Vec<String> = entities::names_of(m.metadata.as_ref())
+                .into_iter()
+                .filter(|n| !deny.contains(n) && (n.chars().count() >= 4 || allow.contains(n)))
+                .collect();
+            (m, names)
+        })
+        .filter(|(_, n)| !n.is_empty())
+        .collect();
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    for e in structural_edges(conn)? {
+        let p = e.predicate.as_str();
+        if OWNER_PREDICATES.contains(&p) {
+            parents.entry(e.object).or_default().push(e.subject);
+        } else if OWNED_BY_PREDICATES.contains(&p) || MEMBER_PREDICATES.contains(&p) {
+            parents.entry(e.subject).or_default().push(e.object);
+        }
+    }
+    // Orgs above other orgs (Enterprise, a division) are context for every memory.
+    let kind: HashMap<&str, Option<String>> = mems
+        .iter()
+        .filter(|m| m.memory_type == "entity")
+        .map(|m| (m.id.as_str(), entities::kind_of(m.metadata.as_ref())))
+        .collect();
+    let is_org = |id: &str| kind.get(id).is_some_and(|k| k.as_deref() == Some("org"));
+    let org_tree: HashSet<String> = parents
+        .iter()
+        .filter(|(child, _)| is_org(child))
+        .flat_map(|(_, ps)| ps.iter().cloned())
+        .collect();
+    let candidates: Vec<(&Mem, Vec<String>)> = candidates
+        .into_iter()
+        .filter(|(e, _)| !org_tree.contains(&e.id))
+        .collect();
+    let mut by_entity: HashMap<&str, Vec<&Mem>> = HashMap::new();
     for m in mems
         .iter()
         .filter(|m| m.active() && m.memory_type != "entity")
@@ -908,20 +978,52 @@ fn mentions(
         if links.is_empty() {
             continue;
         }
-        let s = open_suggestions(&named(conn, m, vis, cfg)?);
-        if s.is_empty() {
-            continue;
+        let linked: Vec<String> = links.into_iter().map(|l| l.entity).collect();
+        let above = ancestors(&parents, &linked);
+        let text = entities::normalize(&m.content);
+        for (e, names) in &candidates {
+            if linked.contains(&e.id)
+                || above.contains(&e.id)
+                || !names.iter().any(|n| about::contains_word(&text, n))
+                || about::has_pair(conn, &m.id, &e.id)?
+            {
+                continue;
+            }
+            by_entity.entry(e.id.as_str()).or_default().push(m);
         }
-        let linked: Vec<&str> = links.iter().map(|l| l.entity.as_str()).collect();
-        out.push(m.item(
+    }
+    let mut out = Vec::new();
+    for (e, names) in &candidates {
+        let Some(list) = by_entity.get_mut(e.id.as_str()) else {
+            continue;
+        };
+        list.sort_by(|a, b| {
+            (b.created_at.as_str(), b.id.as_str()).cmp(&(a.created_at.as_str(), a.id.as_str()))
+        });
+        let members: Vec<Value> = list
+            .iter()
+            .take(MENTION_MEMBERS)
+            .map(|m| json!({"id": m.id, "preview": super::search::truncate_preview(&m.content, 100)}))
+            .collect();
+        let mut item = e.item(
             "unlinked_mention",
             "todo",
             json!({
-                "linked": linked,
-                "mentioned": s,
-                "fix": "store_relation about, or delete_relation by pair to reject"
+                "entity": e.id,
+                "name": entities::name_of(e.metadata.as_ref()).or_else(|| names.first().cloned()),
+                "memories": list.len(),
+                "listed": members,
+                "fix": "for each listed memory that is about this entity: store_relation about (batch with relations); otherwise delete_relation by pair to reject"
             }),
-        ));
+        );
+        // Most memories first: the order lives in the key, under an empty created_at.
+        item.created_at = String::new();
+        item.key = format!(
+            "{:010}:{}",
+            u32::MAX as usize - list.len().min(u32::MAX as usize),
+            e.id
+        );
+        out.push(item);
     }
     Ok(out)
 }

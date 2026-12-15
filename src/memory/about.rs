@@ -729,7 +729,7 @@ fn deepest_path_entity(
 }
 
 /// `needle` occurs in `hay` bounded by non-alphanumeric characters or the ends.
-fn contains_word(hay: &str, needle: &str) -> bool {
+pub(crate) fn contains_word(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }

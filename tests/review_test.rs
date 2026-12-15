@@ -353,10 +353,13 @@ fn linking_or_rejecting_clears_unlinked_mentions_and_orphans() {
     };
     store_relations(&mut conn, &[about(&m, &a)], &vis()).unwrap();
     assert!(kinds(&conn, "unlinked").is_empty());
-    assert_eq!(
-        kinds(&conn, "mentions"),
-        vec![("unlinked_mention", m.clone())]
-    );
+    // One item per mentioned entity, listing the memories that name it.
+    let items = queue_items(&conn, "mentions", &vis(), &cfg()).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, "unlinked_mention");
+    assert_eq!(items[0].id, b);
+    assert_eq!(items[0].details["memories"], 1);
+    assert_eq!(items[0].details["listed"][0]["id"], json!(m));
     // Rejecting the mention clears it too.
     delete_relations(
         &mut conn,
