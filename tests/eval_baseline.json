@@ -682,5 +682,94 @@
         "tokens": 0
       }
     ]
+  },
+  {
+    "embedder": "fake",
+    "fixture": "duplicates",
+    "k": 5,
+    "metrics": {
+      "answerable_queries": 2,
+      "correct_state_rate": 1.0,
+      "false_positive_rate": 0.0,
+      "mrr": 1.0,
+      "push_false_positive_rate": 0.0,
+      "push_precision": 0.6666666666666666,
+      "push_recall": 1.0,
+      "recall_at_k": 1.0,
+      "tokens_returned": 440,
+      "unanswerable_queries": 0
+    },
+    "min_similarity": 0.3,
+    "queries": [
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "diff-v2",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "broken diff",
+        "pushed_keys": [
+          "diff-v2",
+          "diff-v1"
+        ],
+        "ranked_keys": [
+          "diff-v2",
+          "diff-v1"
+        ],
+        "returned": 2,
+        "tokens": 280,
+        "top_score": 0.03306005955982783
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "cp-alias",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "cp hangs",
+        "pushed_keys": [
+          "cp-alias"
+        ],
+        "ranked_keys": [
+          "cp-alias"
+        ],
+        "returned": 1,
+        "tokens": 160,
+        "top_score": 0.03333311605771094
+      }
+    ],
+    "review_checks": [
+      {
+        "got": [
+          "diff-v1+diff-v2",
+          "hook-multios+hook-v2",
+          "cp-alias+shell-3"
+        ],
+        "ok": true,
+        "queue": "duplicates"
+      }
+    ],
+    "similar_checks": [
+      {
+        "got": [
+          "diff-v1 (lexical)"
+        ],
+        "key": "diff-v2",
+        "ok": true
+      },
+      {
+        "got": [
+          "hook-multios (lexical)"
+        ],
+        "key": "hook-v2",
+        "ok": true
+      }
+    ]
   }
 ]

@@ -12,6 +12,7 @@ pub mod decay;
 pub mod entities;
 pub mod filters;
 pub mod forget;
+pub mod lexical;
 pub mod list;
 pub mod maintenance;
 pub mod map;
@@ -38,6 +39,16 @@ pub fn embedding_to_bytes(embedding: &[f32]) -> &[u8] {
             std::mem::size_of_val(embedding),
         )
     }
+}
+
+/// Decode a stored sqlite-vec embedding (little-endian f32s).
+pub fn bytes_to_embedding(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
 }
 
 /// Convert a cosine similarity threshold to L2 distance threshold.

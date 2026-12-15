@@ -90,6 +90,27 @@ pub enum Step {
         /// Keys of entities this memory is about.
         #[serde(default)]
         about: Vec<String>,
+        /// Keys that must be in the store's `similar` warnings.
+        #[serde(default)]
+        expect_similar: Vec<String>,
+        /// Keys that must not be in them.
+        #[serde(default)]
+        expect_not_similar: Vec<String>,
+    },
+    /// Read a review queue (`duplicates`) and check which key pairs it lists.
+    Review {
+        at: String,
+        #[serde(default = "default_db")]
+        db: String,
+        queue: String,
+        #[serde(default)]
+        group: Option<String>,
+        /// Pairs that must be listed, in either order.
+        #[serde(default)]
+        expect: Vec<[String; 2]>,
+        /// Pairs that must not be listed.
+        #[serde(default)]
+        absent: Vec<[String; 2]>,
     },
     /// Store a relation between two stored keys (`about` or structural).
     Relate {
@@ -193,6 +214,12 @@ pub struct Report {
     /// Anchor resolutions checked by `anchors` steps.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub anchor_checks: Vec<AnchorCheck>,
+    /// `similar` warnings checked by stores with `expect_similar` / `expect_not_similar`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub similar_checks: Vec<SimilarCheck>,
+    /// Review queues checked by `review` steps.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub review_checks: Vec<ReviewCheck>,
     /// Wall-clock query latency, excluding query embedding. Reported, never compared.
     pub latency_ms: Latency,
 }
@@ -202,6 +229,22 @@ pub struct Report {
 pub struct AnchorCheck {
     pub dir: String,
     pub expected: Vec<String>,
+    pub got: Vec<String>,
+    pub ok: bool,
+}
+
+/// One store's `similar` warnings: the keys reported (with their `via`).
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct SimilarCheck {
+    pub key: String,
+    pub got: Vec<String>,
+    pub ok: bool,
+}
+
+/// One `review` step: the key pairs the queue listed (`a+b`, keys sorted).
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReviewCheck {
+    pub queue: String,
     pub got: Vec<String>,
     pub ok: bool,
 }
@@ -400,6 +443,8 @@ pub fn run_fixture(
     let mut key_order: Vec<(String, String)> = Vec::new();
     let mut dedup_hits = Vec::new();
     let mut anchor_checks = Vec::new();
+    let mut similar_checks = Vec::new();
+    let mut review_checks = Vec::new();
     let mut previous_at: Option<DateTime<Utc>> = None;
     let mut queries = Vec::new();
     let mut latencies = Vec::new();
@@ -427,6 +472,8 @@ pub fn run_fixture(
                 supersedes,
                 metadata,
                 about,
+                expect_similar,
+                expect_not_similar,
                 ..
             } => {
                 let conn = open(&mut dbs, &scratch.0, db)?;
@@ -454,6 +501,9 @@ pub fn run_fixture(
                 new.supersedes = supersedes.as_deref();
                 new.dedup_filter = crate::memory::store::DedupFilter::Visible(&vis);
                 new.visibility = Some(&vis);
+                let retrieval = crate::config::RetrievalConfig::default();
+                new.similar_threshold = Some(retrieval.similar_threshold);
+                new.similar_lexical = Some(retrieval.similar_lexical_score);
                 let (r, _) = crate::memory::store::store_with_links(
                     conn,
                     &new,
@@ -469,6 +519,24 @@ pub fn run_fixture(
                     dedup_hits.push(DedupHit {
                         key: key.clone(),
                         into: into.clone(),
+                    });
+                }
+                if !expect_similar.is_empty() || !expect_not_similar.is_empty() {
+                    let found: Vec<String> = r
+                        .similar
+                        .iter()
+                        .map(|m| key_name(&key_order, &m.id))
+                        .collect();
+                    similar_checks.push(SimilarCheck {
+                        key: key.clone(),
+                        ok: expect_similar.iter().all(|k| found.contains(k))
+                            && !expect_not_similar.iter().any(|k| found.contains(k)),
+                        got: r
+                            .similar
+                            .iter()
+                            .zip(&found)
+                            .map(|(m, k)| format!("{k} ({})", m.via))
+                            .collect(),
                     });
                 }
                 keys.insert(key.clone(), r.id.clone());
@@ -569,6 +637,45 @@ pub fn run_fixture(
                     dir: dir.clone(),
                     ok: &got == expect,
                     expected: expect.clone(),
+                    got,
+                });
+            }
+            Step::Review {
+                db,
+                queue,
+                group,
+                expect,
+                absent,
+                ..
+            } => {
+                if queue != "duplicates" {
+                    bail!("review steps check only the duplicates queue (got {queue:?})");
+                }
+                let conn = open(&mut dbs, &scratch.0, db)?;
+                let vis = visibility(group.as_deref().unwrap_or("default"));
+                let items = crate::memory::review::queue_items(
+                    conn,
+                    queue,
+                    &vis,
+                    &crate::memory::review::ReviewConfig::default(),
+                )?;
+                let pair = |a: &str, b: &str| {
+                    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                    format!("{a}+{b}")
+                };
+                let got: Vec<String> = items
+                    .iter()
+                    .map(|i| {
+                        pair(
+                            &key_name(&key_order, &i.id),
+                            &key_name(&key_order, i.details["other"].as_str().unwrap_or("")),
+                        )
+                    })
+                    .collect();
+                review_checks.push(ReviewCheck {
+                    queue: queue.clone(),
+                    ok: expect.iter().all(|[a, b]| got.contains(&pair(a, b)))
+                        && !absent.iter().any(|[a, b]| got.contains(&pair(a, b))),
                     got,
                 });
             }
@@ -708,8 +815,18 @@ pub fn run_fixture(
         queries,
         dedup_hits,
         anchor_checks,
+        similar_checks,
+        review_checks,
         latency_ms: latency(&mut latencies),
     })
+}
+
+/// The fixture key naming `id` (the first stored), or `?`.
+fn key_name(key_order: &[(String, String)], id: &str) -> String {
+    key_order
+        .iter()
+        .find(|(_, v)| v == id)
+        .map_or_else(|| "?".to_string(), |(k, _)| k.clone())
 }
 
 fn step_at(s: &Step) -> &str {
@@ -718,6 +835,7 @@ fn step_at(s: &Step) -> &str {
         | Step::Relate { at, .. }
         | Step::Seed { at, .. }
         | Step::Anchors { at, .. }
+        | Step::Review { at, .. }
         | Step::Forget { at, .. }
         | Step::Sync { at, .. }
         | Step::Query { at, .. } => at,
@@ -905,6 +1023,24 @@ pub fn format_report(r: &Report) -> String {
             marks.join(", ")
         };
         let _ = writeln!(out, "  - {}: {detail}", q.label);
+    }
+    for c in &r.similar_checks {
+        let _ = writeln!(
+            out,
+            "  similar on {}: [{}] {}",
+            c.key,
+            c.got.join(", "),
+            if c.ok { "ok" } else { "FAILED" }
+        );
+    }
+    for c in &r.review_checks {
+        let _ = writeln!(
+            out,
+            "  {} queue: [{}] {}",
+            c.queue,
+            c.got.join(", "),
+            if c.ok { "ok" } else { "FAILED" }
+        );
     }
     out
 }

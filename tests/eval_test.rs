@@ -5,12 +5,13 @@
 use loci::eval::{HashEmbedder, Report, load_fixture, run_fixture};
 use std::path::Path;
 
-const FIXTURES: [&str; 5] = [
+const FIXTURES: [&str; 6] = [
     "coding_agent",
     "temporal",
     "push_noise",
     "context_map",
     "catalog",
+    "duplicates",
 ];
 
 fn dir() -> &'static Path {

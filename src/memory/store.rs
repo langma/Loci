@@ -28,9 +28,10 @@ pub struct StoreMemoryResult {
     #[serde(skip)]
     pub already_exists: bool,
     /// Active memories of the same type, visible to the storing group, that are similar
-    /// but below the dedup threshold (at most 3, most similar first). A hint to
-    /// re-store with `supersedes` if one of them is now outdated. Best-effort: only
-    /// the 20 nearest vectors are considered. Omitted when empty.
+    /// but not merged (at most 3, most similar first): by vector (cosine in
+    /// `[similar_threshold, dedup_threshold)` among the 20 nearest vectors) or by
+    /// lexical overlap of rare terms (see [`crate::memory::lexical`]). A hint to
+    /// consolidate if one of them says the same thing. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub similar: Vec<SimilarMemory>,
     /// On a supersession: the structural edges and `about` links of the replaced
@@ -47,6 +48,15 @@ pub struct SimilarMemory {
     pub preview: String,
     /// Cosine similarity to the stored content.
     pub similarity: f64,
+    /// What found it: `vector`, `lexical` or `both`.
+    pub via: &'static str,
+    /// Lexical score (IDF-weighted share of the new text's rare terms it contains),
+    /// when the lexical channel matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lexical: Option<f64>,
+    /// The match's group (`source_group`), when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// Maximum entries in [`StoreMemoryResult::similar`].
@@ -83,6 +93,9 @@ pub struct NewMemory<'a> {
     /// Report near-duplicates with cosine in `[similar_threshold, dedup_threshold)` in
     /// the result. `None` (import, sync, maintenance) skips the check.
     pub similar_threshold: Option<f64>,
+    /// Also report memories whose lexical score reaches this (requires
+    /// `similar_threshold`). `None` turns the lexical channel off.
+    pub similar_lexical: Option<f64>,
     /// Which neighbours similarity dedup may update.
     pub dedup_filter: DedupFilter<'a>,
     /// The caller's policy, for name-based entity dedup. `None`: the wall rule.
@@ -141,6 +154,7 @@ impl<'a> NewMemory<'a> {
             emit: true,
             initial_last_accessed: None,
             similar_threshold: None,
+            similar_lexical: None,
             dedup_filter: DedupFilter::Any,
             visibility: None,
             author: crate::memory::catalog::Author::System,
@@ -353,16 +367,37 @@ pub(crate) fn store_new_memory_tx(
 
     // 4. Similar-but-distinct warnings (local hint only; nothing is written)
     let similar = match new.similar_threshold {
-        Some(lo) => similar_matches(
-            &neighbors,
-            memory_type,
-            &new.visibility
+        Some(lo) => {
+            let vis = new
+                .visibility
                 .cloned()
-                .unwrap_or_else(|| Visibility::wall(new.group.unwrap_or_default())),
-            lo,
-            dedup_threshold.unwrap_or(1.0),
-            new.supersedes,
-        ),
+                .unwrap_or_else(|| Visibility::wall(new.group.unwrap_or_default()));
+            let vector = similar_matches(
+                &neighbors,
+                memory_type,
+                &vis,
+                lo,
+                dedup_threshold.unwrap_or(1.0),
+                new.supersedes,
+            );
+            match new.similar_lexical {
+                Some(min) => with_lexical(
+                    tx,
+                    vector,
+                    new.content,
+                    embedding,
+                    memory_type,
+                    &vis,
+                    min,
+                    new.supersedes,
+                )?,
+                None => {
+                    let mut v = vector;
+                    v.truncate(MAX_SIMILAR);
+                    v
+                }
+            }
+        }
         None => Vec::new(),
     };
 
@@ -527,13 +562,85 @@ fn similar_matches(
         .filter(|n| vis.sees(&n.scope, n.source_group.as_deref()))
         .map(|n| (n, l2_to_cosine(n.distance)))
         .filter(|(_, cos)| *cos >= lo && *cos < hi)
-        .take(MAX_SIMILAR)
         .map(|(n, cos)| SimilarMemory {
             id: n.id.clone(),
             preview: crate::memory::search::truncate_preview(&n.content, 100),
             similarity: cos,
+            via: "vector",
+            lexical: None,
+            group: n.source_group.clone(),
         })
         .collect()
+}
+
+/// Add the lexical channel to the vector warnings: active visible memories of the same
+/// type sharing the new text's rare terms with a score of at least `min`. Merged by ID
+/// (`via: both`), most similar (cosine) first, at most [`MAX_SIMILAR`].
+#[allow(clippy::too_many_arguments)]
+fn with_lexical(
+    conn: &Connection,
+    mut out: Vec<SimilarMemory>,
+    content: &str,
+    embedding: &[f32],
+    memory_type: MemoryType,
+    vis: &Visibility,
+    min: f64,
+    exclude: Option<&str>,
+) -> Result<Vec<SimilarMemory>> {
+    let mut corpus = crate::memory::lexical::Corpus::load(conn)?;
+    let me = corpus.add("", memory_type.as_str(), content);
+    for (j, score) in corpus.neighbours(me) {
+        let c = &corpus.docs[j];
+        if Some(c.id.as_str()) == exclude
+            || !vis.sees(&c.scope, c.source_group.as_deref())
+            || score < min
+        {
+            continue;
+        }
+        if let Some(v) = out.iter_mut().find(|v| v.id == c.id) {
+            v.via = "both";
+            v.lexical = Some(score);
+            continue;
+        }
+        let Some(cos) = stored_cosine(conn, &c.id, embedding)? else {
+            continue;
+        };
+        out.push(SimilarMemory {
+            id: c.id.clone(),
+            preview: crate::memory::search::truncate_preview(&c.content, 100),
+            similarity: cos,
+            via: "lexical",
+            lexical: Some(score),
+            group: c.source_group.clone(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out.truncate(MAX_SIMILAR);
+    Ok(out)
+}
+
+/// Cosine between `embedding` and a stored memory's vector (both unit length).
+pub(crate) fn stored_cosine(conn: &Connection, id: &str, embedding: &[f32]) -> Result<Option<f64>> {
+    use rusqlite::OptionalExtension;
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT embedding FROM memories_vec WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(blob.map(|b| {
+        super::bytes_to_embedding(&b)
+            .iter()
+            .zip(embedding)
+            .map(|(x, e)| f64::from(*x) * f64::from(*e))
+            .sum()
+    }))
 }
 
 /// Bump an existing memory's confidence and access count (dedup match). A dedup hit

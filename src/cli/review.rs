@@ -14,11 +14,7 @@ pub fn review(
 ) -> Result<()> {
     let conn = crate::db::open_database(config.resolved_db_path())?;
     let vis = config.visibility(group.unwrap_or(&config.storage.default_group));
-    let cfg = crate::memory::review::ReviewConfig {
-        link_allow: config.map.link_allow.clone(),
-        link_deny: config.map.link_deny.clone(),
-        anchors: config.map.anchors.values().flatten().cloned().collect(),
-    };
+    let cfg = crate::memory::review::ReviewConfig::from_config(config);
     match queue {
         None => {
             let s = crate::memory::review::summary(&conn, &vis, &cfg)?;

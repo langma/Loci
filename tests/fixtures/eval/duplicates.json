@@ -1,0 +1,268 @@
+{
+ "name": "duplicates",
+ "k": 5,
+ "steps": [
+  {
+   "op": "store",
+   "at": "2026-12-01T09:00:00Z",
+   "key": "filler-0",
+   "type": "semantic",
+   "content": "The user wants commit messages that say why a change was made, not only what changed."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:01:00Z",
+   "key": "filler-1",
+   "type": "procedural",
+   "content": "The payments team rotates on-call every Monday morning; the handover note goes in the team channel."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:02:00Z",
+   "key": "filler-2",
+   "type": "semantic",
+   "content": "To deploy the staging API, run make deploy-staging and wait for the health check to pass."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:03:00Z",
+   "key": "filler-3",
+   "type": "procedural",
+   "content": "The user prefers short answers with the command first and the explanation after it."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:04:00Z",
+   "key": "filler-4",
+   "type": "semantic",
+   "content": "Release notes are written from the merged pull requests of the week, grouped by service."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:05:00Z",
+   "key": "filler-5",
+   "type": "procedural",
+   "content": "The design review meets on Thursdays; send the document a day before so people can read it."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:06:00Z",
+   "key": "filler-6",
+   "type": "semantic",
+   "content": "When the build cache is stale, the first build after a branch switch takes about ten minutes."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:07:00Z",
+   "key": "filler-7",
+   "type": "procedural",
+   "content": "The analytics dashboard refreshes every hour from the warehouse export."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:08:00Z",
+   "key": "filler-8",
+   "type": "semantic",
+   "content": "New services need an owner team and an on-call rotation before the first production deploy."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:09:00Z",
+   "key": "filler-9",
+   "type": "procedural",
+   "content": "The user reads email in the morning and prefers chat for anything urgent."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:10:00Z",
+   "key": "filler-10",
+   "type": "semantic",
+   "content": "Integration tests use temporary databases and never the developer's real data."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:11:00Z",
+   "key": "filler-11",
+   "type": "procedural",
+   "content": "The mobile app ships every two weeks; a hotfix needs approval from the release manager."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:12:00Z",
+   "key": "shell-0",
+   "type": "procedural",
+   "content": "Shell pitfall in the agent Bash tool (zsh): a heredoc with an unquoted EOF expands $variables; quote the delimiter to keep the text literal."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:13:00Z",
+   "key": "shell-1",
+   "type": "procedural",
+   "content": "Shell pitfall in the agent Bash tool (zsh): rm -i is not aliased, but a glob with no match is an error in zsh; use setopt nullglob or quote the pattern."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:14:00Z",
+   "key": "shell-2",
+   "type": "procedural",
+   "content": "Shell pitfall in the agent Bash tool on the laptop (zsh): sed -i needs an empty suffix argument on macOS, sed -i '' -e, unlike GNU sed."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:15:00Z",
+   "key": "shell-3",
+   "type": "procedural",
+   "content": "Shell pitfall in the agent Bash tool (zsh): noclobber makes > fail on an existing file; use >| to overwrite on purpose."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:16:00Z",
+   "key": "shell-4",
+   "type": "procedural",
+   "content": "In the agent Bash tool the shell is zsh, not bash: arrays start at 1 and word splitting of unquoted variables does not happen."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:17:00Z",
+   "key": "cp-alias",
+   "type": "procedural",
+   "content": "Shell hurdle on the laptop (zsh, 2026-12-10): `cp` is aliased to `cp -i` and `noclobber` is set, so `cp src dst` over an existing file hangs on an interactive prompt or silently doesn't overwrite, and `cat > existing` fails with \"file exists\". In agent Bash calls use `\\cp -f` to overwrite and `>|` to clobber, or write files with python/the Write tool. Verify a restore by grepping the restored file afterwards."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:18:00Z",
+   "key": "hook-multios",
+   "type": "procedural",
+   "content": "Testing `loci hook` output from the Bash tool on the laptop (zsh, hit 2026-12-09): the shell is zsh with MULTIOS, so `cmd 2>&1 >/dev/null | grep` sends stdout to both the pipe and /dev/null instead of only stderr, and loops combining `2>/dev/null | python3 -c ...` with $RANDOM gave misleading \"(nothing)\" results that looked like a hook bug. Fix: redirect stdout and stderr to separate files (`>out 2>err`) and inspect those."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:19:00Z",
+   "key": "worktree",
+   "type": "procedural",
+   "content": "Git worktree lesson: a branch checked out in one worktree cannot be checked out in another; remove the stale worktree with git worktree remove, then prune."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:20:00Z",
+   "key": "cargo-disk",
+   "type": "procedural",
+   "content": "When the laptop disk fills up during builds, delete the cargo target directory and the incremental caches before starting parallel builds."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:21:00Z",
+   "key": "clippy-pipe",
+   "type": "procedural",
+   "content": "Shell pitfall: cargo clippy piped into head always exits 0, so a following && commit runs even when clippy fails. Set pipefail or gate on clippy without the pipe."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:22:00Z",
+   "key": "sqlite-wal",
+   "type": "procedural",
+   "content": "sqlite3 -readonly fails with unable to open database file on a WAL database copy that has no -shm or -wal files next to it; open the copy read-write instead."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:23:00Z",
+   "key": "pnpm",
+   "type": "semantic",
+   "content": "The user prefers pnpm over npm for installing JavaScript packages."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:24:00Z",
+   "key": "review-style",
+   "type": "semantic",
+   "content": "The user wants code reviews to be short, critical and focused on simplicity."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:25:00Z",
+   "key": "diff-v1",
+   "type": "procedural",
+   "content": "Shell pitfall in the agent Bash tool on the laptop (zsh, 2026-12-14): diff resolves to a broken zsh autoload function and fails with \"(eval):1: diff: function definition file not found\". Call /usr/bin/diff explicitly, or use comm or cmp. Note that /usr/bin/diff exits 1 when the files differ, so a following && chain stops."
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:26:00Z",
+   "key": "diff-v2",
+   "type": "procedural",
+   "content": "On the laptop the zsh used by the agent Bash tool has a broken diff (it fails with \"(eval):1: diff: function definition file not found\", an autoload stub with no definition). Use command diff or /usr/bin/diff, or cmp -s, instead of bare diff. Same family as the cp alias to cp -i, which hangs: prefer command <tool> for coreutils in this shell.",
+   "expect_similar": [
+    "diff-v1"
+   ],
+   "expect_not_similar": [
+    "cp-alias",
+    "hook-multios"
+   ]
+  },
+  {
+   "op": "store",
+   "at": "2026-12-01T09:27:00Z",
+   "key": "hook-v2",
+   "type": "procedural",
+   "content": "Checking what loci hook prints, from the Bash tool: zsh MULTIOS duplicates a redirected stdout into the pipe, so cmd 2>&1 >/dev/null | grep still sees stdout. Use bash -c for such tests.",
+   "expect_not_similar": [
+    "diff-v1",
+    "cp-alias"
+   ]
+  },
+  {
+   "op": "review",
+   "at": "2026-12-01T09:28:00Z",
+   "queue": "duplicates",
+   "expect": [
+    [
+     "diff-v1",
+     "diff-v2"
+    ]
+   ],
+   "absent": [
+    [
+     "diff-v2",
+     "cp-alias"
+    ],
+    [
+     "diff-v1",
+     "cp-alias"
+    ],
+    [
+     "diff-v1",
+     "hook-multios"
+    ],
+    [
+     "diff-v2",
+     "hook-multios"
+    ],
+    [
+     "hook-v2",
+     "cp-alias"
+    ]
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-12-01T09:29:00Z",
+   "label": "broken diff",
+   "query": "diff fails with function definition file not found",
+   "expect": [
+    {
+     "key": "diff-v2"
+    }
+   ]
+  },
+  {
+   "op": "query",
+   "at": "2026-12-01T09:30:00Z",
+   "label": "cp hangs",
+   "query": "cp is aliased to cp -i and hangs on an existing file",
+   "expect": [
+    {
+     "key": "cp-alias"
+    }
+   ]
+  }
+ ]
+}

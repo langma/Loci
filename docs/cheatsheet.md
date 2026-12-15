@@ -15,7 +15,7 @@ Quick reference for all Loci MCP tools, CLI commands, hooks and configuration. A
 | `memory_context` | A bounded working set: pinned memories, then top facts and procedures |
 | `store_relation` | Link entities (`owns`, `part_of`, ...) or link any memory `about` an entity; batches of 100 |
 | `delete_relation` | Delete a relation by ID, or reject an `about` pair for good; batches of 100 |
-| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned |
+| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned, duplicates |
 | `consolidate_memories` | Commit a summary the agent wrote from existing memories |
 
 ---
@@ -71,7 +71,7 @@ Store a new memory or update an existing near-duplicate.
 
 > **Dedup:** If content is ≥0.92 cosine similar to an existing same-type memory, the existing one is updated (confidence boosted, timestamp bumped) instead of creating a duplicate. Skipped when `supersedes` is set.
 
-> **Similar:** Active same-type memories visible to your group with cosine in `[0.80, 0.92)` come back as `similar: [{id, preview, similarity}]` (at most 3). The new memory is already stored: if it replaces one of them, call `consolidate_memories` with both IDs, the current text and `supersede_sources: true` (storing again with `supersedes` would leave two copies). Omitted when empty.
+> **Similar:** Active same-type memories visible to your group with cosine in `[0.80, 0.92)` come back as `similar: [{id, preview, similarity, via, lexical, group}]` (at most 3), and so do memories sharing enough rare words and word pairs with the new text (`via: lexical`), which catches paraphrases. The new memory is already stored: if it replaces one of them, call `consolidate_memories` with both IDs, the current text and `supersede_sources: true` (storing again with `supersedes` would leave two copies). Omitted when empty.
 
 ---
 
@@ -379,6 +379,7 @@ recall_token_budget = 4000     # Max tokens in response
 rrf_k = 60                     # RRF merge constant
 dedup_threshold = 0.92         # Cosine sim for dedup gate
 similar_threshold = 0.80       # store_memory reports [this, dedup) as `similar`
+similar_lexical_score = 0.4    # ...plus lexical matches of shared rare terms; 0 = off
 min_similarity = 0.3           # Recall drops non-keyword results below this cosine; 0 = off
 confidence_weight = 0.5        # Ranking: rrf * (1 - w + w * effective confidence)
 candidate_limit = 50           # Candidates per channel before filtering (1-4096)

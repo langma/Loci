@@ -63,11 +63,7 @@ pub fn doctor(config: &LociConfig) -> Result<()> {
     }
 
     let vis = config.visibility(&config.storage.default_group);
-    let cfg = crate::memory::review::ReviewConfig {
-        link_allow: config.map.link_allow.clone(),
-        link_deny: config.map.link_deny.clone(),
-        anchors: config.map.anchors.values().flatten().cloned().collect(),
-    };
+    let cfg = crate::memory::review::ReviewConfig::from_config(config);
     let review = crate::memory::review::summary(&conn, &vis, &cfg)?;
     println!();
     println!(

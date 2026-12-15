@@ -226,6 +226,10 @@ pub struct RetrievalConfig {
     /// Query recall drops candidates no keyword channel matched whose vector cosine
     /// is below this, `[0, 1]` (default 0.3; 0 keeps every candidate).
     pub min_similarity: f64,
+    /// `store_memory` also reports memories sharing the new text's rare terms with a
+    /// lexical score of at least this, and the `duplicates` review queue pairs them,
+    /// `(0, 1]`, or 0 to turn the lexical channel off (default 0.4).
+    pub similar_lexical_score: f64,
 }
 
 /// Memory lifecycle management settings.
@@ -318,6 +322,7 @@ impl Default for RetrievalConfig {
             candidate_limit: crate::memory::search::DEFAULT_CANDIDATE_LIMIT,
             similar_threshold: 0.80,
             min_similarity: crate::memory::search::DEFAULT_MIN_SIMILARITY,
+            similar_lexical_score: 0.4,
         }
     }
 }
@@ -402,6 +407,12 @@ impl LociConfig {
         if !(t.is_finite() && t > 0.0 && t <= 1.0) {
             anyhow::bail!(
                 "invalid config: retrieval.similar_threshold must be a number in (0, 1] (got {t})"
+            );
+        }
+        let l = self.retrieval.similar_lexical_score;
+        if !(l.is_finite() && (0.0..=1.0).contains(&l)) {
+            anyhow::bail!(
+                "invalid config: retrieval.similar_lexical_score must be a number in [0, 1] (got {l})"
             );
         }
         let w = self.retrieval.confidence_weight;

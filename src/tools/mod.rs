@@ -63,7 +63,7 @@ impl LociTools {
 
     /// Store a new memory in the cognitive memory system.
     #[tool(
-        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates. The new memory is already stored; if it replaces one of them, call consolidate_memories with source_ids [new ID, old ID], the current text and supersede_sources true, so one active memory remains (storing it again with `supersedes` would leave two copies). To replace a known fact, recall it first and store once with `supersedes`. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. Entities with `metadata.catalog` are written by `loci map seed`: to change one, supersede it with its current content and only `metadata.local` (`aliases`, `paths`) changed. For procedural lessons, cover what applies of: trigger, environment (tool/OS/version), failure, fix, verification, limits, source."
+        description = "Store a new memory. Types: episodic (events/experiences), semantic (facts/knowledge), procedural (how-to/processes), entity (people/places/things). The response may include `similar`: existing active memories that are close but not duplicates, by vector or by shared rare words and phrases (`via`). The new memory is already stored; if it replaces one of them, call consolidate_memories with source_ids [new ID, old ID], the current text and supersede_sources true, so one active memory remains (storing it again with `supersedes` would leave two copies). To replace a known fact, recall it first and store once with `supersedes`. Optional metadata conventions: `source` (where this came from: a file path, URL, ticket or commit; at most 512 characters, never a credential), `event_at` (ISO 8601, when it happened), `tags` and `aliases` (arrays of strings). They are fixed at creation; to change them, supersede the memory. Entities with `metadata.catalog` are written by `loci map seed`: to change one, supersede it with its current content and only `metadata.local` (`aliases`, `paths`) changed. For procedural lessons, cover what applies of: trigger, environment (tool/OS/version), failure, fix, verification, limits, source."
     )]
     pub async fn store_memory(
         &self,
@@ -186,6 +186,7 @@ impl LociTools {
         let db = Arc::clone(&self.db);
         let dedup_threshold = self.config.retrieval.dedup_threshold;
         let similar_threshold = self.config.retrieval.similar_threshold;
+        let similar_lexical = self.config.retrieval.similar_lexical_score;
         let content = params.content;
         let metadata = params.metadata;
         let supersedes = params.supersedes;
@@ -205,6 +206,7 @@ impl LociTools {
             );
             new.supersedes = supersedes.as_deref();
             new.similar_threshold = Some(similar_threshold);
+            new.similar_lexical = (similar_lexical > 0.0).then_some(similar_lexical);
             new.dedup_filter = crate::memory::store::DedupFilter::Visible(&vis);
             new.visibility = Some(&vis);
             new.author = crate::memory::catalog::Author::Agent;
@@ -836,18 +838,7 @@ impl LociTools {
             .group
             .unwrap_or_else(|| self.config.storage.default_group.clone());
         let vis = self.config.visibility(&group);
-        let cfg = crate::memory::review::ReviewConfig {
-            link_allow: self.config.map.link_allow.clone(),
-            link_deny: self.config.map.link_deny.clone(),
-            anchors: self
-                .config
-                .map
-                .anchors
-                .values()
-                .flatten()
-                .cloned()
-                .collect(),
-        };
+        let cfg = crate::memory::review::ReviewConfig::from_config(&self.config);
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
             let conn = db

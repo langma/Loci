@@ -362,7 +362,7 @@ Store a new memory or update an existing one.
    Deduplication check otherwise (skipped when `supersedes` is provided, because a correction is usually very similar to the fact it corrects): take the 20 nearest vectors and pick the closest one that is the same type, active, **visible to the caller under the policy**, and within cosine similarity ≥ `retrieval.dedup_threshold` (0.92)
    - If match found: update existing memory's `updated_at` and `last_accessed` (restarting its decay clock), boost confidence by 0.1 (cap 1.0), increment `access_count`; content is not changed. Log an `update` audit entry. Return existing memory ID with `deduplicated: true`. No replication op is emitted.
    - If no match: insert new memory (UUID v7), FTS entry, and vector embedding
-   - Near-duplicate warnings (same KNN window): active memories of the same type, visible to the storing group (global, or group-scoped in it), with cosine in `[retrieval.similar_threshold, retrieval.dedup_threshold)` (default `[0.80, 0.92)`), excluding the `supersedes` target. At most 3, most similar first, returned as `similar`. Best-effort: only the 20 nearest vectors are considered, so many closer ineligible rows can hide a match. Cosine is recovered from L2 distance as `1 − d²/2`. Import, sync and maintenance inserts skip this.
+   - Near-duplicate warnings (same KNN window): active memories of the same type, visible to the storing group (global, or group-scoped in it), with cosine in `[retrieval.similar_threshold, retrieval.dedup_threshold)` (default `[0.80, 0.92)`), excluding the `supersedes` target. At most 3, most similar first, returned as `similar`. Best-effort: only the 20 nearest vectors are considered, so many closer ineligible rows can hide a match. Cosine is recovered from L2 distance as `1 − d²/2`. A lexical channel adds paraphrases the embedding misses: a text's terms are its words (3+ characters, not all digits) and adjacent word pairs; a term is rare when 2 to max(3, 1% of the corpus) active memories hold it (the new text counted). Two memories' lexical score is the IDF weight of the rare terms they share over the smaller of their rare-term weights, and needs at least 5 shared rare terms; memories with a score ≥ `retrieval.similar_lexical_score` (default 0.4, 0 = off) are added. Each item carries `via` (`vector`, `lexical` or `both`), `similarity` (cosine, also for lexical matches), `lexical` (the score, when it matched) and `group` (the match's group). Visibility follows the caller's policy, so in rank mode matches in other groups are included. The dedup gate stays vector-only. Import, sync and maintenance inserts skip this.
 4. If `supersedes` provided: set old memory's `superseded_by` to new ID and log a `supersede` audit entry
 5. Write a `create` audit log entry
 6. Append replication ops to `op_log`: `memory.put` for the new memory and, if superseding, `memory.supersede` (see [Sync Between Machines](#sync-between-machines))
@@ -697,7 +697,7 @@ Read-only maintenance queues; fixes go through the ordinary write tools, and a f
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `queue` | string | no | — | `structure`, `unlinked`, `mentions` or `orphaned`. Without it: counts per queue (errors, warnings, to do), `structure_clean` and the effective policy |
+| `queue` | string | no | — | `structure`, `unlinked`, `mentions`, `orphaned` or `duplicates`. Without it: counts per queue (errors, warnings, to do), `structure_clean` and the effective policy |
 | `cursor` | string | no | — | `next_cursor` from the previous page; bound to the queue and policy |
 | `group` | string | no | `storage.default_group` | Caller's group |
 
@@ -709,6 +709,7 @@ A page is at most 16 KiB serialized, envelope and cursor included; a lone item t
 | `unlinked` | An active fact or procedure with no effective link, with `suggested_about` (name mentions, then provenance: tags equal to a name or alias, and `<repo>/<path>` or GitHub URLs in `metadata.source` or content, the deepest path entity first); done once every entity it names is linked or rejected |
 | `mentions` | A linked memory naming an entity it has no pair with (neither linked nor rejected) |
 | `orphaned` | An effective link on a superseded memory whose terminal active successor has neither that link nor its rejection, and that no version in between linked or rejected; one item per pair. Supersessions carry links, so these come from data written before 0.10.3 |
+| `duplicates` | Active same-type pairs (entities excepted; `structure` checks their names) with cosine ≥ `retrieval.similar_threshold` or a lexical score ≥ `retrieval.similar_lexical_score` (as for `similar`), each pair once under its newer member with `other`, `similarity`, `lexical` and `via`, most similar first (`created_at` is empty: the order is by similarity). A consolidation and its own `derived_from` sources are not a pair. Fix: `consolidate_memories` with both IDs and `supersede_sources: true` when they say the same thing |
 
 `loci review [queue] [--cursor C] [--json]` prints the same pages. `loci doctor` prints the counts and the policy, and exits non-zero when `structure` has errors. A `duplicates` queue (identical content, supersession forks) is deferred; `memory_stats`, `consolidate_memories` and `forget_memory` cover it meanwhile.
 
@@ -873,6 +874,7 @@ relation_preview_limit = 10                     # Max relation previews per enti
 confidence_weight = 0.5                         # Ranking weight of effective confidence, [0, 1]
 candidate_limit = 50                            # Min candidates per channel before filtering
 similar_threshold = 0.80                        # store_memory reports cosine in [this, dedup_threshold) as `similar`
+similar_lexical_score = 0.4                     # ...and lexical scores >= this (shared rare words and word pairs); 0 = off
 min_similarity = 0.3                            # Query relevance floor for results no keyword matched, [0, 1]; 0 = off
 
 [maintenance]
@@ -1011,7 +1013,7 @@ loci doctor                    # Schema version, model match, row counts, integr
 loci doctor --rebuild-index    # Rebuild the alias/tag index first (repair only)
 loci relation rm <id>          # Delete a relation (replicates; the ID never comes back)
 loci context [--group G] [--budget N] [--json]  # Working-set block: pins, then top facts and procedures
-loci review [QUEUE] [--cursor C] [--group G] [--json]  # memory_review queues: counts, or one page of structure|unlinked|mentions|orphaned
+loci review [QUEUE] [--cursor C] [--group G] [--json]  # memory_review queues: counts, or one page of structure|unlinked|mentions|orphaned|duplicates
 loci map seed <snapshot.json>... [--dry-run]  # Catalog rows from source snapshots, one transaction; JSON report
 loci pin add|rm <id>, pin ls   # Local pins for the context block (never replicated)
 loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop

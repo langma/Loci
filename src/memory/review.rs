@@ -15,7 +15,13 @@ use super::entities::{self, KINDS, Resolution};
 use super::visibility::Visibility;
 
 /// Queues, in the order counts are reported.
-pub const QUEUES: [&str; 4] = ["structure", "unlinked", "mentions", "orphaned"];
+pub const QUEUES: [&str; 5] = [
+    "structure",
+    "unlinked",
+    "mentions",
+    "orphaned",
+    "duplicates",
+];
 /// Serialized page bound.
 pub const PAGE_BYTES: usize = 16 * 1024;
 /// Preview length per item.
@@ -135,12 +141,43 @@ fn decode(s: &str) -> Option<Cursor> {
 }
 
 /// Settings the queues need.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ReviewConfig {
     pub link_allow: Vec<String>,
     pub link_deny: Vec<String>,
     /// Every handle in `[map.anchors]`, checked from config alone.
     pub anchors: Vec<String>,
+    /// `duplicates`: pairs with at least this cosine (`retrieval.similar_threshold`).
+    pub similar_threshold: f64,
+    /// `duplicates`: pairs with at least this lexical score
+    /// (`retrieval.similar_lexical_score`; 0 turns the lexical channel off).
+    pub similar_lexical_score: f64,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        let r = crate::config::RetrievalConfig::default();
+        Self {
+            link_allow: Vec::new(),
+            link_deny: Vec::new(),
+            anchors: Vec::new(),
+            similar_threshold: r.similar_threshold,
+            similar_lexical_score: r.similar_lexical_score,
+        }
+    }
+}
+
+impl ReviewConfig {
+    /// The queue settings of a loaded configuration.
+    pub fn from_config(c: &crate::config::LociConfig) -> Self {
+        Self {
+            link_allow: c.map.link_allow.clone(),
+            link_deny: c.map.link_deny.clone(),
+            anchors: c.map.anchors.values().flatten().cloned().collect(),
+            similar_threshold: c.retrieval.similar_threshold,
+            similar_lexical_score: c.retrieval.similar_lexical_score,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -255,6 +292,7 @@ pub fn queue_items(
         "unlinked" => unlinked(conn, &mems, vis, cfg)?,
         "mentions" => mentions(conn, &mems, vis, cfg)?,
         "orphaned" => orphaned(conn, &mems, vis)?,
+        "duplicates" => duplicates(conn, &mems, cfg)?,
         other => bail!(
             "unknown queue {other:?}: expected one of {}",
             QUEUES.join(", ")
@@ -940,4 +978,131 @@ fn decided_downstream(
         at = next;
     }
     about::has_pair(conn, successor, entity)
+}
+
+/// Embedding of a memory, if it has one.
+fn embedding_of(conn: &Connection, id: &str) -> Result<Option<Vec<f32>>> {
+    use rusqlite::OptionalExtension;
+    let blob: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT embedding FROM memories_vec WHERE id = ?1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    Ok(blob.map(|b| super::bytes_to_embedding(&b)))
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(*x) * f64::from(*y))
+        .sum()
+}
+
+/// IDs in `metadata.derived_from`.
+fn derived_from(m: &Mem) -> Vec<&str> {
+    m.metadata
+        .as_ref()
+        .and_then(|v| v.get("derived_from"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// Active same-type pairs (entities excepted: `structure` checks their names) with
+/// cosine of at least `similar_threshold` or a lexical score of at least
+/// `similar_lexical_score` in either direction. Each pair once, under its newer member,
+/// most similar first. A consolidation and its own sources are not a pair.
+fn duplicates(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec<ReviewItem>> {
+    use super::lexical;
+    let active: Vec<&Mem> = mems
+        .iter()
+        .filter(|m| m.active() && m.memory_type != "entity")
+        .collect();
+    let mut emb: Vec<Option<Vec<f32>>> = Vec::with_capacity(active.len());
+    for m in &active {
+        emb.push(embedding_of(conn, &m.id)?);
+    }
+    // (i, j) with i < j -> (cosine, lexical)
+    let mut pairs: BTreeMap<(usize, usize), (f64, Option<f64>)> = BTreeMap::new();
+    for i in 0..active.len() {
+        let Some(a) = &emb[i] else { continue };
+        for j in i + 1..active.len() {
+            if active[i].memory_type != active[j].memory_type {
+                continue;
+            }
+            let Some(b) = &emb[j] else { continue };
+            let cos = dot(a, b);
+            if cos >= cfg.similar_threshold {
+                pairs.insert((i, j), (cos, None));
+            }
+        }
+    }
+    if cfg.similar_lexical_score > 0.0 {
+        // Rarity counts over every active memory, visible or not, as on the store path.
+        let mut corpus = lexical::Corpus::load(conn)?;
+        let at: HashMap<&str, usize> = active
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.as_str(), i))
+            .collect();
+        let docs: Vec<(usize, usize)> = corpus
+            .docs
+            .iter()
+            .enumerate()
+            .filter_map(|(d, doc)| at.get(doc.id.as_str()).map(|&i| (d, i)))
+            .collect();
+        for (d, i) in docs {
+            for (e, score) in corpus.neighbours(d) {
+                let Some(&j) = at.get(corpus.docs[e].id.as_str()) else {
+                    continue;
+                };
+                if j <= i || score < cfg.similar_lexical_score {
+                    continue;
+                }
+                let cos = match (&emb[i], &emb[j]) {
+                    (Some(a), Some(b)) => dot(a, b),
+                    _ => 0.0,
+                };
+                pairs.entry((i, j)).or_insert((cos, None)).1 = Some(score);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for ((i, j), (cos, lex)) in pairs {
+        let (a, b) = (active[i], active[j]);
+        if derived_from(a).contains(&b.id.as_str()) || derived_from(b).contains(&a.id.as_str()) {
+            continue;
+        }
+        let (newer, older) =
+            if (a.created_at.as_str(), a.id.as_str()) >= (b.created_at.as_str(), b.id.as_str()) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+        let via = match (cos >= cfg.similar_threshold, lex.is_some()) {
+            (true, true) => "both",
+            (true, false) => "vector",
+            _ => "lexical",
+        };
+        let mut item = newer.item(
+            "duplicate_pair",
+            "todo",
+            json!({
+                "other": older.id,
+                "other_preview": super::search::truncate_preview(&older.content, 100),
+                "other_group": older.source_group,
+                "similarity": cos,
+                "lexical": lex,
+                "via": via,
+                "fix": "if they say the same thing: consolidate_memories with both IDs, the merged text and supersede_sources true"
+            }),
+        );
+        // Most similar first: the order lives in the key, under an empty created_at.
+        let rank = ((1.0 - cos.clamp(-1.0, 1.0)) * 1e8) as u64;
+        item.created_at = String::new();
+        item.key = format!("{rank:010}:{}:{}", newer.id, older.id);
+        out.push(item);
+    }
+    Ok(out)
 }

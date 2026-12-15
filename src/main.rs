@@ -92,7 +92,7 @@ enum Command {
         #[command(subcommand)]
         command: MapCommand,
     },
-    /// Maintenance queues (structure, unlinked, mentions, orphaned); counts without a
+    /// Maintenance queues (structure, unlinked, mentions, orphaned, duplicates); counts without a
     /// queue. Read-only; fixes go through the MCP write tools
     Review {
         /// Queue to page through

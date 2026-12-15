@@ -120,6 +120,7 @@ loci/
 │   │   ├── push.rs                # Push context for client hooks (novelty, abstention, follow-up)
 │   │   ├── metadata.rs            # source/event_at/tags/aliases conventions
 │   │   ├── filters.rs             # Date and metadata filters
+│   │   ├── lexical.rs             # Rare-term overlap for similar warnings and the duplicates queue
 │   │   ├── list.rs                # Keyset-paginated browsing
 │   │   ├── terms.rs               # Alias/tag FTS index
 │   │   └── maintenance.rs         # Compaction, promotion, cleanup
