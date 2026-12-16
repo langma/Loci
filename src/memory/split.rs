@@ -11,7 +11,7 @@
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::store::{
     NewMemory, set_superseded, store_new_memory_tx, validate_supersede_target, write_audit_log,
@@ -238,17 +238,21 @@ pub fn split(
         crate::memory::visibility::Visibility::new("", crate::memory::visibility::Mode::Rank, &[]);
     let mut carried_links = Vec::new();
     let mut hidden_links = 0;
-    for l in super::about::effective_links(&tx, id, &all)? {
+    // Errors here may concern entities the caller can't see: logged in full, returned
+    // without their IDs.
+    let hidden = |e: anyhow::Error| {
+        tracing::warn!(error = %e, source = id, "split: carrying the source's links failed");
+        anyhow::anyhow!("a link of the source to an entity outside your group could not be carried")
+    };
+    let leftover = super::about::effective_links(&tx, id, &all).map_err(hidden)?;
+    for l in leftover {
         if named.contains(&l.entity) {
             continue;
         }
         // An error about an entity the caller can't see must not name it.
         let visible = sees(&tx, &l.entity, vis)?;
         if let Err(e) = super::about::link_tx(&tx, &first, &l.entity, &all) {
-            if visible {
-                return Err(e);
-            }
-            bail!("a link of the source to an entity outside your group could not be carried");
+            return Err(if visible { e } else { hidden(e) });
         }
         if visible {
             atoms[0].about.push(l.entity.clone());
@@ -293,13 +297,28 @@ pub fn split(
     })
 }
 
+/// Atom IDs by the memory they were split from: one scan, for callers that look up
+/// many sources.
+pub fn split_map(conn: &Connection) -> Result<HashMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, json_extract(metadata, '$.split_from') FROM memories \
+         WHERE json_valid(metadata) AND json_type(metadata, '$.split_from') = 'text'",
+    )?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, from) = row?;
+        map.entry(from).or_default().push(id);
+    }
+    Ok(map)
+}
+
 /// The current versions of the atoms split from `id`, for review queues: an atom
 /// corrected, re-filed or split again later still counts, through its heads.
-pub fn atoms_of(conn: &Connection, id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id FROM memories WHERE json_valid(metadata) \
-         AND json_extract(metadata, '$.split_from') = ?1",
-    )?;
+pub fn atoms_of(
+    conn: &Connection,
+    map: &HashMap<String, Vec<String>>,
+    id: &str,
+) -> Result<Vec<String>> {
     let mut chain = conn.prepare_cached("SELECT superseded_by FROM memories WHERE id = ?1")?;
     let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
     let mut todo: Vec<String> = vec![id.to_string()];
@@ -308,12 +327,9 @@ pub fn atoms_of(conn: &Connection, id: &str) -> Result<Vec<String>> {
         if seen.len() > crate::memory::entities::MAX_CHAIN * MAX_ATOMS {
             break;
         }
-        let atoms = stmt
-            .query_map(params![at], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        for a in atoms {
+        for a in map.get(&at).into_iter().flatten() {
             // Every version of the atom, so atoms split from any of them are found too.
-            let mut v = Some(a);
+            let mut v = Some(a.clone());
             let mut hops = 0;
             while let Some(cur) = v.take() {
                 if !seen.insert(cur.clone()) || hops > crate::memory::entities::MAX_CHAIN {

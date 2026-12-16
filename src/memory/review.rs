@@ -1032,6 +1032,7 @@ fn mentions(
 
 fn orphaned(conn: &Connection, mems: &[Mem], vis: &Visibility) -> Result<Vec<ReviewItem>> {
     let mut out = Vec::new();
+    let splits = super::split::split_map(conn)?;
     let superseded = mems.iter().filter(|m| {
         m.superseded_by
             .as_deref()
@@ -1050,7 +1051,7 @@ fn orphaned(conn: &Connection, mems: &[Mem], vis: &Visibility) -> Result<Vec<Rev
             continue;
         }
         // A split hands links to several atoms; one held by any atom is not orphaned.
-        let atoms = super::split::atoms_of(conn, &m.id)?;
+        let atoms = super::split::atoms_of(conn, &splits, &m.id)?;
         for l in links {
             if !eligible_id(conn, vis, &l.entity)?
                 || decided_downstream(conn, &m.id, &successor, &l.entity)?
