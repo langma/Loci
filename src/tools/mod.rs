@@ -577,7 +577,7 @@ impl LociTools {
 
     /// Split one long memory into atoms the agent wrote.
     #[tool(
-        description = "Split one long memory (source_id) into 2-12 atoms you wrote: one claim each, readable on its own, about 300-800 characters, with the entities it concerns as `about` links instead of descriptions in the text. In one transaction Loci stores each atom (never deduplicated) with metadata.split_from = source_id and the source's metadata.source and event_at unless the atom sets its own, links its entities, moves any link of the source that no atom names to the first atom (reported as `carried_links`), and supersedes the source with the first atom. The source's full text stays readable by ID. Keep every number with its date and source; drop workflow state (branches, commits, test counts) that git or the tracker holds. Entities are not split."
+        description = "Split one long memory (source_id) into 2-12 atoms you wrote: one claim each, readable on its own, about 300-800 characters, with the entities it concerns as `about` links instead of descriptions in the text. In one transaction Loci stores each atom (never deduplicated) with metadata.split_from = source_id and the source's metadata.source and event_at unless the atom sets its own, links its entities, moves any link of the source that no atom names to the first atom (reported as `carried_links`; links to entities outside your group move too and are only counted, as `hidden_links`), and supersedes the source with the first atom. The source's full text stays readable by ID. Keep every number with its date and source; drop workflow state (branches, commits, test counts) that git or the tracker holds. Entities are not split."
     )]
     pub async fn split_memory(
         &self,

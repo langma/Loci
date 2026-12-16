@@ -662,3 +662,71 @@ async fn too_long_is_not_hinted_on_a_dedup_hit() {
     assert_eq!(again["deduplicated"], true, "{again}");
     assert!(again.get("too_long").is_none(), "{again}");
 }
+
+#[test]
+fn an_atom_split_again_still_holds_its_links() {
+    let mut conn = test_db();
+    let ledger = entity(&mut conn, "billing-ledger", 1);
+    let queue = entity(&mut conn, "invoice-queue", 2);
+    let src = put(
+        &mut conn,
+        "synthetic two-topic note",
+        MemoryType::Semantic,
+        Scope::Global,
+        "g",
+        None,
+        3,
+    );
+    for e in [&ledger, &queue] {
+        link(&mut conn, &src, e);
+    }
+    let (a, b) = (vec![ledger.clone()], vec![queue.clone()]);
+    let first = split(
+        &mut conn,
+        &SplitRequest {
+            source_id: &src,
+            atoms: &atom_pair(&a, &b),
+            group: "g",
+            visibility: None,
+        },
+        &embs(2),
+    )
+    .unwrap();
+    // Split atom B again: B1 is about the ledger, B2 holds the queue link.
+    let b_atoms = [
+        Atom {
+            content: "synthetic: queue alert fires at 10k",
+            memory_type: MemoryType::Procedural,
+            about: &a,
+            metadata: None,
+        },
+        Atom {
+            content: "synthetic: queue depth means a stalled ledger",
+            memory_type: MemoryType::Procedural,
+            about: &b,
+            metadata: None,
+        },
+    ];
+    split(
+        &mut conn,
+        &SplitRequest {
+            source_id: &first.atoms[1].id,
+            atoms: &b_atoms,
+            group: "g",
+            visibility: None,
+        },
+        &[test_embedding(60), test_embedding(61)],
+    )
+    .unwrap();
+    let orphans = queue_items(
+        &conn,
+        "orphaned",
+        &Visibility::wall("g"),
+        &ReviewConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        orphans.is_empty(),
+        "the second-level atom holds the queue link: {orphans:?}"
+    );
+}

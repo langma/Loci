@@ -242,8 +242,15 @@ pub fn split(
         if named.contains(&l.entity) {
             continue;
         }
-        super::about::link_tx(&tx, &first, &l.entity, &all)?;
-        if sees(&tx, &l.entity, vis)? {
+        // An error about an entity the caller can't see must not name it.
+        let visible = sees(&tx, &l.entity, vis)?;
+        if let Err(e) = super::about::link_tx(&tx, &first, &l.entity, &all) {
+            if visible {
+                return Err(e);
+            }
+            bail!("a link of the source to an entity outside your group could not be carried");
+        }
+        if visible {
             atoms[0].about.push(l.entity.clone());
             carried_links.push(l.entity);
         } else {
@@ -287,21 +294,47 @@ pub fn split(
 }
 
 /// The current versions of the atoms split from `id`, for review queues: an atom
-/// corrected or re-filed later still counts, through its head.
+/// corrected, re-filed or split again later still counts, through its heads.
 pub fn atoms_of(conn: &Connection, id: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id FROM memories WHERE json_valid(metadata) \
          AND json_extract(metadata, '$.split_from') = ?1",
     )?;
-    let ids = stmt
-        .query_map(params![id], |r| r.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
+    let mut chain = conn.prepare_cached("SELECT superseded_by FROM memories WHERE id = ?1")?;
+    let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
+    let mut todo: Vec<String> = vec![id.to_string()];
     let mut heads = Vec::new();
-    for a in ids {
-        if let Ok(h) = crate::memory::entities::current_memory(conn, &a)?
-            && !heads.contains(&h)
-        {
-            heads.push(h);
+    while let Some(at) = todo.pop() {
+        if seen.len() > crate::memory::entities::MAX_CHAIN * MAX_ATOMS {
+            break;
+        }
+        let atoms = stmt
+            .query_map(params![at], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        for a in atoms {
+            // Every version of the atom, so atoms split from any of them are found too.
+            let mut v = Some(a);
+            let mut hops = 0;
+            while let Some(cur) = v.take() {
+                if !seen.insert(cur.clone()) || hops > crate::memory::entities::MAX_CHAIN {
+                    break;
+                }
+                hops += 1;
+                todo.push(cur.clone());
+                let next: Option<String> = chain
+                    .query_row(params![cur], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                match next {
+                    Some(n) if n != crate::memory::FORGOTTEN_MARKER => v = Some(n),
+                    Some(_) => {}
+                    None => {
+                        if !heads.contains(&cur) {
+                            heads.push(cur);
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(heads)
