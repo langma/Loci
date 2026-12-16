@@ -414,6 +414,7 @@ max_results = 5                # Memories per prompt push (1-20)
 token_budget = 600             # Estimated tokens per prompt push
 session_budget = 1500          # Estimated tokens for the session-start block
 min_words = 3                  # Shorter prompts push nothing
+segment_words = 3              # Shorter sentence fragments merge into a neighbour
 min_similarity = 0.4           # Relevance floor for pushed memories
 min_standout = 0.05            # A segment's best match must stand out from its neighbours
 margin = 0.1                   # Only memories close to a segment's best match

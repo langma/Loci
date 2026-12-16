@@ -65,6 +65,7 @@ max_results = 5                           # Memories `loci hook prompt` pushes p
 token_budget = 600                        # Estimated tokens per prompt push
 session_budget = 1500                     # Estimated tokens for the session-start block
 min_words = 3                             # Prompts with fewer words push nothing
+segment_words = 3                         # Sentence fragments with fewer words merge into a neighbour (1-64)
 min_similarity = 0.4                      # Relevance floor for pushed memories (stricter than recall's)
 min_standout = 0.05                       # A prompt segment's best match must beat its 10 neighbours' median by this
 margin = 0.1                              # Only memories within this of a segment's best match qualify

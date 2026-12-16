@@ -206,6 +206,8 @@ fn new_push_settings_are_validated() {
         ("episodic", "\"sometimes\""),
         ("gate_words", "0"),
         ("gate_words", "65"),
+        ("segment_words", "0"),
+        ("segment_words", "65"),
         ("entity_kinds", "[\"gizmo\"]"),
     ] {
         let dir = tempfile::tempdir().unwrap();

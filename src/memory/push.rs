@@ -77,6 +77,9 @@ pub struct PushConfig {
     pub session_budget: usize,
     /// Prompts with fewer words than this push nothing.
     pub min_words: usize,
+    /// Sentence fragments shorter than this merge into a neighbour before embedding;
+    /// apart from `min_words`, so a stricter prompt gate doesn't regroup long prompts.
+    pub segment_words: usize,
     /// Relevance floor for pushed memories (vector cosine, raw and after penalties;
     /// all-words keyword matches qualify). Stricter than recall's: a push costs
     /// attention on every prompt. On a real 1,357-memory store, relevant top results
@@ -193,6 +196,7 @@ impl Default for PushConfig {
             token_budget: 600,
             session_budget: 1500,
             min_words: 3,
+            segment_words: 3,
             min_similarity: 0.4,
             min_standout: 0.05,
             margin: 0.1,
@@ -347,7 +351,7 @@ pub fn prepare(
             ..Default::default()
         };
     }
-    let mut segments = segments(&text, cfg.min_words, usize::MAX);
+    let mut segments = segments(&text, cfg.segment_words, usize::MAX);
     // The word bound is only an estimate: technical words and identifiers tokenize far
     // denser than prose. With a tokenizer, re-cut each segment so the model reads it
     // whole; the cap comes last, so the trailing ask survives it.
@@ -1009,7 +1013,7 @@ pub fn stats(conn: &Connection) -> Result<PushStats> {
 
 #[cfg(test)]
 mod tests {
-    use super::{abstains, has_foreign_block, own_words, segments};
+    use super::{PushConfig, abstains, has_foreign_block, own_words, prepare, pushable, segments};
 
     #[test]
     fn own_words_drops_pasted_and_foreign_text() {
@@ -1064,6 +1068,27 @@ mod tests {
             segments("edit main.rs and bump to 0.9.2 then test it", 3, 8).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_stricter_prompt_gate_keeps_the_segments() {
+        let strict = PushConfig {
+            min_words: 8,
+            ..Default::default()
+        };
+        assert!(!pushable("check PR comments - fix findings", &strict));
+        let p = "Run the subscriber pass now. Nobody is watching. Record every ask you find in the ledger.";
+        assert_eq!(
+            prepare(p, None, &strict).segments,
+            prepare(p, None, &PushConfig::default()).segments
+        );
+        assert_eq!(prepare(p, None, &strict).segments.len(), 3);
+        // What min_words used to do to the segments as well.
+        let merged = PushConfig {
+            segment_words: 8,
+            ..strict
+        };
+        assert!(prepare(p, None, &merged).segments.len() < 3);
     }
 
     #[test]

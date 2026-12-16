@@ -119,6 +119,8 @@ pub struct PushSettings {
     pub session_budget: usize,
     /// Prompts with fewer words push nothing (default 3).
     pub min_words: usize,
+    /// Sentence fragments shorter than this merge into a neighbour, 1-64 (default 3).
+    pub segment_words: usize,
     /// Relevance floor for pushed memories, `[0, 1]` (default 0.4).
     pub min_similarity: f64,
     /// A segment's best match must beat its neighbours' median by this (default 0.05).
@@ -157,6 +159,7 @@ impl Default for PushSettings {
             token_budget: d.token_budget,
             session_budget: d.session_budget,
             min_words: d.min_words,
+            segment_words: d.segment_words,
             min_similarity: d.min_similarity,
             min_standout: d.min_standout,
             margin: d.margin,
@@ -182,6 +185,7 @@ impl PushSettings {
             token_budget: self.token_budget,
             session_budget: self.session_budget,
             min_words: self.min_words,
+            segment_words: self.segment_words,
             min_similarity: self.min_similarity,
             min_standout: self.min_standout,
             margin: self.margin,
@@ -557,6 +561,12 @@ impl LociConfig {
             anyhow::bail!(
                 "invalid config: push.gate_words must be in [1, 64] (got {})",
                 self.push.gate_words
+            );
+        }
+        if !(1..=64).contains(&self.push.segment_words) {
+            anyhow::bail!(
+                "invalid config: push.segment_words must be in [1, 64] (got {})",
+                self.push.segment_words
             );
         }
         if let Some(k) = self
