@@ -15,8 +15,9 @@ Quick reference for all Loci MCP tools, CLI commands, hooks and configuration. A
 | `memory_context` | A bounded working set: pinned memories, then top facts and procedures |
 | `store_relation` | Link entities (`owns`, `part_of`, ...) or link any memory `about` an entity; batches of 100 |
 | `delete_relation` | Delete a relation by ID, or reject an `about` pair for good; batches of 100 |
-| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned, duplicates, misfiled, recurring |
+| `memory_review` | Read-only maintenance queues: structure, unlinked, mentions, orphaned, duplicates, misfiled, recurring, long |
 | `consolidate_memories` | Commit a summary the agent wrote from existing memories |
+| `split_memory` | Split one long memory into atoms the agent wrote, each with its own about links |
 
 ---
 
@@ -208,6 +209,14 @@ Commit a summary or lesson you wrote from existing memories. With `supersede_sou
 Also `group`, `confidence` (default 1.0) and `metadata`. Sources must be active and visible to your group (1-50, no duplicates). Stored with `metadata.derived_from`; group-scoped if any source is.
 
 ---
+
+### split_memory
+
+```
+split_memory(source_id, atoms: [{content, type, about?, metadata?}], group?)
+```
+
+2-12 atoms, one claim each (about 300-800 characters), never `entity`. In one transaction: each atom is stored with `metadata.split_from` = the source and the source's `source`/`event_at` unless it sets its own, its `about` entities are linked, any link of the source no atom names moves to the first atom (`carried_links`), and the source is superseded by the first atom. The source's text stays readable by ID. Replicates as ordinary put, link and supersede ops. `store_memory` returns `too_long: {chars, limit, hint}` above 900 characters (entities excepted); the `long` review queue lists such memories, most pushed and recalled first.
 
 ### delete_relation
 

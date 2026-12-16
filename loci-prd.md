@@ -43,7 +43,7 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 │  │  store_memory · recall_memory · forget_memory   │ │
 │  │  memory_stats · memory_inspect · store_relation │ │
 │  │  list_memories · consolidate_memories           │ │
-│  │  delete_relation · memory_context               │ │
+│  │  split_memory · delete_relation · memory_context │ │
 │  ├─────────────────────────────────────────────────┤ │
 │  │  Memory Engine                                  │ │
 │  │  ┌────────────┐ ┌───────────┐ ┌──────────────┐ │ │
@@ -287,7 +287,7 @@ CREATE TABLE supersessions (
 
 ### Type-Specific Metadata
 
-Stored in the `metadata` JSON column. Free-form: the schema does not validate it, and apart from the four conventional keys `source`, `event_at`, `tags` and `aliases` (validated by the MCP store handler, see `store_memory`), the shapes below are conventions for agents, not enforced types. `name`, `aliases` and `tags` feed the alias/tag index. Three keys are set by the system itself: `summary: true` on compaction summaries, `promoted_from: "episodic"` on promoted semantic memories, and `derived_from: [ids]` on memories committed by `consolidate_memories` (after it checked the sources; `store_memory` rejects a caller-supplied `derived_from`).
+Stored in the `metadata` JSON column. Free-form: the schema does not validate it, and apart from the four conventional keys `source`, `event_at`, `tags` and `aliases` (validated by the MCP store handler, see `store_memory`), the shapes below are conventions for agents, not enforced types. `name`, `aliases` and `tags` feed the alias/tag index. Four keys are set by the system itself: `summary: true` on compaction summaries, `promoted_from: "episodic"` on promoted semantic memories, `derived_from: [ids]` on memories committed by `consolidate_memories` (after it checked the sources; `store_memory` rejects a caller-supplied `derived_from`), and `split_from: id` on atoms committed by `split_memory` (likewise reserved).
 
 **Episodic:**
 ```json
@@ -519,6 +519,22 @@ Commit a summary or lesson the agent wrote from existing memories. Loci writes n
 
 Empty, duplicate or over-long source lists, an empty `content` and a supplied `derived_from` are rejected before embedding or opening a transaction. Then, in one transaction, every source is re-checked: it must exist, be active, and be visible to the caller's group (a source hidden from the caller is reported as not found). The new memory is inserted with dedup disabled, with `metadata.derived_from` set to `source_ids` (immutable, like any metadata). Its scope is the narrowest of the sources': if any source is group-scoped, the result is group-scoped in the caller's group, so a group-scoped source never yields a global memory. With `supersede_sources`, each source is superseded through the same validated path as `store_memory`'s `supersedes`, and the union of the sources' structural edges and `about` links is carried to the new memory as in `store_memory` (de-duplicated; an edge between two sources is dropped rather than turned into a self-edge; a link from one source to another is dropped). Any failure rolls back everything. Replication: one `memory.put`, plus one `memory.supersede` per superseded source and the carried relation ops. Response: `{ id, type, scope, derived_from, superseded, carried }` (`carried` only with `supersede_sources`). `loci compact --candidates` prints, as JSON, the bundles `loci compact` would act on (old episodic weeks and recurring clusters, with each member's full content, scope and group) for an agent to consolidate. A promotion cluster can mix groups, so split it by `source_group` first (global members fit any group). The concatenate/promote path stays the default.
 
+### `split_memory`
+
+Split one long memory into atoms the agent wrote (since 0.13.0). Loci writes no text itself.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `source_id` | string | yes | — | The active memory to split; not an entity or catalog row |
+| `atoms` | object[] | yes | — | 2–12 of `{content, type, about?, metadata?}`; `type` is episodic, semantic or procedural; `about` takes entity IDs, names or aliases |
+| `group` | string | no | `storage.default_group` | Caller's group; the source must be visible to it |
+
+Fewer than 2 or more than 12 atoms, empty or repeated content, an entity atom and a supplied `split_from`, `derived_from` or `catalog` are rejected before embedding. Then, in one transaction: the source is re-checked (exists, visible, active, not an entity; an isolated caller splits only its own group's memories); each atom is stored, never deduplicated, with the source's scope, group and confidence, `metadata.split_from` = the source, and the source's `source` and `event_at` unless the atom sets its own (`created_at` is the split's time: an atom is a new memory, `event_at` says when it happened); each atom's `about` entities are linked; every link of the source that no atom names is linked to the first atom, links to entities the caller can't see included, so no group loses a link (visible ones are named in `carried_links`, the rest counted in `hidden_links`); and the source is superseded by the first atom. Hydrating the source by ID still returns its full text. Response: `{source, superseded_by, atoms: [{id, type, about, too_long?}], carried_links, hidden_links?}`.
+
+A later version of an atom stays an atom: a supersede or `keep_history` re-file inherits the target's `split_from`, and a caller may repeat that value but not change or invent it. Review queues: `orphaned` treats a source link as carried when the current version of any of its atoms holds it; `duplicates` never pairs atoms of one split; `recurring` skips the edge from a source to its first atom, so splitting a procedure doesn't count as learning it again. Limits: a pin on the source follows only the first atom; the source names only the first atom as its successor (the others are found by `split_from`); a concurrent supersede of the source on another machine forks as any supersede does, leaving both successors active. Replication uses ordinary `memory.put`, `relation.put` and `memory.supersede` ops, so a replica on 0.12 or older applies a split, but its `orphaned` queue doesn't know atoms and proposes linking the first atom to every link the others hold; upgrade every replica before splitting at scale.
+
+Atoms exist because length costs retrieval: on the author's store (2026-12-16, 120 judged prompts) strict fused push reached 33 of 99 helpful memories of 400–1,000 characters but 4 of 35 of 1,000–2,000, while memories under 400 characters were rarely helpful (2%). Guidance in the server instructions: one claim of about 300–800 characters, entities as `about` links rather than descriptions, where and when in `source`/`event_at`, no workflow state that git or a tracker holds, and a session as one or two sentences of outcome. `store_memory` returns `too_long: {chars, limit, hint}` above 900 characters (entities excepted).
+
 ### `memory_context`
 
 A bounded working-set block for session start. A read that changes nothing and needs no embedding model.
@@ -713,6 +729,7 @@ A page is at most 16 KiB serialized, envelope and cursor included; a lone item t
 | `duplicates` | Active same-type pairs (entities excepted; `structure` checks their names) with cosine ≥ `retrieval.similar_threshold` or a lexical score ≥ `retrieval.similar_lexical_score` (as for `similar`), each pair once under its newer member with `other`, `similarity`, `lexical` and `via`, most similar first (`created_at` is empty: the order is by similarity). A consolidation and its own `derived_from` sources are not a pair. Fix: `consolidate_memories` with both IDs and `supersede_sources: true` when they say the same thing |
 | `misfiled` | An active group-scoped memory in group G whose linked entities point at one other group H: at least one linked entity has at least `review.misfiled_min_linked` (5) active group-scoped linked memories with at least `review.misfiled_share` (0.8) of them in H, and every other linked entity agrees or has too few to say (one that points at G, elsewhere or nowhere clear rules it out). Global memories and other isolated groups' memories don't vote, so an isolated group is never suggested, and a memory in an isolated group is never suggested for moving out of it. `details` holds `group`, `suggested_group` and the voting entities. Fix: `store_memory` with `supersedes`, the same content and type, `group: H` and `keep_history: true`. Nothing moves automatically |
 | `recurring` | An active procedural memory with at least `review.recurring_min_versions` (4) distinct earlier versions: supersession predecessors and `metadata.derived_from` sources, followed back transitively, each distinct text counted once (a `keep_history` re-file is not a new lesson). `details`: `versions` and the hint "re-learned N times; consider enforcing it outside memory (config, hook, guard)". Informational |
+| `long` | Active non-entity memories over 900 characters, most in demand first (push count plus access count; `created_at` is empty: the order is by demand, so reads by other sessions between pages can move an item across the cursor). `details`: `chars`, `limit`, `pushes`, `accesses` and a fix: `split_memory`, or for an episode, a one- or two-sentence `store_memory` supersede. Informational |
 
 `loci review [queue] [--cursor C] [--json]` prints the same pages. `loci doctor` prints the counts and the policy, and exits non-zero when `structure` has errors. Supersession forks are not a queue; `memory_stats` reports them. `duplicates` and `mentions` order items by similarity or count, not by time, so a fix made between two pages can move an item past the cursor: it is skipped or repeated once, and the next pass from the start picks it up.
 
@@ -995,7 +1012,7 @@ Limits: <where it doesn't apply>
 Source: <path, URL, ticket or commit>  (also as metadata.source)
 ```
 
-**Agent guidance: the server instructions.** Agents need no CLAUDE.md snippet or skill. The workflow guide is the `instructions` string of the MCP `initialize` result (`src/tools/instructions.md`, compiled in), which clients load into the model's context at connect time; per-tool detail lives in the tool descriptions. It covers: recalling at the start of a task (`memory_context` or `recall_memory`) and before assuming, progressive disclosure (summaries, then hydrate IDs), what an empty result means, `lexical` mode and `list_memories`; storing one self-contained fact per memory, which type to use, relations and metadata, and never storing secrets; keeping memory current with `supersedes`, the `similar` warning, `forget_memory` and `consolidate_memories`; and default scopes. It is kept under 2,000 characters, because Claude Code truncates server instructions (4,096 characters, 2,048 before v2.1.296), and a test checks it names only real tools. Clients that want more can still add their own rules; the session-start hook above adds the context block.
+**Agent guidance: the server instructions.** Agents need no CLAUDE.md snippet or skill. The workflow guide is the `instructions` string of the MCP `initialize` result (`src/tools/instructions.md`, compiled in), which clients load into the model's context at connect time; per-tool detail lives in the tool descriptions. It covers: recalling at the start of a task (`memory_context` or `recall_memory`) and before assuming, progressive disclosure (summaries, then hydrate IDs), what an empty result means, `lexical` mode and `list_memories`; storing one claim of about 300–800 characters per memory, which type to use, entities as `about` links, provenance in metadata, no workflow state, `split_memory` for long ones, and never storing secrets; keeping memory current with `supersedes`, the `similar` warning, `forget_memory` and `consolidate_memories`; and default scopes. It is kept under 2,000 characters, because Claude Code truncates server instructions (4,096 characters, 2,048 before v2.1.296), and a test checks it names only real tools. Clients that want more can still add their own rules; the session-start hook above adds the context block.
 
 ---
 
@@ -1116,6 +1133,7 @@ loci/
 │   │   ├── stats.rs               # memory_stats
 │   │   ├── decay.rs               # Wall-clock decay (effective confidence)
 │   │   ├── consolidate.rs         # consolidate_memories (caller-written consolidation)
+│   │   ├── split.rs               # split_memory (caller-written split into atoms)
 │   │   ├── context.rs             # Pins and the working-set context block
 │   │   ├── push.rs                # Push context for client hooks (loci hook)
 │   │   ├── metadata.rs            # source/event_at/tags/aliases conventions and validation
@@ -1144,6 +1162,7 @@ loci/
 │   │   ├── store_relation.rs
 │   │   ├── list_memories.rs
 │   │   ├── consolidate_memories.rs
+│   │   ├── split_memory.rs
 │   │   ├── delete_relation.rs
 │   │   ├── memory_context.rs
 │   │   └── filter_params.rs       # Date/metadata filters shared by recall and list

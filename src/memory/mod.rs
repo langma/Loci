@@ -23,6 +23,7 @@ pub mod relations;
 pub mod review;
 pub mod search;
 pub mod seed;
+pub mod split;
 pub mod stats;
 pub mod store;
 pub mod terms;

@@ -14,6 +14,7 @@ pub mod memory_inspect;
 pub mod memory_review;
 pub mod memory_stats;
 pub mod recall_memory;
+pub mod split_memory;
 pub mod store_memory;
 pub mod store_relation;
 
@@ -129,6 +130,11 @@ impl LociTools {
         }
         if let Some(meta) = &params.metadata {
             crate::memory::metadata::validate_caller_metadata(meta)?;
+            if meta.get("split_from").is_some() && params.supersedes.is_none() {
+                return Err(
+                    "metadata.split_from is set only by split_memory; don't supply it".into(),
+                );
+            }
         }
 
         // The caller's context and the row's destination are separate: a replacement
@@ -184,6 +190,7 @@ impl LociTools {
         // 2. Embed content (CPU-heavy → spawn_blocking)
         let embedding_provider = Arc::clone(&self.embedding);
         let content_for_embed = params.content.clone();
+        let content_chars = params.content.chars().count();
         let embedding =
             tokio::task::spawn_blocking(move || embedding_provider.embed(&content_for_embed))
                 .await
@@ -199,6 +206,7 @@ impl LociTools {
         let metadata = params.metadata;
         let supersedes = params.supersedes;
         let keep_history = params.keep_history.unwrap_or(false);
+        let keep_history_hint = keep_history;
         let map = self.config.map.clone();
 
         let (result, links, suggested) = tokio::task::spawn_blocking(move || {
@@ -261,6 +269,18 @@ impl LociTools {
         }
         if !suggested.is_empty() {
             out["suggested_about"] = serde_json::to_value(&suggested).unwrap_or_default();
+        }
+        let chars = content_chars;
+        if chars > crate::memory::store::LONG_CHARS
+            && memory_type != MemoryType::Entity
+            && !result.deduplicated
+            && !keep_history_hint
+        {
+            out["too_long"] = serde_json::json!({
+                "chars": chars,
+                "limit": crate::memory::store::LONG_CHARS,
+                "hint": "one claim per memory reads better and is found more often: if this holds several facts, steps or a session log, split it with split_memory, link entities with about instead of describing them, and keep where and when in metadata.source and event_at",
+            });
         }
         if fallback && !result.deduplicated {
             out["group_source"] = serde_json::json!("fallback");
@@ -552,6 +572,100 @@ impl LociTools {
         .await
         .map_err(|e| format!("task failed: {e}"))?
         .map_err(|e| format!("consolidate failed: {e}"))?;
+        serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
+    }
+
+    /// Split one long memory into atoms the agent wrote.
+    #[tool(
+        description = "Split one long memory (source_id) into 2-12 atoms you wrote: one claim each, readable on its own, about 300-800 characters, with the entities it concerns as `about` links instead of descriptions in the text. In one transaction Loci stores each atom (never deduplicated) with metadata.split_from = source_id and the source's metadata.source and event_at unless the atom sets its own, links its entities, moves any link of the source that no atom names to the first atom (reported as `carried_links`), and supersedes the source with the first atom. The source's full text stays readable by ID. Keep every number with its date and source; drop workflow state (branches, commits, test counts) that git or the tracker holds. Entities are not split."
+    )]
+    pub async fn split_memory(
+        &self,
+        Parameters(params): Parameters<split_memory::SplitMemoryParams>,
+    ) -> Result<String, String> {
+        let mut types = Vec::with_capacity(params.atoms.len());
+        for a in &params.atoms {
+            let t: MemoryType = a.r#type.parse()?;
+            if let Some(meta) = &a.metadata {
+                crate::memory::metadata::validate_caller_metadata(meta)?;
+            }
+            types.push(t);
+        }
+        let group = params
+            .group
+            .clone()
+            .unwrap_or_else(|| self.config.storage.default_group.clone());
+        let vis = self.config.visibility(&group);
+        // (content, type, about, metadata), owned so the blocking task can borrow them.
+        let owned: Vec<(String, MemoryType, Vec<String>, Option<serde_json::Value>)> = params
+            .atoms
+            .iter()
+            .zip(&types)
+            .map(|(a, t)| {
+                (
+                    a.content.clone(),
+                    *t,
+                    a.about.clone().unwrap_or_default(),
+                    a.metadata.clone(),
+                )
+            })
+            .collect();
+        {
+            let atoms: Vec<crate::memory::split::Atom<'_>> = owned
+                .iter()
+                .map(|(c, t, ab, m)| crate::memory::split::Atom {
+                    content: c,
+                    memory_type: *t,
+                    about: ab,
+                    metadata: m.as_ref(),
+                })
+                .collect();
+            crate::memory::split::precheck(&crate::memory::split::SplitRequest {
+                source_id: &params.source_id,
+                atoms: &atoms,
+                group: &group,
+                visibility: Some(&vis),
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        let embedding_provider = Arc::clone(&self.embedding);
+        let texts: Vec<String> = owned.iter().map(|a| a.0.clone()).collect();
+        let embeddings = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            embedding_provider.embed_batch(&refs)
+        })
+        .await
+        .map_err(|e| format!("embedding task failed: {e}"))?
+        .map_err(|e| format!("embedding failed: {e}"))?;
+        let db = Arc::clone(&self.db);
+        let source_id = params.source_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            let atoms: Vec<crate::memory::split::Atom<'_>> = owned
+                .iter()
+                .map(|(c, t, ab, m)| crate::memory::split::Atom {
+                    content: c,
+                    memory_type: *t,
+                    about: ab,
+                    metadata: m.as_ref(),
+                })
+                .collect();
+            crate::memory::split::split(
+                &mut conn,
+                &crate::memory::split::SplitRequest {
+                    source_id: &source_id,
+                    atoms: &atoms,
+                    group: &group,
+                    visibility: Some(&vis),
+                },
+                &embeddings,
+            )
+        })
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
+        .map_err(|e| format!("split failed: {e}"))?;
         serde_json::to_string(&result).map_err(|e| format!("serialization failed: {e}"))
     }
 

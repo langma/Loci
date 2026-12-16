@@ -15,7 +15,7 @@ use super::entities::{self, KINDS, Resolution};
 use super::visibility::Visibility;
 
 /// Queues, in the order counts are reported.
-pub const QUEUES: [&str; 7] = [
+pub const QUEUES: [&str; 8] = [
     "structure",
     "unlinked",
     "mentions",
@@ -23,6 +23,7 @@ pub const QUEUES: [&str; 7] = [
     "duplicates",
     "misfiled",
     "recurring",
+    "long",
 ];
 /// Serialized page bound.
 pub const PAGE_BYTES: usize = 16 * 1024;
@@ -309,6 +310,7 @@ pub fn queue_items(
         "duplicates" => duplicates(conn, &mems, cfg)?,
         "misfiled" => misfiled(conn, &mems, vis, cfg)?,
         "recurring" => recurring(conn, &mems, cfg)?,
+        "long" => long(conn, &mems, vis)?,
         other => bail!(
             "unknown queue {other:?}: expected one of {}",
             QUEUES.join(", ")
@@ -1047,10 +1049,19 @@ fn orphaned(conn: &Connection, mems: &[Mem], vis: &Visibility) -> Result<Vec<Rev
         if !eligible_id(conn, vis, &successor)? {
             continue;
         }
+        // A split hands links to several atoms; one held by any atom is not orphaned.
+        let atoms = super::split::atoms_of(conn, &m.id)?;
         for l in links {
             if !eligible_id(conn, vis, &l.entity)?
                 || decided_downstream(conn, &m.id, &successor, &l.entity)?
             {
+                continue;
+            }
+            let mut held = false;
+            for a in &atoms {
+                held |= about::has_pair(conn, a, &l.entity)?;
+            }
+            if held {
                 continue;
             }
             let mut item = m.item("orphaned_link", "todo", json!({
@@ -1113,6 +1124,11 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
         .zip(b)
         .map(|(x, y)| f64::from(*x) * f64::from(*y))
         .sum()
+}
+
+/// `metadata.split_from`, on an atom.
+fn split_from(m: &Mem) -> Option<&str> {
+    m.metadata.as_ref()?.get("split_from")?.as_str()
 }
 
 /// IDs in `metadata.derived_from`.
@@ -1190,6 +1206,11 @@ fn duplicates(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec
     for ((i, j), (cos, lex)) in pairs {
         let (a, b) = (active[i], active[j]);
         if derived_from(a).contains(&b.id.as_str()) || derived_from(b).contains(&a.id.as_str()) {
+            continue;
+        }
+        // Atoms of one split share their source's vocabulary by design; merging them
+        // would undo the split.
+        if split_from(a).is_some() && split_from(a) == split_from(b) {
             continue;
         }
         let (newer, older) =
@@ -1377,13 +1398,23 @@ fn recurring(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec<
             r.get::<_, Option<String>>(3)?,
         ))
     })?;
+    // A split's source is not an earlier version of its first atom: the edge is skipped,
+    // so splitting a procedure doesn't count as learning it again.
+    let mut split_edges: Vec<(String, String)> = Vec::new();
     for row in rows {
         let (id, by, text, meta) = row?;
+        let meta: Option<Value> = meta.and_then(|m| serde_json::from_str::<Value>(&m).ok());
+        if let Some(from) = meta
+            .as_ref()
+            .and_then(|m| m.get("split_from"))
+            .and_then(Value::as_str)
+        {
+            split_edges.push((from.to_string(), id.clone()));
+        }
         if let Some(by) = by.filter(|b| b != crate::memory::FORGOTTEN_MARKER) {
             preds.entry(by).or_default().push(id.clone());
         }
         let sources = meta
-            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
             .and_then(|m| m.get("derived_from").cloned())
             .and_then(|d| d.as_array().cloned())
             .unwrap_or_default();
@@ -1391,6 +1422,11 @@ fn recurring(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec<
             preds.entry(id.clone()).or_default().push(src.to_string());
         }
         content.insert(id, text);
+    }
+    for (from, atom) in &split_edges {
+        if let Some(p) = preds.get_mut(atom) {
+            p.retain(|x| x != from);
+        }
     }
     let mut out = Vec::new();
     for m in mems
@@ -1424,6 +1460,46 @@ fn recurring(conn: &Connection, mems: &[Mem], cfg: &ReviewConfig) -> Result<Vec<
                 }),
             ));
         }
+    }
+    Ok(out)
+}
+
+/// Active facts, procedures and episodes longer than [`super::store::LONG_CHARS`], most
+/// in demand first (pushes plus accesses): the ones agents reach most get split first.
+fn long(conn: &Connection, mems: &[Mem], vis: &Visibility) -> Result<Vec<ReviewItem>> {
+    let limit = super::store::LONG_CHARS;
+    let mut pushes = conn.prepare_cached("SELECT COUNT(*) FROM push_log WHERE memory_id = ?1")?;
+    let mut access = conn.prepare_cached("SELECT access_count FROM memories WHERE id = ?1")?;
+    let mut out = Vec::new();
+    for m in mems.iter().filter(|m| {
+        m.active() && m.memory_type != "entity" && vis.sees(&m.scope, m.source_group.as_deref())
+    }) {
+        let chars = m.content.chars().count();
+        if chars <= limit {
+            continue;
+        }
+        let p: i64 = pushes.query_row(params![m.id], |r| r.get(0))?;
+        let a: i64 = access.query_row(params![m.id], |r| r.get(0))?;
+        let mut item = m.item(
+            "long_memory",
+            "todo",
+            json!({
+                "chars": chars,
+                "limit": limit,
+                "pushes": p,
+                "accesses": a,
+                "fix": if m.memory_type == "episodic" {
+                    "a session log or status: store_memory supersedes with one or two sentences (what happened, the outcome), linked with about; or split_memory if it holds lasting facts"
+                } else {
+                    "split_memory into atoms (one claim each, entities as about links), or store_memory supersedes with a shorter text"
+                },
+            }),
+        );
+        // Most in demand first: the order lives in the key, under an empty created_at.
+        let demand = (p + a).clamp(0, 999_999_999) as u64;
+        item.created_at = String::new();
+        item.key = format!("{:010}:{}", 999_999_999 - demand, m.id);
+        out.push(item);
     }
     Ok(out)
 }

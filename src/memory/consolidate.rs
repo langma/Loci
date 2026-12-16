@@ -82,6 +82,9 @@ pub fn precheck(req: &ConsolidateRequest<'_>) -> Result<()> {
         if m.get("derived_from").is_some() {
             bail!("metadata.derived_from is set by consolidate_memories; don't supply it");
         }
+        if m.get("split_from").is_some() {
+            bail!("metadata.split_from is set only by split_memory; don't supply it");
+        }
     }
     Ok(())
 }

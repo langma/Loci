@@ -22,7 +22,7 @@ Loci is a cognitive memory MCP server built in Rust. It gives AI agents persiste
 MCP Client (Claude Code, etc.)
   ↕ stdio
 Loci MCP Server
-  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories, consolidate_memories, delete_relation, memory_context, memory_review
+  ├── Tools: store_memory, recall_memory, forget_memory, memory_stats, memory_inspect, store_relation, list_memories, consolidate_memories, split_memory, delete_relation, memory_context, memory_review
   ├── Memory Engine: write path (embed → dedup → store), read path (hybrid search → RRF → budget)
   ├── Storage: rusqlite (SQLite + FTS5 + sqlite-vec)
   └── Embeddings: ort (ONNX Runtime) + all-MiniLM-L6-v2
@@ -145,6 +145,7 @@ loci/
 │   │   ├── store_relation.rs
 │   │   ├── list_memories.rs
 │   │   ├── consolidate_memories.rs
+│   │   ├── split_memory.rs
 │   │   ├── delete_relation.rs
 │   │   ├── memory_context.rs
 │   │   ├── memory_review.rs

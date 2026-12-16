@@ -11,6 +11,10 @@ use serde::Serialize;
 use crate::memory::types::{MemoryType, Scope};
 use crate::memory::visibility::Visibility;
 
+/// Content longer than this (characters) gets a `too_long` hint: the embedding model
+/// reads about 1,000 characters, and long memories were pushed far less often when helpful.
+pub const LONG_CHARS: usize = 900;
+
 /// Result returned from a store operation.
 #[derive(Debug, Serialize)]
 pub struct StoreMemoryResult {
@@ -271,6 +275,45 @@ pub(crate) fn store_new_memory_tx(
             &kept
         }
         None => new,
+    };
+    // A version of an atom stays an atom: a supersede (or re-file) inherits the target's
+    // split_from, and a caller may only repeat it, never change it.
+    let split_meta;
+    let split_new;
+    let new = match new
+        .supersedes
+        .map(|o| split_from_of(tx, o))
+        .transpose()?
+        .flatten()
+    {
+        Some(from) => {
+            let mut m = new
+                .metadata
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(v) = m.get("split_from")
+                && v.as_str() != Some(from.as_str())
+            {
+                bail!(
+                    "metadata.split_from is set only by split_memory; a new version keeps {from}"
+                );
+            }
+            m["split_from"] = serde_json::json!(from);
+            split_meta = m;
+            split_new = NewMemory {
+                metadata: Some(&split_meta),
+                ..new.clone()
+            };
+            &split_new
+        }
+        None => {
+            if new.author == crate::memory::catalog::Author::Agent
+                && new.metadata.is_some_and(|m| m.get("split_from").is_some())
+            {
+                bail!("metadata.split_from is set only by split_memory; don't supply it");
+            }
+            new
+        }
     };
     // Agents' entity metadata is checked whatever the dedup setting.
     if new.author == crate::memory::catalog::Author::Agent && new.memory_type == MemoryType::Entity
@@ -858,6 +901,20 @@ pub(crate) fn write_audit_log(
 /// Re-export the shared embedding_to_bytes helper.
 fn embedding_to_bytes(embedding: &[f32]) -> &[u8] {
     super::embedding_to_bytes(embedding)
+}
+
+/// `metadata.split_from` of a memory, if it is an atom.
+pub(crate) fn split_from_of(conn: &Connection, id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.split_from') END \
+             FROM memories WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 #[cfg(test)]
