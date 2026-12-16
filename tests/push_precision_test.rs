@@ -198,6 +198,15 @@ fn new_push_settings_are_validated() {
         ("hub_penalty", "2"),
         ("hub_weight", "3"),
         ("max_segments", "0"),
+        ("mode", "\"fast\""),
+        ("strong_similarity", "1.5"),
+        ("fused_similarity", "-1"),
+        ("rare_share", "0"),
+        ("entity_results", "9"),
+        ("episodic", "\"sometimes\""),
+        ("gate_words", "0"),
+        ("gate_words", "65"),
+        ("entity_kinds", "[\"gizmo\"]"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -206,6 +215,9 @@ fn new_push_settings_are_validated() {
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(cfg.validate().is_err(), "{key} = {bad}");
     }
+    let cfg: loci::config::LociConfig =
+        toml::from_str("[push]\nfused_similarity = 0.6\nstrong_similarity = 0.5\n").unwrap();
+    assert!(cfg.validate().is_err(), "fused above strong");
 }
 
 // ── Controlled vectors (t5's validation cases) ──────────────────────────────────────
@@ -444,4 +456,376 @@ fn prepare_cuts_segments_by_the_providers_windows_and_keeps_the_tail() {
             .ends_with("how do I deploy staging services?")
     );
     assert_eq!(prepared.embeddings.len(), 3);
+}
+
+// ── Fused mode ─────────────────────────────────────────────────────────────────────
+
+fn put_typed(conn: &mut Connection, content: &str, t: MemoryType, v: &[f32]) -> String {
+    let new = NewMemory::new(content, t, Scope::Global, Some("g"), 1.0, None);
+    store_new_memory(conn, &new, v, None).unwrap().id
+}
+
+#[test]
+fn fused_needs_a_rare_term_unless_the_cosine_is_strong() {
+    let mut conn = test_db();
+    let backed = put_typed(
+        &mut conn,
+        "the zebra rollout halves the budget",
+        MemoryType::Semantic,
+        &at_cosine(0.45, 0),
+    );
+    let bare = put_typed(
+        &mut conn,
+        "an unrelated note about lunch",
+        MemoryType::Semantic,
+        &at_cosine(0.45, 1),
+    );
+    let strong = put_typed(
+        &mut conn,
+        "another unrelated note about coffee",
+        MemoryType::Semantic,
+        &at_cosine(0.7, 2),
+    );
+    let episode = put_typed(
+        &mut conn,
+        "yesterday the zebra rollout went out",
+        MemoryType::Episodic,
+        &at_cosine(0.45, 3),
+    );
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("filler record {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 4 + i),
+        );
+    }
+    let cfg = PushConfig {
+        mode: loci::memory::push::PushMode::Fused,
+        ..PushConfig::default()
+    };
+    let prompt = "how far along is the zebra rollout this week";
+    assert!(
+        loci::memory::fused::gate(&conn, prompt, "g", &cfg)
+            .unwrap()
+            .is_some()
+    );
+    let prepared = prepare(prompt, Some(&Fixed), &cfg);
+    let ids = prompt_push(&conn, &prepared, "f", "g", &SearchConfig::default(), &cfg)
+        .unwrap()
+        .ids;
+    assert!(
+        ids.contains(&backed),
+        "a rare shared term backs 0.45: {ids:?}"
+    );
+    assert!(ids.contains(&strong), "0.7 qualifies alone: {ids:?}");
+    assert!(
+        !ids.contains(&bare),
+        "0.45 with nothing shared does not: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&episode),
+        "an episode needs two signals: {ids:?}"
+    );
+}
+
+#[test]
+fn fused_gate_skips_short_prompts_with_nothing_rare_or_named() {
+    let mut conn = test_db();
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("commit and push note {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, i),
+        );
+    }
+    let cfg = PushConfig {
+        mode: loci::memory::push::PushMode::Fused,
+        ..PushConfig::default()
+    };
+    assert!(
+        loci::memory::fused::gate(&conn, "ok commit and push", "g", &cfg)
+            .unwrap()
+            .is_none()
+    );
+    // The name is in every filler note, so it is common, not rare: only the entity
+    // mention can open the gate.
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("billing-ledger shift log {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 10 + i),
+        );
+    }
+    let svc = put_entity(&mut conn, "billing-ledger", "service", 20);
+    let t = loci::memory::fused::prompt_terms(&conn, "billing-ledger restarts again", "g", &cfg)
+        .unwrap();
+    assert_eq!(t.entities, vec![svc]);
+    assert!(
+        !t.rare.contains("billing") && !t.rare.contains("ledger"),
+        "{:?}",
+        t.rare
+    );
+    assert!(
+        loci::memory::fused::gate(&conn, "billing-ledger restarts again", "g", &cfg)
+            .unwrap()
+            .is_some(),
+        "a named service opens the gate"
+    );
+}
+
+fn put_entity(conn: &mut Connection, name: &str, kind: &str, slot: usize) -> String {
+    let meta = serde_json::json!({"name": name, "kind": kind});
+    let content = format!("{name}: a {kind}");
+    let new = NewMemory::new(
+        &content,
+        MemoryType::Entity,
+        Scope::Global,
+        Some("g"),
+        1.0,
+        Some(&meta),
+    );
+    store_new_memory(conn, &new, &at_cosine(0.05, slot), None)
+        .unwrap()
+        .id
+}
+
+fn link(conn: &mut Connection, subject: &str, entity: &str) {
+    let tx = conn.transaction().unwrap();
+    loci::memory::about::link_tx(
+        &tx,
+        subject,
+        entity,
+        &loci::memory::visibility::Visibility::wall("g"),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+fn fused() -> PushConfig {
+    PushConfig {
+        mode: loci::memory::push::PushMode::Fused,
+        ..PushConfig::default()
+    }
+}
+
+fn push_with(conn: &Connection, prompt: &str, session: &str, cfg: &PushConfig) -> Vec<String> {
+    let Some(terms) = loci::memory::fused::gate(conn, prompt, "g", cfg).unwrap() else {
+        return Vec::new();
+    };
+    let mut prepared = prepare(prompt, Some(&Fixed), cfg);
+    prepared.fused = Some(terms);
+    prompt_push(conn, &prepared, session, "g", &SearchConfig::default(), cfg)
+        .unwrap()
+        .ids
+}
+
+#[test]
+fn entity_anchoring_picks_the_closest_linked_memory_not_the_newest() {
+    let mut conn = test_db();
+    let svc = put_entity(&mut conn, "billing-ledger", "service", 0);
+    // Older and closer to the prompt, then newer and farther: ranking by confidence or
+    // recency would pick the newer one.
+    let close = put_typed(
+        &mut conn,
+        "lock recovery steps",
+        MemoryType::Procedural,
+        &at_cosine(0.42, 1),
+    );
+    let far = put_typed(
+        &mut conn,
+        "invoice export format",
+        MemoryType::Semantic,
+        &at_cosine(0.38, 2),
+    );
+    link(&mut conn, &close, &svc);
+    link(&mut conn, &far, &svc);
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("filler record {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 3 + i),
+        );
+    }
+    let ids = push_with(
+        &conn,
+        "billing-ledger keeps restarting in a loop today",
+        "e",
+        &fused(),
+    );
+    assert!(ids.contains(&close), "{ids:?}");
+    assert!(
+        !ids.contains(&far),
+        "entity_results = 1 keeps only the closest: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&svc),
+        "entity memories are never pushed: {ids:?}"
+    );
+}
+
+#[test]
+fn a_rare_term_match_in_a_walled_group_is_not_pushed() {
+    let mut conn = test_db();
+    let new = NewMemory::new(
+        "the zebra rollout halves the budget",
+        MemoryType::Semantic,
+        Scope::Group,
+        Some("other"),
+        1.0,
+        None,
+    );
+    let hidden = store_new_memory(&mut conn, &new, &at_cosine(0.7, 0), None)
+        .unwrap()
+        .id;
+    let mine = put_typed(
+        &mut conn,
+        "the zebra rollout is in staging",
+        MemoryType::Semantic,
+        &at_cosine(0.45, 1),
+    );
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("filler record {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 2 + i),
+        );
+    }
+    let ids = push_with(
+        &conn,
+        "how far along is the zebra rollout this week",
+        "w",
+        &fused(),
+    );
+    assert!(ids.contains(&mine), "{ids:?}");
+    assert!(
+        !ids.contains(&hidden),
+        "another group's memory stays walled: {ids:?}"
+    );
+}
+
+#[test]
+fn episodic_rules_and_disabled_entity_channel() {
+    let mut conn = test_db();
+    let svc = put_entity(&mut conn, "billing-ledger", "service", 0);
+    let ep = put_typed(
+        &mut conn,
+        "the zebra cutover went out for billing-ledger",
+        MemoryType::Episodic,
+        &at_cosine(0.45, 1),
+    );
+    link(&mut conn, &ep, &svc);
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("filler record {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 2 + i),
+        );
+    }
+    let prompt = "how did the zebra cutover for billing-ledger go yesterday";
+    let rule = |e: loci::memory::push::EpisodicRule, entity_results: usize| PushConfig {
+        episodic: e,
+        entity_results,
+        ..fused()
+    };
+    use loci::memory::push::EpisodicRule::*;
+    assert!(
+        push_with(&conn, prompt, "d", &rule(Double, 1)).contains(&ep),
+        "rare term and entity: both signals"
+    );
+    assert!(
+        !push_with(&conn, prompt, "d0", &rule(Double, 0)).contains(&ep),
+        "no entity channel: one signal is not enough"
+    );
+    assert!(
+        push_with(&conn, prompt, "b0", &rule(Backed, 0)).contains(&ep),
+        "backed needs one"
+    );
+    assert!(
+        !push_with(&conn, prompt, "n", &rule(Never, 1)).contains(&ep),
+        "never"
+    );
+}
+
+#[test]
+fn a_backed_match_nobody_opens_sinks_below_the_floor() {
+    let mut conn = test_db();
+    let m = put_typed(
+        &mut conn,
+        "the zebra rollout halves the budget",
+        MemoryType::Semantic,
+        &at_cosine(0.38, 0),
+    );
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("filler record {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 1 + i),
+        );
+    }
+    let prompt = "how far along is the zebra rollout this week";
+    assert!(push_with(&conn, prompt, "first", &fused()).contains(&m));
+    for s in 0..5 {
+        record(
+            &conn,
+            &format!("old{s}"),
+            "prompt",
+            std::slice::from_ref(&m),
+        )
+        .unwrap();
+    }
+    assert!(
+        !push_with(&conn, prompt, "later", &fused()).contains(&m),
+        "five unopened pushes cost 0.05"
+    );
+}
+
+#[test]
+fn a_faded_linked_memory_is_not_an_entity_anchor() {
+    let mut conn = test_db();
+    let svc = put_entity(&mut conn, "billing-ledger", "service", 0);
+    let faded_new = NewMemory::new(
+        "lock recovery steps",
+        MemoryType::Procedural,
+        Scope::Global,
+        Some("g"),
+        0.05,
+        None,
+    );
+    let faded = store_new_memory(&mut conn, &faded_new, &at_cosine(0.42, 1), None)
+        .unwrap()
+        .id;
+    let fresh = put_typed(
+        &mut conn,
+        "invoice export format",
+        MemoryType::Semantic,
+        &at_cosine(0.38, 2),
+    );
+    link(&mut conn, &faded, &svc);
+    link(&mut conn, &fresh, &svc);
+    for i in 0..8 {
+        put_typed(
+            &mut conn,
+            &format!("filler record {i}"),
+            MemoryType::Semantic,
+            &at_cosine(0.1, 3 + i),
+        );
+    }
+    let ids = push_with(
+        &conn,
+        "billing-ledger keeps restarting in a loop today",
+        "c",
+        &fused(),
+    );
+    assert!(!ids.contains(&faded), "below the confidence floor: {ids:?}");
+    assert!(
+        ids.contains(&fresh),
+        "the fresh one takes the anchor slot: {ids:?}"
+    );
 }

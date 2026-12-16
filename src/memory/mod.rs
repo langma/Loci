@@ -12,6 +12,7 @@ pub mod decay;
 pub mod entities;
 pub mod filters;
 pub mod forget;
+pub mod fused;
 pub mod lexical;
 pub mod list;
 pub mod maintenance;

@@ -498,6 +498,114 @@
   },
   {
     "embedder": "fake",
+    "fixture": "push_fused",
+    "k": 5,
+    "metrics": {
+      "answerable_queries": 3,
+      "correct_state_rate": 1.0,
+      "false_positive_rate": 0.5,
+      "mrr": 0.8333333333333334,
+      "push_false_positive_rate": 0.0,
+      "push_precision": 1.0,
+      "push_recall": 1.0,
+      "recall_at_k": 1.0,
+      "tokens_returned": 1118,
+      "unanswerable_queries": 2
+    },
+    "min_similarity": 0.3,
+    "queries": [
+      {
+        "expected": [],
+        "label": "short follow-up",
+        "pushed_keys": [],
+        "ranked_keys": [],
+        "returned": 0,
+        "tokens": 0
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "revisit",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "rare phrase",
+        "pushed_keys": [
+          "revisit"
+        ],
+        "ranked_keys": [
+          "revisit"
+        ],
+        "returned": 1,
+        "tokens": 88,
+        "top_score": 0.016654658235532957
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "restart",
+            "rank": 2,
+            "state": "current"
+          }
+        ],
+        "label": "named service",
+        "pushed_keys": [
+          "restart"
+        ],
+        "ranked_keys": [
+          "svc",
+          "restart",
+          "filler-083",
+          "filler-105"
+        ],
+        "returned": 4,
+        "tokens": 347,
+        "top_score": 0.033036256181441286
+      },
+      {
+        "expected": [
+          {
+            "expected_state": "current",
+            "key": "restart",
+            "rank": 1,
+            "state": "current"
+          }
+        ],
+        "label": "short with entity",
+        "pushed_keys": [
+          "restart"
+        ],
+        "ranked_keys": [
+          "restart",
+          "svc",
+          "filler-083"
+        ],
+        "returned": 3,
+        "tokens": 261,
+        "top_score": 0.033309299781540444
+      },
+      {
+        "expected": [],
+        "label": "generic tool",
+        "pushed_keys": [],
+        "ranked_keys": [
+          "tool",
+          "filler-082",
+          "filler-065",
+          "filler-026",
+          "filler-104"
+        ],
+        "returned": 5,
+        "tokens": 422,
+        "top_score": 0.01665464293680767
+      }
+    ]
+  },
+  {
+    "embedder": "fake",
     "fixture": "context_map",
     "k": 3,
     "metrics": {

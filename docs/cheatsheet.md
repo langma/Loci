@@ -411,6 +411,14 @@ margin = 0.1                   # Only memories close to a segment's best match
 hub_weight = 1.0               # Penalize hub memories (close to everything); 0 = off
 hub_penalty = 0.01             # Per earlier push nobody opened
 max_segments = 8               # Prompt sentences scored separately
+mode = "legacy"                # Ranking rules: "legacy" or "fused" (a cosine needs a second signal)
+strong_similarity = 0.55       # Fused: a cosine that qualifies on its own
+fused_similarity = 0.35        # Fused: cosine floor when a rare term or named entity backs the match
+rare_share = 0.02              # Fused: a prompt term is rare in at most this share of active memories
+entity_kinds = ["service", "repo", "product"]# Fused: entity kinds whose mention anchors a push
+entity_results = 1             # Fused: memories pushed per named entity (0-5)
+gate_words = 6                 # Fused: shorter prompts load the model only with a rare term or entity
+episodic = "double"            # Fused: episodes need "backed" (one signal), "double" (both) or "never"
 ```
 
 ---

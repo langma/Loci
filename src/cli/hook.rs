@@ -169,19 +169,46 @@ fn run(config: &LociConfig, args: &HookArgs) -> Result<Option<String>> {
     // Cleaning, segmenting and embedding (the slow part) come before the transaction.
     // A prompt with nothing to push (a harness delivery, a pure paste) never loads the
     // model.
+    // Fused mode skips the model for short prompts with nothing rare or named in them; a
+    // gate error falls back to embedding, so fused never loses a push legacy would make.
+    let mut fused_terms = None;
+    let prompt = prompt.filter(|p| {
+        if cfg.mode != push::PushMode::Fused || args.lexical {
+            return true;
+        }
+        match crate::memory::fused::gate(&conn, p, &group, &cfg) {
+            Ok(Some(t)) => {
+                fused_terms = Some(t);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("loci hook: fused gate failed: {e:#}");
+                true
+            }
+        }
+    });
     let prepared = prompt.map(|p| {
         let provider = if args.lexical || !push::pushable(p, &cfg) {
             None
         } else {
             provider(config)
         };
-        push::prepare(p, provider.as_deref(), &cfg)
+        let mut prepared = push::prepare(p, provider.as_deref(), &cfg);
+        prepared.fused = fused_terms.take();
+        prepared
     });
     // Scoring is a read; only selecting unseen memories and recording them need the
     // transaction.
     let search = config.search_config(cfg.max_results, cfg.token_budget);
+    // A scoring failure costs the prompt push only, never the session block beside it.
     let ranked = match &prepared {
-        Some(p) => push::candidates(&conn, p, &session, &group, &search, &cfg)?,
+        Some(p) => {
+            push::candidates(&conn, p, &session, &group, &search, &cfg).unwrap_or_else(|e| {
+                eprintln!("loci hook: prompt push skipped: {e:#}");
+                Vec::new()
+            })
+        }
         None => Vec::new(),
     };
     // Selecting unseen memories and recording them is one immediate transaction, so two

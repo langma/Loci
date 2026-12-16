@@ -22,7 +22,7 @@ const RETENTION_DAYS: i64 = 30;
 const MAX_QUERY_CHARS: usize = 1000;
 
 /// Words that, alone, make a prompt a bare continuation ("ok, sounds good").
-const ASSENT: &[&str] = &[
+pub(crate) const ASSENT: &[&str] = &[
     "ok", "okay", "k", "yes", "yep", "yeah", "y", "sure", "sounds", "good", "great", "fine",
     "cool", "nice", "perfect", "thanks", "thank", "you", "ty", "do", "it", "that", "go", "ahead",
     "please", "continue", "proceed", "lgtm", "looks", "to", "me", "right", "alright", "done",
@@ -30,7 +30,7 @@ const ASSENT: &[&str] = &[
 ];
 
 /// Common words that don't make a lexical match relevant.
-const STOPWORDS: &[&str] = &[
+pub(crate) const STOPWORDS: &[&str] = &[
     "the", "and", "for", "are", "but", "not", "you", "your", "with", "this", "that", "from",
     "have", "has", "had", "was", "were", "will", "would", "can", "could", "should", "does", "did",
     "how", "what", "why", "when", "where", "which", "who", "whom", "into", "onto", "about",
@@ -101,11 +101,88 @@ pub struct PushConfig {
     pub group_visibility: super::visibility::Mode,
     /// `storage.isolated_groups`.
     pub isolated_groups: Vec<String>,
+    /// Ranking rules: legacy (cosine with stand-out and margin) or fused (cosine plus a
+    /// second signal; see [`super::fused`]).
+    pub mode: PushMode,
+    /// Fused: a cosine that qualifies on its own, after the unopened-push penalty.
+    pub strong_similarity: f64,
+    /// Fused: the cosine floor for a match backed by a rare term or a named entity.
+    pub fused_similarity: f64,
+    /// Fused: a prompt term is rare when at most this share of active memories hold it.
+    pub rare_share: f64,
+    /// Fused: entity kinds whose mention anchors a push (`metadata.kind`).
+    pub entity_kinds: Vec<String>,
+    /// Fused: memories pushed per named entity, at most.
+    pub entity_results: usize,
+    /// Fused: shorter prompts are embedded only with a rare term or a named entity.
+    pub gate_words: usize,
+    /// Fused: what an episodic memory needs besides a strong cosine. Episodes were the
+    /// least useful pushes on a real store (27% helpful vs about 40% for facts).
+    pub episodic: EpisodicRule,
+    /// `map.link_allow` and `map.link_deny`, for entity mentions.
+    pub link_allow: Vec<String>,
+    pub link_deny: Vec<String>,
+}
+
+/// What an episodic memory needs to be pushed in fused mode (`push.episodic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EpisodicRule {
+    /// One second signal, like any other memory.
+    Backed,
+    /// Both a rare term and a named entity.
+    #[default]
+    Double,
+    /// Never.
+    Never,
+}
+
+impl EpisodicRule {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "backed" => Some(Self::Backed),
+            "double" => Some(Self::Double),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+/// Prompt push ranking rules (`push.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PushMode {
+    #[default]
+    Legacy,
+    Fused,
+}
+
+impl PushMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "legacy" => Some(Self::Legacy),
+            "fused" => Some(Self::Fused),
+            _ => None,
+        }
+    }
 }
 
 impl PushConfig {
-    fn visibility(&self, group: &str) -> super::visibility::Visibility {
+    pub(crate) fn visibility(&self, group: &str) -> super::visibility::Visibility {
         super::visibility::Visibility::new(group, self.group_visibility, &self.isolated_groups)
+    }
+}
+
+/// The candidate filter for a push in `group`: active memories the group may see.
+pub(crate) fn filter(group: &str, cfg: &PushConfig) -> SearchFilter {
+    SearchFilter {
+        memory_type: None,
+        scope: None,
+        group: group.to_string(),
+        min_confidence: 0.1,
+        include_superseded: false,
+        expand_relations: false,
+        meta: Default::default(),
+        visibility: Some(cfg.visibility(group)),
+        about: None,
     }
 }
 
@@ -124,6 +201,16 @@ impl Default for PushConfig {
             max_segments: 8,
             group_visibility: super::visibility::Mode::Wall,
             isolated_groups: Vec::new(),
+            mode: PushMode::Legacy,
+            strong_similarity: 0.55,
+            fused_similarity: 0.35,
+            rare_share: 0.02,
+            entity_kinds: vec!["service".into(), "repo".into(), "product".into()],
+            entity_results: 1,
+            gate_words: 6,
+            episodic: EpisodicRule::Double,
+            link_allow: Vec::new(),
+            link_deny: Vec::new(),
         }
     }
 }
@@ -229,6 +316,8 @@ pub struct PreparedPrompt {
     pub segments: Vec<String>,
     /// One embedding per segment; empty for lexical push.
     pub embeddings: Vec<Vec<f32>>,
+    /// Fused mode: the terms the gate already computed, reused by scoring.
+    pub fused: Option<super::fused::PromptTerms>,
 }
 
 /// Whether a prompt has anything to push from: no foreign block, and enough of the
@@ -283,6 +372,7 @@ pub fn prepare(
         text,
         segments,
         embeddings,
+        fused: None,
     }
 }
 
@@ -508,13 +598,13 @@ fn neighbourhood(conn: &Connection, id: &str) -> Result<Option<f64>> {
 }
 
 /// Pushes of `id` in other sessions that nobody opened.
-fn unopened(conn: &Connection, id: &str, session: &str) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM push_log \
+pub(crate) fn unopened(conn: &Connection, id: &str, session: &str) -> Result<i64> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM push_log \
          WHERE memory_id = ?1 AND session_key != ?2 AND followed_up_at IS NULL",
-        params![id, session],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row(params![id, session], |r| r.get(0))?)
 }
 
 /// Push candidates for a prepared prompt, best first, before novelty: a read that
@@ -540,17 +630,10 @@ pub fn candidates(
     if abstains(&prepared.text, cfg.min_words) {
         return Ok(Vec::new());
     }
-    let filter = SearchFilter {
-        memory_type: None,
-        scope: None,
-        group: group.to_string(),
-        min_confidence: 0.1,
-        include_superseded: false,
-        expand_relations: false,
-        meta: Default::default(),
-        visibility: Some(cfg.visibility(group)),
-        about: None,
-    };
+    if cfg.mode == PushMode::Fused && !prepared.embeddings.is_empty() {
+        return super::fused::candidates(conn, prepared, session, group, search, cfg);
+    }
+    let filter = filter(group, cfg);
     let mut picked: Vec<(f64, super::search::SearchResult)> = Vec::new();
     if prepared.embeddings.is_empty() {
         lexical_candidates(conn, &prepared.text, &filter, search, cfg, &mut picked)?;
@@ -679,7 +762,7 @@ fn keep_best(
     }
 }
 
-fn preview_of(content: &str) -> String {
+pub(crate) fn preview_of(content: &str) -> String {
     super::search::truncate_preview(
         &content.split_whitespace().collect::<Vec<_>>().join(" "),
         PREVIEW_CHARS,

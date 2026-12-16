@@ -50,6 +50,9 @@ pub struct Fixture {
     /// `storage.isolated_groups`.
     #[serde(default)]
     pub isolated_groups: Vec<String>,
+    /// `[push]` settings for push scoring; the built-in defaults when absent.
+    #[serde(default)]
+    pub push: Option<crate::config::PushSettings>,
     /// Steps, applied in order.
     pub steps: Vec<Step>,
 }
@@ -423,6 +426,14 @@ pub fn run_fixture(
         Some(m) => crate::memory::visibility::Mode::parse(m)
             .ok_or_else(|| anyhow::anyhow!("group_visibility must be wall or rank (got {m:?})"))?,
     };
+    if let Some(push) = &fixture.push {
+        crate::config::LociConfig {
+            push: push.clone(),
+            ..Default::default()
+        }
+        .validate()
+        .context("fixture push settings")?;
+    }
     let visibility = |group: &str| {
         crate::memory::visibility::Visibility::new(group, mode, &fixture.isolated_groups)
     };
@@ -438,6 +449,7 @@ pub fn run_fixture(
 
     let mut dbs: HashMap<String, rusqlite::Connection> = HashMap::new();
     let mut keys: HashMap<String, String> = HashMap::new();
+    let mut keys_traced: std::collections::HashSet<String> = Default::default();
     // Keys in store order: when a dedup hit maps two keys to one ID, the first key
     // names it in reports, independent of HashMap order.
     let mut key_order: Vec<(String, String)> = Vec::new();
@@ -757,17 +769,46 @@ pub fn run_fixture(
                 let push_cfg = crate::memory::push::PushConfig {
                     group_visibility: mode,
                     isolated_groups: fixture.isolated_groups.clone(),
-                    ..Default::default()
+                    ..fixture
+                        .push
+                        .as_ref()
+                        .map(|p| p.config())
+                        .unwrap_or_default()
                 };
-                let prepared = crate::memory::push::prepare(query, Some(embedder), &push_cfg);
-                let push = crate::memory::push::prompt_push(
-                    conn,
-                    &prepared,
-                    "eval",
-                    &filter.group,
-                    &SearchConfig::default(),
-                    &push_cfg,
-                )?;
+                if std::env::var_os("LOCI_PUSH_DEBUG").is_some() {
+                    for (k, id) in &keys {
+                        if keys_traced.insert(k.clone()) {
+                            eprintln!("push-key\t{id}\t{k}");
+                        }
+                    }
+                    eprintln!("push-query\t{}", label.as_deref().unwrap_or(query));
+                }
+                let gate = if push_cfg.mode == crate::memory::push::PushMode::Fused {
+                    Some(crate::memory::fused::gate(
+                        conn,
+                        query,
+                        &filter.group,
+                        &push_cfg,
+                    )?)
+                } else {
+                    None
+                };
+                let push = match gate {
+                    Some(None) => crate::memory::push::Push::default(),
+                    terms => {
+                        let mut prepared =
+                            crate::memory::push::prepare(query, Some(embedder), &push_cfg);
+                        prepared.fused = terms.flatten();
+                        crate::memory::push::prompt_push(
+                            conn,
+                            &prepared,
+                            "eval",
+                            &filter.group,
+                            &SearchConfig::default(),
+                            &push_cfg,
+                        )?
+                    }
+                };
                 let pushed_keys = push
                     .ids
                     .iter()

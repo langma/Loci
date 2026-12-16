@@ -1,0 +1,975 @@
+{
+  "name": "push_fused",
+  "k": 5,
+  "push": {
+    "mode": "fused",
+    "max_results": 3
+  },
+  "steps": [
+    {
+      "op": "store",
+      "at": "2026-02-01T08:00:00Z",
+      "key": "filler-000",
+      "type": "episodic",
+      "content": "Reviewed the auth branch on monday with the tech lead; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T09:00:00Z",
+      "key": "filler-001",
+      "type": "semantic",
+      "content": "Merged the search branch on tuesday with a new hire; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T10:00:00Z",
+      "key": "filler-002",
+      "type": "semantic",
+      "content": "Rebased the upload branch on wednesday with the on-call; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T11:00:00Z",
+      "key": "filler-003",
+      "type": "episodic",
+      "content": "Tested the profile branch on thursday with two reviewers; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T12:00:00Z",
+      "key": "filler-004",
+      "type": "semantic",
+      "content": "Reverted the export branch on friday with the designer; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T13:00:00Z",
+      "key": "filler-005",
+      "type": "semantic",
+      "content": "Split the metrics branch on monday with product; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T14:00:00Z",
+      "key": "filler-006",
+      "type": "episodic",
+      "content": "Renamed the alerts branch on tuesday with security; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T15:00:00Z",
+      "key": "filler-007",
+      "type": "semantic",
+      "content": "Paired on the cache branch on wednesday with the intern; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T16:00:00Z",
+      "key": "filler-008",
+      "type": "semantic",
+      "content": "Reviewed the queue branch on thursday with qa; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-01T17:00:00Z",
+      "key": "filler-009",
+      "type": "episodic",
+      "content": "Merged the docs branch on friday with infra; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T08:00:00Z",
+      "key": "filler-010",
+      "type": "semantic",
+      "content": "Rebased the gateway branch on monday with data; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T09:00:00Z",
+      "key": "filler-011",
+      "type": "semantic",
+      "content": "Tested the scheduler branch on tuesday with mobile; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T10:00:00Z",
+      "key": "filler-012",
+      "type": "episodic",
+      "content": "Reverted the avatar branch on wednesday with web; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T11:00:00Z",
+      "key": "filler-013",
+      "type": "semantic",
+      "content": "Split the chat branch on thursday with the tech lead; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T12:00:00Z",
+      "key": "filler-014",
+      "type": "semantic",
+      "content": "Renamed the auth branch on friday with a new hire; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T13:00:00Z",
+      "key": "filler-015",
+      "type": "episodic",
+      "content": "Paired on the search branch on monday with the on-call; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T14:00:00Z",
+      "key": "filler-016",
+      "type": "semantic",
+      "content": "Reviewed the upload branch on tuesday with two reviewers; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T15:00:00Z",
+      "key": "filler-017",
+      "type": "semantic",
+      "content": "Merged the profile branch on wednesday with the designer; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T16:00:00Z",
+      "key": "filler-018",
+      "type": "episodic",
+      "content": "Rebased the export branch on thursday with product; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-02T17:00:00Z",
+      "key": "filler-019",
+      "type": "semantic",
+      "content": "Tested the metrics branch on friday with security; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T08:00:00Z",
+      "key": "filler-020",
+      "type": "semantic",
+      "content": "Reverted the alerts branch on monday with the intern; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T09:00:00Z",
+      "key": "filler-021",
+      "type": "episodic",
+      "content": "Split the cache branch on tuesday with qa; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T10:00:00Z",
+      "key": "filler-022",
+      "type": "semantic",
+      "content": "Renamed the queue branch on wednesday with infra; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T11:00:00Z",
+      "key": "filler-023",
+      "type": "semantic",
+      "content": "Paired on the docs branch on thursday with data; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T12:00:00Z",
+      "key": "filler-024",
+      "type": "episodic",
+      "content": "Reviewed the gateway branch on friday with mobile; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T13:00:00Z",
+      "key": "filler-025",
+      "type": "semantic",
+      "content": "Merged the scheduler branch on monday with web; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T14:00:00Z",
+      "key": "filler-026",
+      "type": "semantic",
+      "content": "Rebased the avatar branch on tuesday with the tech lead; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T15:00:00Z",
+      "key": "filler-027",
+      "type": "episodic",
+      "content": "Tested the chat branch on wednesday with a new hire; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T16:00:00Z",
+      "key": "filler-028",
+      "type": "semantic",
+      "content": "Reverted the auth branch on thursday with the on-call; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-03T17:00:00Z",
+      "key": "filler-029",
+      "type": "semantic",
+      "content": "Split the search branch on friday with two reviewers; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T08:00:00Z",
+      "key": "filler-030",
+      "type": "episodic",
+      "content": "Renamed the upload branch on monday with the designer; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T09:00:00Z",
+      "key": "filler-031",
+      "type": "semantic",
+      "content": "Paired on the profile branch on tuesday with product; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T10:00:00Z",
+      "key": "filler-032",
+      "type": "semantic",
+      "content": "Reviewed the export branch on wednesday with security; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T11:00:00Z",
+      "key": "filler-033",
+      "type": "episodic",
+      "content": "Merged the metrics branch on thursday with the intern; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T12:00:00Z",
+      "key": "filler-034",
+      "type": "semantic",
+      "content": "Rebased the alerts branch on friday with qa; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T13:00:00Z",
+      "key": "filler-035",
+      "type": "semantic",
+      "content": "Tested the cache branch on monday with infra; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T14:00:00Z",
+      "key": "filler-036",
+      "type": "episodic",
+      "content": "Reverted the queue branch on tuesday with data; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T15:00:00Z",
+      "key": "filler-037",
+      "type": "semantic",
+      "content": "Split the docs branch on wednesday with mobile; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T16:00:00Z",
+      "key": "filler-038",
+      "type": "semantic",
+      "content": "Renamed the gateway branch on thursday with web; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-04T17:00:00Z",
+      "key": "filler-039",
+      "type": "episodic",
+      "content": "Paired on the scheduler branch on friday with the tech lead; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T08:00:00Z",
+      "key": "filler-040",
+      "type": "semantic",
+      "content": "Reviewed the avatar branch on monday with a new hire; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T09:00:00Z",
+      "key": "filler-041",
+      "type": "semantic",
+      "content": "Merged the chat branch on tuesday with the on-call; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T10:00:00Z",
+      "key": "filler-042",
+      "type": "episodic",
+      "content": "Rebased the auth branch on wednesday with two reviewers; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T11:00:00Z",
+      "key": "filler-043",
+      "type": "semantic",
+      "content": "Tested the search branch on thursday with the designer; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T12:00:00Z",
+      "key": "filler-044",
+      "type": "semantic",
+      "content": "Reverted the upload branch on friday with product; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T13:00:00Z",
+      "key": "filler-045",
+      "type": "episodic",
+      "content": "Split the profile branch on monday with security; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T14:00:00Z",
+      "key": "filler-046",
+      "type": "semantic",
+      "content": "Renamed the export branch on tuesday with the intern; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T15:00:00Z",
+      "key": "filler-047",
+      "type": "semantic",
+      "content": "Paired on the metrics branch on wednesday with qa; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T16:00:00Z",
+      "key": "filler-048",
+      "type": "episodic",
+      "content": "Reviewed the alerts branch on thursday with infra; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-05T17:00:00Z",
+      "key": "filler-049",
+      "type": "semantic",
+      "content": "Merged the cache branch on friday with data; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T08:00:00Z",
+      "key": "filler-050",
+      "type": "semantic",
+      "content": "Rebased the queue branch on monday with mobile; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T09:00:00Z",
+      "key": "filler-051",
+      "type": "episodic",
+      "content": "Tested the docs branch on tuesday with web; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T10:00:00Z",
+      "key": "filler-052",
+      "type": "semantic",
+      "content": "Reverted the gateway branch on wednesday with the tech lead; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T11:00:00Z",
+      "key": "filler-053",
+      "type": "semantic",
+      "content": "Split the scheduler branch on thursday with a new hire; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T12:00:00Z",
+      "key": "filler-054",
+      "type": "episodic",
+      "content": "Renamed the avatar branch on friday with the on-call; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T13:00:00Z",
+      "key": "filler-055",
+      "type": "semantic",
+      "content": "Paired on the chat branch on monday with two reviewers; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T14:00:00Z",
+      "key": "filler-056",
+      "type": "semantic",
+      "content": "Reviewed the auth branch on tuesday with the designer; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T15:00:00Z",
+      "key": "filler-057",
+      "type": "episodic",
+      "content": "Merged the search branch on wednesday with product; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T16:00:00Z",
+      "key": "filler-058",
+      "type": "semantic",
+      "content": "Rebased the upload branch on thursday with security; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-06T17:00:00Z",
+      "key": "filler-059",
+      "type": "semantic",
+      "content": "Tested the profile branch on friday with the intern; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T08:00:00Z",
+      "key": "filler-060",
+      "type": "episodic",
+      "content": "Reverted the export branch on monday with qa; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T09:00:00Z",
+      "key": "filler-061",
+      "type": "semantic",
+      "content": "Split the metrics branch on tuesday with infra; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T10:00:00Z",
+      "key": "filler-062",
+      "type": "semantic",
+      "content": "Renamed the alerts branch on wednesday with data; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T11:00:00Z",
+      "key": "filler-063",
+      "type": "episodic",
+      "content": "Paired on the cache branch on thursday with mobile; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T12:00:00Z",
+      "key": "filler-064",
+      "type": "semantic",
+      "content": "Reviewed the queue branch on friday with web; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T13:00:00Z",
+      "key": "filler-065",
+      "type": "semantic",
+      "content": "Merged the docs branch on monday with the tech lead; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T14:00:00Z",
+      "key": "filler-066",
+      "type": "episodic",
+      "content": "Rebased the gateway branch on tuesday with a new hire; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T15:00:00Z",
+      "key": "filler-067",
+      "type": "semantic",
+      "content": "Tested the scheduler branch on wednesday with the on-call; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T16:00:00Z",
+      "key": "filler-068",
+      "type": "semantic",
+      "content": "Reverted the avatar branch on thursday with two reviewers; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-07T17:00:00Z",
+      "key": "filler-069",
+      "type": "episodic",
+      "content": "Split the chat branch on friday with the designer; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T08:00:00Z",
+      "key": "filler-070",
+      "type": "semantic",
+      "content": "Renamed the auth branch on monday with product; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T09:00:00Z",
+      "key": "filler-071",
+      "type": "semantic",
+      "content": "Paired on the search branch on tuesday with security; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T10:00:00Z",
+      "key": "filler-072",
+      "type": "episodic",
+      "content": "Reviewed the upload branch on wednesday with the intern; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T11:00:00Z",
+      "key": "filler-073",
+      "type": "semantic",
+      "content": "Merged the profile branch on thursday with qa; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T12:00:00Z",
+      "key": "filler-074",
+      "type": "semantic",
+      "content": "Rebased the export branch on friday with infra; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T13:00:00Z",
+      "key": "filler-075",
+      "type": "episodic",
+      "content": "Tested the metrics branch on monday with data; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T14:00:00Z",
+      "key": "filler-076",
+      "type": "semantic",
+      "content": "Reverted the alerts branch on tuesday with mobile; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T15:00:00Z",
+      "key": "filler-077",
+      "type": "semantic",
+      "content": "Split the cache branch on wednesday with web; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T16:00:00Z",
+      "key": "filler-078",
+      "type": "episodic",
+      "content": "Renamed the queue branch on thursday with the tech lead; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-08T17:00:00Z",
+      "key": "filler-079",
+      "type": "semantic",
+      "content": "Paired on the docs branch on friday with a new hire; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T08:00:00Z",
+      "key": "filler-080",
+      "type": "semantic",
+      "content": "Reviewed the gateway branch on monday with the on-call; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T09:00:00Z",
+      "key": "filler-081",
+      "type": "episodic",
+      "content": "Merged the scheduler branch on tuesday with two reviewers; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T10:00:00Z",
+      "key": "filler-082",
+      "type": "semantic",
+      "content": "Rebased the avatar branch on wednesday with the designer; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T11:00:00Z",
+      "key": "filler-083",
+      "type": "semantic",
+      "content": "Tested the chat branch on thursday with product; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T12:00:00Z",
+      "key": "filler-084",
+      "type": "episodic",
+      "content": "Reverted the auth branch on friday with security; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T13:00:00Z",
+      "key": "filler-085",
+      "type": "semantic",
+      "content": "Split the search branch on monday with the intern; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T14:00:00Z",
+      "key": "filler-086",
+      "type": "semantic",
+      "content": "Renamed the upload branch on tuesday with qa; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T15:00:00Z",
+      "key": "filler-087",
+      "type": "episodic",
+      "content": "Paired on the profile branch on wednesday with infra; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T16:00:00Z",
+      "key": "filler-088",
+      "type": "semantic",
+      "content": "Reviewed the export branch on thursday with data; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-09T17:00:00Z",
+      "key": "filler-089",
+      "type": "semantic",
+      "content": "Merged the metrics branch on friday with mobile; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T08:00:00Z",
+      "key": "filler-090",
+      "type": "episodic",
+      "content": "Rebased the alerts branch on monday with web; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T09:00:00Z",
+      "key": "filler-091",
+      "type": "semantic",
+      "content": "Tested the cache branch on tuesday with the tech lead; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T10:00:00Z",
+      "key": "filler-092",
+      "type": "semantic",
+      "content": "Reverted the queue branch on wednesday with a new hire; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T11:00:00Z",
+      "key": "filler-093",
+      "type": "episodic",
+      "content": "Split the docs branch on thursday with the on-call; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T12:00:00Z",
+      "key": "filler-094",
+      "type": "semantic",
+      "content": "Renamed the gateway branch on friday with two reviewers; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T13:00:00Z",
+      "key": "filler-095",
+      "type": "semantic",
+      "content": "Paired on the scheduler branch on monday with the designer; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T14:00:00Z",
+      "key": "filler-096",
+      "type": "episodic",
+      "content": "Reviewed the avatar branch on tuesday with product; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T15:00:00Z",
+      "key": "filler-097",
+      "type": "semantic",
+      "content": "Merged the chat branch on wednesday with security; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T16:00:00Z",
+      "key": "filler-098",
+      "type": "semantic",
+      "content": "Rebased the auth branch on thursday with the intern; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-10T17:00:00Z",
+      "key": "filler-099",
+      "type": "episodic",
+      "content": "Tested the search branch on friday with qa; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T08:00:00Z",
+      "key": "filler-100",
+      "type": "semantic",
+      "content": "Reverted the upload branch on monday with infra; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T09:00:00Z",
+      "key": "filler-101",
+      "type": "semantic",
+      "content": "Split the profile branch on tuesday with data; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T10:00:00Z",
+      "key": "filler-102",
+      "type": "episodic",
+      "content": "Renamed the export branch on wednesday with mobile; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T11:00:00Z",
+      "key": "filler-103",
+      "type": "semantic",
+      "content": "Paired on the metrics branch on thursday with web; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T12:00:00Z",
+      "key": "filler-104",
+      "type": "semantic",
+      "content": "Reviewed the alerts branch on friday with the tech lead; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T13:00:00Z",
+      "key": "filler-105",
+      "type": "episodic",
+      "content": "Merged the cache branch on monday with a new hire; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T14:00:00Z",
+      "key": "filler-106",
+      "type": "semantic",
+      "content": "Rebased the queue branch on tuesday with the on-call; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T15:00:00Z",
+      "key": "filler-107",
+      "type": "semantic",
+      "content": "Tested the docs branch on wednesday with two reviewers; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T16:00:00Z",
+      "key": "filler-108",
+      "type": "episodic",
+      "content": "Reverted the gateway branch on thursday with the designer; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-11T17:00:00Z",
+      "key": "filler-109",
+      "type": "semantic",
+      "content": "Split the scheduler branch on friday with product; hit an expired token, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T08:00:00Z",
+      "key": "filler-110",
+      "type": "semantic",
+      "content": "Renamed the avatar branch on monday with security; hit flaky retries, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T09:00:00Z",
+      "key": "filler-111",
+      "type": "episodic",
+      "content": "Paired on the chat branch on tuesday with the intern; hit a slow migration, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T10:00:00Z",
+      "key": "filler-112",
+      "type": "semantic",
+      "content": "Reviewed the auth branch on wednesday with qa; hit missing fixtures, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T11:00:00Z",
+      "key": "filler-113",
+      "type": "semantic",
+      "content": "Merged the search branch on thursday with infra; hit a lint wall, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T12:00:00Z",
+      "key": "filler-114",
+      "type": "episodic",
+      "content": "Rebased the upload branch on friday with data; hit an old lockfile, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T13:00:00Z",
+      "key": "filler-115",
+      "type": "semantic",
+      "content": "Tested the profile branch on monday with mobile; hit timeouts in ci, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T14:00:00Z",
+      "key": "filler-116",
+      "type": "semantic",
+      "content": "Reverted the export branch on tuesday with web; hit a typo in config, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T15:00:00Z",
+      "key": "filler-117",
+      "type": "episodic",
+      "content": "Split the metrics branch on wednesday with the tech lead; hit stale snapshots, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T16:00:00Z",
+      "key": "filler-118",
+      "type": "semantic",
+      "content": "Renamed the alerts branch on thursday with a new hire; hit a dropped index, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-02-12T17:00:00Z",
+      "key": "filler-119",
+      "type": "semantic",
+      "content": "Paired on the cache branch on friday with the on-call; hit noisy logs, then commit and push and post the status in Slack"
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:00:00Z",
+      "key": "svc",
+      "type": "entity",
+      "content": "billing-ledger: the service that books invoices into the ledger",
+      "metadata": {
+        "name": "billing-ledger",
+        "kind": "service"
+      }
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:00:10Z",
+      "key": "tool",
+      "type": "entity",
+      "content": "Slack: the chat tool the team uses",
+      "metadata": {
+        "name": "Slack",
+        "kind": "tool"
+      }
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:01:00Z",
+      "key": "restart",
+      "type": "procedural",
+      "content": "When billing-ledger restarts in a loop, the ledger lock in Redis is stale: delete the lock key and the leader recovers within a minute"
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:02:00Z",
+      "key": "revisit",
+      "type": "semantic",
+      "content": "Decision: empty-scene servers are revisited on a slower cadence, doubling the interval after each empty capture up to six hours"
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:03:00Z",
+      "key": "push-pitfall",
+      "type": "procedural",
+      "content": "Before you commit and push a branch, check that the branch does not track the remote default branch"
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:04:00Z",
+      "key": "episode",
+      "type": "episodic",
+      "content": "2026-02-28: deployed billing-ledger to staging and watched the invoice backlog drain"
+    },
+    {
+      "op": "store",
+      "at": "2026-03-01T09:05:00Z",
+      "key": "slack-note",
+      "type": "semantic",
+      "content": "Status updates go to the team channel in Slack once a day"
+    },
+    {
+      "op": "relate",
+      "at": "2026-03-01T09:06:00Z",
+      "subject": "restart",
+      "predicate": "about",
+      "object": "svc"
+    },
+    {
+      "op": "relate",
+      "at": "2026-03-01T09:06:00Z",
+      "subject": "episode",
+      "predicate": "about",
+      "object": "svc"
+    },
+    {
+      "op": "relate",
+      "at": "2026-03-01T09:06:00Z",
+      "subject": "slack-note",
+      "predicate": "about",
+      "object": "tool"
+    },
+    {
+      "op": "query",
+      "at": "2026-03-02T09:00:00Z",
+      "label": "short follow-up",
+      "query": "fixed it, ship it now",
+      "expect": []
+    },
+    {
+      "op": "query",
+      "at": "2026-03-02T09:00:00Z",
+      "label": "rare phrase",
+      "query": "how often are empty-scene servers revisited, what cadence did we decide on",
+      "expect": [
+        {
+          "key": "revisit"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-02T09:00:00Z",
+      "label": "named service",
+      "query": "billing-ledger is restarting in a loop again, what was the fix",
+      "expect": [
+        {
+          "key": "restart"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-02T09:00:00Z",
+      "label": "short with entity",
+      "query": "billing-ledger restarts in a loop",
+      "expect": [
+        {
+          "key": "restart"
+        }
+      ]
+    },
+    {
+      "op": "query",
+      "at": "2026-03-02T09:00:00Z",
+      "label": "generic tool",
+      "query": "post the summary in Slack when you are done with it",
+      "expect": []
+    }
+  ]
+}

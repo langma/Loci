@@ -16,6 +16,8 @@ impl LociConfig {
         c.group_visibility = crate::memory::visibility::Mode::parse(&self.storage.group_visibility)
             .unwrap_or_default();
         c.isolated_groups = self.storage.isolated_groups.clone();
+        c.link_allow = self.map.link_allow.clone();
+        c.link_deny = self.map.link_deny.clone();
         c
     }
 
@@ -129,6 +131,22 @@ pub struct PushSettings {
     pub hub_weight: f64,
     /// Sentence segments embedded per prompt, 1-32 (default 8).
     pub max_segments: usize,
+    /// Ranking rules: `legacy` (default) or `fused`.
+    pub mode: String,
+    /// Fused: a cosine that qualifies alone, `[0, 1]` (default 0.55).
+    pub strong_similarity: f64,
+    /// Fused: the cosine floor for a match backed by a rare term or an entity (default 0.35).
+    pub fused_similarity: f64,
+    /// Fused: rare means held by at most this share of active memories, `(0, 1]` (default 0.02).
+    pub rare_share: f64,
+    /// Fused: entity kinds whose mention anchors a push (default service, repo, product).
+    pub entity_kinds: Vec<String>,
+    /// Fused: memories pushed per named entity, 0-5 (default 1).
+    pub entity_results: usize,
+    /// Fused: prompts shorter than this are embedded only with a rare term or entity (default 6).
+    pub gate_words: usize,
+    /// Fused: what an episodic memory needs: `backed`, `double` (default) or `never`.
+    pub episodic: String,
 }
 
 impl Default for PushSettings {
@@ -145,6 +163,14 @@ impl Default for PushSettings {
             hub_penalty: d.hub_penalty,
             hub_weight: d.hub_weight,
             max_segments: d.max_segments,
+            mode: "legacy".to_string(),
+            strong_similarity: d.strong_similarity,
+            fused_similarity: d.fused_similarity,
+            rare_share: d.rare_share,
+            entity_kinds: d.entity_kinds,
+            entity_results: d.entity_results,
+            gate_words: d.gate_words,
+            episodic: "double".to_string(),
         }
     }
 }
@@ -162,6 +188,14 @@ impl PushSettings {
             hub_penalty: self.hub_penalty,
             hub_weight: self.hub_weight,
             max_segments: self.max_segments,
+            mode: crate::memory::push::PushMode::parse(&self.mode).unwrap_or_default(),
+            strong_similarity: self.strong_similarity,
+            fused_similarity: self.fused_similarity,
+            rare_share: self.rare_share,
+            entity_kinds: self.entity_kinds.clone(),
+            entity_results: self.entity_results,
+            gate_words: self.gate_words,
+            episodic: crate::memory::push::EpisodicRule::parse(&self.episodic).unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -488,11 +522,59 @@ impl LociConfig {
             ("push.min_standout", self.push.min_standout),
             ("push.margin", self.push.margin),
             ("push.hub_penalty", self.push.hub_penalty),
+            ("push.strong_similarity", self.push.strong_similarity),
+            ("push.fused_similarity", self.push.fused_similarity),
             ("map.share", self.map.share),
         ] {
             if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
                 anyhow::bail!("invalid config: {key} must be in [0, 1] (got {v})");
             }
+        }
+        if crate::memory::push::PushMode::parse(&self.push.mode).is_none() {
+            anyhow::bail!(
+                "invalid config: push.mode must be legacy or fused (got {:?})",
+                self.push.mode
+            );
+        }
+        if crate::memory::push::EpisodicRule::parse(&self.push.episodic).is_none() {
+            anyhow::bail!(
+                "invalid config: push.episodic must be backed, double or never (got {:?})",
+                self.push.episodic
+            );
+        }
+        let r = self.push.rare_share;
+        if !(r.is_finite() && r > 0.0 && r <= 1.0) {
+            anyhow::bail!("invalid config: push.rare_share must be in (0, 1] (got {r})");
+        }
+        if self.push.fused_similarity > self.push.strong_similarity {
+            anyhow::bail!(
+                "invalid config: push.fused_similarity ({}) must not exceed push.strong_similarity ({})",
+                self.push.fused_similarity,
+                self.push.strong_similarity
+            );
+        }
+        if !(1..=64).contains(&self.push.gate_words) {
+            anyhow::bail!(
+                "invalid config: push.gate_words must be in [1, 64] (got {})",
+                self.push.gate_words
+            );
+        }
+        if let Some(k) = self
+            .push
+            .entity_kinds
+            .iter()
+            .find(|k| !crate::memory::entities::KINDS.contains(&k.to_lowercase().as_str()))
+        {
+            anyhow::bail!(
+                "invalid config: push.entity_kinds has unknown kind {k:?} (one of {:?})",
+                crate::memory::entities::KINDS
+            );
+        }
+        if self.push.entity_results > 5 {
+            anyhow::bail!(
+                "invalid config: push.entity_results must be in [0, 5] (got {})",
+                self.push.entity_results
+            );
         }
         let w = self.push.hub_weight;
         if !(w.is_finite() && (0.0..=2.0).contains(&w)) {
