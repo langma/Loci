@@ -25,6 +25,7 @@ axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
+ipnet = "2"
 indicatif = "0.18.4"
 ndarray = "0.17.2"
 ort = "=2.0.0-rc.15"
@@ -39,6 +40,7 @@ sqlite-vec = "0.1"
 thiserror = "2"
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 toml = "1.0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

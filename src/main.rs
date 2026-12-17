@@ -55,9 +55,23 @@ enum MapCommand {
 enum Command {
     /// Start the MCP server (transport from config or --transport flag)
     Serve {
-        /// Override transport: "stdio" or "sse"
+        /// Override transport: "stdio" or "http" (Streamable HTTP at /mcp)
         #[arg(long)]
         transport: Option<String>,
+        /// HTTP bind address (default server.host, 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
+        /// HTTP port (default server.port, 8080)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Client IP range the HTTP transport accepts, CIDR or single address; repeat or
+        /// comma-separate. Replaces server.allowed_ips (default: loopback only)
+        #[arg(long = "allowed-ip", value_delimiter = ',')]
+        allowed_ips: Vec<String>,
+        /// Static bearer token HTTP clients must send (Authorization: Bearer <token>).
+        /// Visible in the process list: prefer LOCI_TOKEN or server.token
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Manage the embedding model
     Model {
@@ -247,11 +261,11 @@ async fn main() -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    // One SSE server serves clients in many directories, so its own cwd means nothing;
+    // One HTTP server serves clients in many directories, so its own cwd means nothing;
     // a hook resolves from the cwd in its input.
     let skip_cwd = match &cli.command {
-        Command::Serve { transport } => {
-            transport.as_deref().unwrap_or(&config.server.transport) == "sse"
+        Command::Serve { transport, .. } => {
+            transport.as_deref().unwrap_or(&config.server.transport) == "http"
         }
         Command::Hook { .. } => true,
         _ => false,
@@ -287,12 +301,32 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Command::Serve { transport } => {
+        Command::Serve {
+            transport,
+            host,
+            port,
+            allowed_ips,
+            token,
+        } => {
+            let mut config = config;
+            if let Some(host) = host {
+                config.server.host = host;
+            }
+            if let Some(port) = port {
+                config.server.port = port;
+            }
+            if !allowed_ips.is_empty() {
+                config.server.allowed_ips = allowed_ips;
+            }
+            if token.is_some() {
+                config.server.token = token;
+            }
+            config.validate()?;
             let transport = transport.as_deref().unwrap_or(&config.server.transport);
             match transport {
                 "stdio" => server::serve_stdio(config).await?,
-                "sse" => server::serve_sse(config).await?,
-                other => anyhow::bail!("unknown transport '{other}'. Supported: stdio, sse"),
+                "http" => server::serve_http(config).await?,
+                other => anyhow::bail!("unknown transport '{other}'. Supported: stdio, http"),
             }
         }
         Command::Model { action } => match action {

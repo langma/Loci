@@ -283,7 +283,8 @@ Catalog entities (`metadata.catalog`) come from `loci map seed`; agents change o
 
 ```bash
 # Server and model
-loci serve                          # MCP server over stdio (--transport sse: Streamable HTTP at /mcp)
+loci serve                          # MCP server over stdio
+loci serve --transport http         # Streamable HTTP at /mcp (--host, --port, --allowed-ip CIDR, --token; LOCI_TOKEN)
 loci model download                 # Fetch the embedding model (~90MB, once)
 loci model status                   # Model files present? Configured vs stored model
 
@@ -369,9 +370,11 @@ All optional, in `~/.loci/config.toml`; every key with its default is in [config
 
 ```toml
 [server]
-transport = "stdio"            # or "sse" (Streamable HTTP)
-host = "127.0.0.1"             # HTTP only; requests must use a loopback Host
+transport = "stdio"            # or "http" (Streamable HTTP)
+host = "127.0.0.1"             # HTTP only
 port = 8080
+allowed_ips = ["127.0.0.0/8", "::1/128"]   # HTTP only: client ranges (CIDR or single address)
+# token = "..."                # HTTP only: required bearer token; LOCI_TOKEN overrides
 log_level = "info"
 
 [storage]
@@ -439,6 +442,7 @@ episodic = "double"            # Fused: episodes need "backed" (one signal), "do
 LOCI_DB=/path/to/memory.db      # Override database path
 LOCI_GROUP=my-project           # Override default group
 LOCI_LOG_LEVEL=debug            # Override log level
+LOCI_TOKEN=...                  # Override server.token: the bearer token the HTTP transport requires
 LOCI_BIN=~/.cargo/bin/loci      # opencode plugin and pi extension: the loci binary (default: loci on PATH)
 LOCI_HOOK_TIMEOUT_MS=15000      # opencode plugin and pi extension: longest wait for a hook
 LOCI_PUSH_DEBUG=1               # loci hook: print each prompt segment's candidates and scores to stderr

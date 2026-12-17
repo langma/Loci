@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "loci": {
+      "type": "http",
+      "url": "http://loci.internal:8080/mcp",
+      "headers": { "Authorization": "Bearer ${LOCI_TOKEN}" }
+    }
+  }
+}

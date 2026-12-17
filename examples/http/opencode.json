@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "loci": {
+      "type": "remote",
+      "url": "http://loci.internal:8080/mcp",
+      "headers": { "Authorization": "Bearer {env:LOCI_TOKEN}" },
+      "enabled": true,
+      "timeout": 30000
+    }
+  }
+}

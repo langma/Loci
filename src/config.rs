@@ -219,14 +219,40 @@ pub struct SyncConfig {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// Transport type: `"stdio"` (default) or `"sse"`.
+    /// Transport type: `"stdio"` (default) or `"http"` (Streamable HTTP at `/mcp`).
     pub transport: String,
     /// Tracing log level (e.g. `"info"`, `"debug"`, `"trace"`).
     pub log_level: String,
-    /// Bind address for SSE transport (default `"127.0.0.1"`).
+    /// Bind address for the HTTP transport (default `"127.0.0.1"`).
     pub host: String,
-    /// Port for SSE transport (default `8080`).
+    /// Port for the HTTP transport (default `8080`).
     pub port: u16,
+    /// Client IP ranges the HTTP transport accepts, as CIDR blocks or single addresses
+    /// (default: loopback only). Checked against the peer address of the connection.
+    pub allowed_ips: Vec<String>,
+    /// Static bearer token the HTTP transport requires (`Authorization: Bearer <token>`).
+    /// Unset means no token check. `LOCI_TOKEN` overrides it.
+    pub token: Option<String>,
+}
+
+impl ServerConfig {
+    /// The accepted client ranges, parsed. A bare address is a single-host range.
+    pub fn parsed_allowed_ips(&self) -> Result<Vec<ipnet::IpNet>> {
+        self.allowed_ips
+            .iter()
+            .map(|raw| {
+                let raw = raw.trim();
+                raw.parse::<ipnet::IpNet>()
+                    .or_else(|_| raw.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid config: server.allowed_ips entry {raw:?} is not an IP \
+                             address or CIDR range"
+                        )
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Database path and default memory group.
@@ -342,6 +368,8 @@ impl Default for ServerConfig {
             log_level: "info".into(),
             host: "127.0.0.1".into(),
             port: 8080,
+            allowed_ips: vec!["127.0.0.0/8".into(), "::1/128".into()],
+            token: None,
         }
     }
 }
@@ -453,6 +481,17 @@ impl LociConfig {
     /// Reject values that would make decay or ranking meaningless (NaN, infinity,
     /// zero or negative half-lives). The error names the key.
     pub fn validate(&self) -> Result<()> {
+        self.server.parsed_allowed_ips()?;
+        if self
+            .server
+            .token
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            anyhow::bail!(
+                "invalid config: server.token must not be empty (remove it for no token)"
+            );
+        }
         if crate::memory::visibility::Mode::parse(&self.storage.group_visibility).is_none() {
             anyhow::bail!(
                 "invalid config: storage.group_visibility must be \"wall\" or \"rank\" (got {:?})",
@@ -652,7 +691,7 @@ impl LociConfig {
         crate::memory::decay::HalfLives::from(&self.maintenance)
     }
 
-    /// Apply environment variable overrides (LOCI_DB, LOCI_GROUP, LOCI_LOG_LEVEL).
+    /// Apply environment variable overrides (LOCI_DB, LOCI_GROUP, LOCI_LOG_LEVEL, LOCI_TOKEN).
     fn apply_env_overrides(&mut self) {
         self.apply_env_overrides_with(|key| std::env::var(key));
     }
@@ -671,6 +710,9 @@ impl LociConfig {
         }
         if let Ok(val) = env("LOCI_LOG_LEVEL") {
             self.server.log_level = val;
+        }
+        if let Ok(val) = env("LOCI_TOKEN") {
+            self.server.token = Some(val);
         }
     }
 

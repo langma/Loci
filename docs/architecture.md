@@ -307,7 +307,7 @@ graph TB
 
 ## MCP Protocol
 
-Loci uses the `rmcp` crate (3.x) for the MCP server, over stdio (JSON-RPC over stdin/stdout, the default) or Streamable HTTP at `/mcp` (`transport = "sse"`; the name is historical, it is not the old two-endpoint HTTP+SSE transport). Over HTTP, clients on protocol versions before 2026-07-28 get a session (`Mcp-Session-Id`); 2026-07-28 clients are served statelessly, per request. The server reports itself as `loci` with its own version.
+Loci uses the `rmcp` crate (3.x) for the MCP server, over stdio (JSON-RPC over stdin/stdout, the default) or Streamable HTTP at `/mcp` (`transport = "http"`; it is not the old two-endpoint HTTP+SSE transport). Over HTTP, clients on protocol versions before 2026-07-28 get a session (`Mcp-Session-Id`); 2026-07-28 clients are served statelessly, per request. HTTP clients are admitted by peer IP (`server.allowed_ips`, loopback by default) and, when `server.token` or `LOCI_TOKEN` is set, by an `Authorization: Bearer` header; the IP check runs first. `SIGINT` and `SIGTERM` close sessions and stop the server. The server reports itself as `loci` with its own version.
 
 - Tools registered via `#[tool_router]` / `#[tool]` macros
 - Parameter schemas derived from structs via `schemars`
@@ -340,7 +340,7 @@ TOML config at `~/.loci/config.toml` with seven sections:
 | `[sync]` | Sync directory, machine ID override |
 | `[push]` | What `loci hook` pushes: per-prompt results and budget, session-start budget, minimum prompt words, relevance floor |
 
-Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`.
+Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`, `LOCI_TOKEN`.
 
 ---
 

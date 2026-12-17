@@ -112,7 +112,7 @@ sequenceDiagram
 
 | Command | Description |
 |---------|-------------|
-| `loci serve [--transport]` | Start MCP server (stdio or sse) |
+| `loci serve [--transport] [--host] [--port] [--allowed-ip] [--token]` | Start MCP server (stdio or http) |
 | `loci model download` | Pre-download the embedding model |
 | `loci search <query>` | Search memories from terminal (`--explain` shows ranks and cut reasons) |
 | `loci stats [--group GROUP]` | Memory statistics |
@@ -134,10 +134,12 @@ Create `~/.loci/config.toml` (optional — all values have sensible defaults):
 
 ```toml
 [server]
-transport = "stdio"  # or "sse" for HTTP transport
+transport = "stdio"  # or "http" for Streamable HTTP
 log_level = "info"
-host = "127.0.0.1"   # only used with sse transport
-port = 8080           # only used with sse transport
+host = "127.0.0.1"   # only used with http transport
+port = 8080           # only used with http transport
+allowed_ips = ["127.0.0.0/8", "::1/128"]  # http: client IP ranges
+# token = "..."      # http: required bearer token (prefer LOCI_TOKEN)
 
 [storage]
 db_path = "~/.loci/memory.db"
@@ -170,6 +172,7 @@ cleanup_no_access_days = 90
 | `LOCI_DB` | `storage.db_path` | `LOCI_DB=/tmp/test.db loci serve` |
 | `LOCI_GROUP` | `storage.default_group` | `LOCI_GROUP=my-project loci serve` |
 | `LOCI_LOG_LEVEL` | `server.log_level` | `LOCI_LOG_LEVEL=debug loci serve` |
+| `LOCI_TOKEN` | `server.token` | `LOCI_TOKEN=... loci serve --transport http` |
 
 ---
 
@@ -214,29 +217,55 @@ graph LR
 | `~/.loci/memory.db` | SQLite database (all memories) |
 | `~/.loci/models/` | Cached ONNX model + tokenizer |
 
-## Remote Server (SSE)
+## HTTP Server
 
-For remote deployment, Loci supports Streamable HTTP transport:
+Besides stdio, Loci serves MCP over Streamable HTTP (one endpoint, `/mcp`):
 
 ```toml
 # ~/.loci/config.toml
 [server]
-transport = "sse"
+transport = "http"
 host = "0.0.0.0"
 port = 8080
+allowed_ips = ["127.0.0.1", "10.20.0.0/16"]   # CIDR blocks or single addresses
 ```
-
-Start the server:
 
 ```bash
-loci serve
-# or override on the command line:
-loci serve --transport sse
+export LOCI_TOKEN=$(openssl rand -hex 32)      # the required bearer token
+loci serve                                     # transport from the config
+# or everything on the command line:
+loci serve --transport http --host 0.0.0.0 --port 8080 \
+  --allowed-ip 127.0.0.1 --allowed-ip 10.20.0.0/16
 ```
 
-The MCP endpoint will be available at `http://<host>:<port>/mcp`. This is Streamable HTTP (one endpoint); `sse` is the historical name of the setting.
+The endpoint is `http://<host>:<port>/mcp`.
 
-Note: binding `0.0.0.0` is not enough for remote clients today. The MCP SDK only accepts requests whose `Host` header is `localhost`, `127.0.0.1` or `::1` (DNS-rebinding protection), and Loci doesn't yet expose a setting for more hosts, so reach it through a local tunnel or reverse proxy that presents a loopback `Host`.
+**Admission.** Every request is checked, IP first:
+
+1. The peer address of the connection must be inside `server.allowed_ips` (`--allowed-ip`,
+   repeatable or comma-separated; it replaces the list). The default is loopback only,
+   so binding `0.0.0.0` alone admits nobody else. A rejected peer gets `403`. Behind a
+   reverse proxy the peer is the proxy, so list the proxy's address and let it do the
+   per-client filtering.
+2. With a token (`server.token`, `LOCI_TOKEN` or `--token`), the request must carry
+   `Authorization: Bearer <token>`; otherwise `401`. Without a token there is no
+   authentication. Prefer `LOCI_TOKEN` over `--token`, which shows in the process list.
+
+This is rudimentary access control. The token is static and shared, the transport is
+plain HTTP (the token and every memory cross the network in the clear), and a client
+that gets in can read, change and forget all memories. Keep it on a trusted network, or
+terminate TLS in front of it.
+
+The `Host` header is checked only for a loopback-bound server without a token (DNS
+rebinding protection: it must then be `localhost`, `127.0.0.1` or `::1`). With a token,
+or bound to a non-loopback address, any `Host` is accepted. Binding beyond loopback
+without a token logs a warning.
+
+`SIGINT` and `SIGTERM` shut it down: open sessions are closed and the process exits 0.
+
+One HTTP server serves clients in many directories, so it doesn't map its own working
+directory to a group; clients pass `group` or the server's `default_group` applies.
+Client configs are in [`examples/http`](../examples/http).
 
 ---
 

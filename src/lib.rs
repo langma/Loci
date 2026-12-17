@@ -25,7 +25,7 @@
 //!   [sqlite-vec](https://github.com/asg017/sqlite-vec) for vector search
 //! - **Embeddings**: Local ONNX Runtime with all-MiniLM-L6-v2 (384 dimensions)
 //! - **Search**: Hybrid vector + BM25 keyword search merged via Reciprocal Rank Fusion
-//! - **Transport**: MCP over stdio (primary) or Streamable HTTP/SSE
+//! - **Transport**: MCP over stdio (primary) or Streamable HTTP
 //!
 //! # Modules
 //!

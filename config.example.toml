@@ -3,9 +3,11 @@
 # All values shown are defaults.
 
 [server]
-transport = "stdio"                       # "stdio" | "sse" (Streamable HTTP at http://host:port/mcp)
-host = "127.0.0.1"                        # HTTP bind address (sse only); requests must use a loopback Host
-port = 8080                               # HTTP port (sse only)
+transport = "stdio"                       # "stdio" | "http" (Streamable HTTP at http://host:port/mcp)
+host = "127.0.0.1"                        # HTTP bind address (http only)
+port = 8080                               # HTTP port (http only)
+allowed_ips = ["127.0.0.0/8", "::1/128"]  # Client IP ranges the HTTP server accepts (CIDR or single address)
+# token = "..."                           # Static bearer token HTTP clients must send; prefer LOCI_TOKEN
 log_level = "info"                        # "error" | "warn" | "info" | "debug" | "trace"
 
 [storage]

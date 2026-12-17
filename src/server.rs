@@ -1,6 +1,6 @@
-//! MCP server initialization for stdio and SSE transports.
+//! MCP server initialization for the stdio and Streamable HTTP transports.
 //!
-//! Provides [`serve_stdio`] and [`serve_sse`] entry points that wire up the database,
+//! Provides [`serve_stdio`] and [`serve_http`] entry points that wire up the database,
 //! embedding provider, and MCP tool handler into a running server.
 
 use crate::config::LociConfig;
@@ -8,7 +8,12 @@ use crate::db;
 use crate::embedding;
 use crate::tools::LociTools;
 use anyhow::Result;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use rmcp::ServiceExt;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 /// Shared server state: database, embedding provider, config.
@@ -66,17 +71,128 @@ pub async fn serve_stdio(config: LociConfig) -> Result<()> {
     Ok(())
 }
 
-/// Start the MCP server over Streamable HTTP (SSE) transport.
-pub async fn serve_sse(config: LociConfig) -> Result<()> {
-    let host = config.server.host.clone();
-    let port = config.server.port;
-    let bind_addr = format!("{host}:{port}");
+/// Client-admission rules of the HTTP transport.
+struct HttpGuard {
+    allowed_ips: Vec<ipnet::IpNet>,
+    token: Option<String>,
+}
 
-    tracing::info!(addr = %bind_addr, "starting Loci MCP server on SSE/HTTP");
+/// Compare without an early exit on the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
 
+/// Reject peers outside `allowed_ips`, then requests without the static bearer token.
+async fn admit(
+    State(guard): State<Arc<HttpGuard>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // An IPv4 peer on a dual-stack socket arrives as ::ffff:a.b.c.d.
+    let ip = peer.ip().to_canonical();
+    if !guard.allowed_ips.iter().any(|net| net.contains(&ip)) {
+        tracing::warn!(peer = %ip, "rejected: peer outside server.allowed_ips");
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if let Some(token) = &guard.token {
+        let given = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim());
+        if !given.is_some_and(|t| constant_time_eq(t.as_bytes(), token.as_bytes())) {
+            tracing::warn!(peer = %ip, "rejected: missing or wrong bearer token");
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                "unauthorized",
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Resolve on SIGINT (ctrl-c) or, on unix, SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for ctrl-c");
+    };
+    #[cfg(unix)]
+    let term = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to listen for SIGTERM")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT, shutting down HTTP server"),
+        _ = term => tracing::info!("received SIGTERM, shutting down HTTP server"),
+    }
+}
+
+/// Start the MCP server over Streamable HTTP at `/mcp`, until SIGINT or SIGTERM.
+pub async fn serve_http(config: LociConfig) -> Result<()> {
+    let bind_addr = format!("{}:{}", config.server.host, config.server.port);
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    serve_http_on(listener, config, shutdown_signal()).await
+}
+
+/// Serve on an already bound listener until `shutdown` resolves. Open sessions are
+/// closed first, so long-lived streams don't hold the shutdown up.
+pub async fn serve_http_on(
+    listener: tokio::net::TcpListener,
+    config: LociConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    };
+
+    let addr = listener.local_addr()?;
+    let guard = Arc::new(HttpGuard {
+        allowed_ips: config.server.parsed_allowed_ips()?,
+        token: config.server.token.clone().filter(|t| !t.is_empty()),
+    });
+    if guard.token.is_none() && !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "HTTP transport is bound beyond loopback without server.token: \
+             anyone in server.allowed_ips can read and change every memory"
+        );
+    }
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut http_config =
+        StreamableHttpServerConfig::default().with_cancellation_token(cancel.clone());
+    if guard.token.is_some() || !addr.ip().is_loopback() {
+        // The Host check defends a token-less loopback server against DNS rebinding. A
+        // rebinding page can't know the token, and a server bound beyond loopback is
+        // reached under its own hostnames, so there the check would only turn away
+        // legitimate clients; allowed_ips and the token do the admitting.
+        http_config = http_config.disable_allowed_hosts();
+    }
+
+    tracing::info!(
+        %addr,
+        allowed_ips = ?config.server.allowed_ips,
+        token = guard.token.is_some(),
+        "starting Loci MCP server on Streamable HTTP"
+    );
     let (db, embedding, config) = setup_shared_state(config)?;
 
-    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+    let service = StreamableHttpService::new(
         move || {
             Ok(LociTools::new(
                 db.clone(),
@@ -84,24 +200,23 @@ pub async fn serve_sse(config: LociConfig) -> Result<()> {
                 config.clone(),
             ))
         },
-        rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default()
-            .into(),
-        Default::default(),
+        LocalSessionManager::default().into(),
+        http_config,
     );
+    let router = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(guard, admit));
 
-    let router = axum::Router::new().nest_service("/mcp", service);
-
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    tracing::info!(addr = %bind_addr, "MCP server listening at http://{bind_addr}/mcp");
-
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("failed to listen for ctrl-c");
-            tracing::info!("shutting down SSE server");
-        })
-        .await?;
-
+    tracing::info!("MCP server listening at http://{addr}/mcp");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        cancel.cancel();
+    })
+    .await?;
+    tracing::info!("HTTP server shut down");
     Ok(())
 }

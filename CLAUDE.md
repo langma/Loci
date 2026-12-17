@@ -39,7 +39,7 @@ Follow this sequence — each milestone builds on the previous:
 5. **M4 Entity Graph** ✅ — `store_relation` tool, `memory_inspect` with relation traversal, cascade on delete
 6. **M5 Management** ✅ — `memory_stats`, `forget_memory`, CLI commands (search, stats, inspect, export, import, reset)
 7. **M6 Maintenance** ✅ — confidence decay, compaction, episodic-to-semantic promotion, cleanup
-8. **M7 Resilience** ✅ — schema migrations, corrupt DB handling, busy_timeout, model version tracking, SSE transport, `doctor`/`re-embed` CLI, comprehensive integration tests
+8. **M7 Resilience** ✅ — schema migrations, corrupt DB handling, busy_timeout, model version tracking, HTTP transport, `doctor`/`re-embed` CLI, comprehensive integration tests
 
 ## Critical Implementation Details
 
@@ -91,7 +91,7 @@ loci/
 ├── src/
 │   ├── main.rs                    # clap CLI entry point
 │   ├── lib.rs                     # Library crate root (modules below)
-│   ├── server.rs                  # MCP server setup (stdio + Streamable HTTP/SSE)
+│   ├── server.rs                  # MCP server setup (stdio + Streamable HTTP, IP and token admission)
 │   ├── config.rs                  # TOML config + env var loading
 │   ├── clock.rs                   # Clock/ID seam (pinned by loci eval)
 │   ├── eval.rs                    # loci eval harness
@@ -219,4 +219,4 @@ Do not proceed to M1 until vector search works end-to-end in a test.
 - Don't add multi-user support — personal memory only
 - Don't use a separate vector database (Qdrant, Chroma, etc.) — sqlite-vec handles this
 - Don't add a crypto token — this is a tool, not a platform
-- Don't over-engineer the MCP transport — stdio is the primary target, SSE is M7
+- Don't over-engineer the MCP transport — stdio is the primary target, HTTP is M7

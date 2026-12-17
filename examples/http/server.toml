@@ -1,0 +1,10 @@
+# ~/.loci/config.toml on the machine that runs `loci serve` (Streamable HTTP).
+# Keep the token out of this file: export LOCI_TOKEN=<token> in the service's
+# environment instead (it overrides server.token).
+
+[server]
+transport = "http"
+host = "0.0.0.0"                       # or one interface's address
+port = 8080
+allowed_ips = ["127.0.0.1", "10.20.0.0/16"]   # client ranges: CIDR blocks or single addresses
+# token = "..."                        # prefer LOCI_TOKEN

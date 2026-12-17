@@ -79,6 +79,22 @@ Subagents that run as child pi processes loading global extensions (like pi's ex
 subagent) get the same push. pi has no single subagent model, so check yours; a worker
 can only hydrate pointers if its tool list allows the `mcp__loci__` tools.
 
+## Remote HTTP server
+
+For a Loci server on another machine, run `loci serve --transport http` there (see
+[Getting started](../docs/getting-started.md#http-server): `--allowed-ip` ranges and a
+`LOCI_TOKEN` bearer token) and point the clients at it. The configs in [`http/`](http/):
+
+- [`server.toml`](http/server.toml): the server's `[server]` section.
+- [`mcp.json`](http/mcp.json): Claude Code (`claude mcp add-json loci '<json>'`, or a
+  project `.mcp.json`).
+- [`opencode.json`](http/opencode.json): opencode (`type: remote`).
+- [`pi-mcp.json`](http/pi-mcp.json): pi's `~/.pi/agent/mcp.json`.
+
+Each reads the token from `LOCI_TOKEN` in the client's environment. Over HTTP only pull
+works: the push hooks and adapters run `loci hook`, which opens the database on the
+local machine.
+
 ## Tuning and checking
 
 ```toml

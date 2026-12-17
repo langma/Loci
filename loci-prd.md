@@ -35,7 +35,7 @@ The core insight: not all memories are the same kind of thing. Treating them uni
 │  │ Claude Code │ │ Cowork │ │ Custom │ │ Agent SDK  │  │
 │  └─────┬──────┘ └───┬────┘ └──┬───┘ └─────┬──────┘  │
 │        └────────────┼─────────┼────────────┘         │
-│                     │  stdio / SSE                    │
+│                     │  stdio / HTTP                    │
 ├─────────────────────┼────────────────────────────────┤
 │              loci server                       │
 │  ┌─────────────────────────────────────────────────┐ │
@@ -369,7 +369,7 @@ Store a new memory or update an existing one.
 6. Append replication ops to `op_log`: `memory.put` for the new memory and, if superseding, `memory.supersede` (see [Sync Between Machines](#sync-between-machines))
 6a. If superseding: carry the replaced memory's relations to the new one. Every structural edge with the old ID as an endpoint moves to the new ID (create, then delete, deduplicated on the triple; a replacement that is not an entity fails while the old one still has structural edges, rather than strand them; the far endpoint of a moved edge moves to its own current version), and every effective outgoing `about` link of the old version is linked again from the new one. A pair rejected earlier was already removed from the old version, so it stays gone. The usual `relation.put` / `relation.delete` ops replicate the result; a replica never carries on its own. Reported as `carried: { edges, links }`
 7. Write the `about` links given by the caller (unioned with the carried ones) (see [`store_relation`](#store_relation))
-8. Return new memory ID and type, plus `similar`, `about` (the links written: entity, relation ID, `created` or `existing`) and `suggested_about` (best-effort: a failure to compute it never fails the committed store; at most 5 active visible entities whose normalized name or alias appears as a whole word in the content and that have no effective or rejected pair with this memory; names under 4 characters need `map.link_allow`, `map.link_deny` never matches) when non-empty. A new group-scoped memory filed in the fallback group (no `group` param, no replaced memory to inherit from, and no `group_paths`, git or `LOCI_GROUP` mapping for the session; an SSE server serves many directories and never maps one, so there every such store is a fallback) also gets `group_source: "fallback"` and a one-line `hint` to re-file it with `supersedes`, `keep_history` and `group`
+8. Return new memory ID and type, plus `similar`, `about` (the links written: entity, relation ID, `created` or `existing`) and `suggested_about` (best-effort: a failure to compute it never fails the committed store; at most 5 active visible entities whose normalized name or alias appears as a whole word in the content and that have no effective or rejected pair with this memory; names under 4 characters need `map.link_allow`, `map.link_deny` never matches) when non-empty. A new group-scoped memory filed in the fallback group (no `group` param, no replaced memory to inherit from, and no `group_paths`, git or `LOCI_GROUP` mapping for the session; an HTTP server serves many directories and never maps one, so there every such store is a fallback) also gets `group_source: "fallback"` and a one-line `hint` to re-file it with `supersedes`, `keep_history` and `group`
 
 **Response:**
 ```json
@@ -864,10 +864,12 @@ One user, several machines, one set of memories. Each machine keeps its own `mem
 
 ```toml
 [server]
-transport = "stdio"                             # "stdio" | "sse"
+transport = "stdio"                             # "stdio" | "http" (Streamable HTTP at /mcp)
 log_level = "info"                              # "error" | "warn" | "info" | "debug" | "trace"
-host = "127.0.0.1"                              # SSE bind address
-port = 8080                                     # SSE port
+host = "127.0.0.1"                              # HTTP bind address
+port = 8080                                     # HTTP port
+allowed_ips = ["127.0.0.0/8", "::1/128"]        # HTTP: client IP ranges (CIDR or single address); peers outside get 403
+# token = "..."                                 # HTTP: required `Authorization: Bearer`; LOCI_TOKEN overrides; 401 without
 
 [storage]
 db_path = "~/.loci/memory.db"
@@ -943,7 +945,7 @@ episodic = "double"                             # Fused: episodes need "backed" 
 
 Every key is optional; a missing file means all defaults. The config file is always `~/.loci/config.toml`.
 
-**Group from the working directory (since 0.9.0).** Unless `LOCI_GROUP` is set, the group comes from the working directory. Both it and each `storage.group_paths` prefix (`~` expanded) are resolved first: symlinks and `..` through the filesystem when the path exists, `.` and `..` lexically when it doesn't, so a symlinked spelling and its target select the same group. Then the longest prefix that contains it (whole path components) wins; else, with `storage.group_from_git`, the git repository's name: the directory holding a `.git` directory; for a `.git` file, a linked worktree (its gitdir has a `commondir`) names the shared repository — `<repo>` for `<repo>/.git`, the checkout named by `core.worktree` for a submodule's git directory, `<name>` for a bare `<name>.git` or `<name>` — while a submodule or separate git dir without `commondir` names its own checkout; inside a bare repository, its name. A gitfile whose target isn't a git directory names nothing. Else `default_group`. Every command applies it to its own working directory, except `serve --transport sse` (one server for many directories) and `loci hook`, which uses the `cwd` field of the hook input (Claude Code sends it; the opencode and pi adapters send the project directory), falling back to its own working directory. An explicit `group` parameter or `--group` still wins. The stdio MCP server, which Claude Code, opencode and pi start in the project directory, therefore stores and reads in the same group the hooks push from. Empty `group_paths` keys or values are rejected at load.
+**Group from the working directory (since 0.9.0).** Unless `LOCI_GROUP` is set, the group comes from the working directory. Both it and each `storage.group_paths` prefix (`~` expanded) are resolved first: symlinks and `..` through the filesystem when the path exists, `.` and `..` lexically when it doesn't, so a symlinked spelling and its target select the same group. Then the longest prefix that contains it (whole path components) wins; else, with `storage.group_from_git`, the git repository's name: the directory holding a `.git` directory; for a `.git` file, a linked worktree (its gitdir has a `commondir`) names the shared repository — `<repo>` for `<repo>/.git`, the checkout named by `core.worktree` for a submodule's git directory, `<name>` for a bare `<name>.git` or `<name>` — while a submodule or separate git dir without `commondir` names its own checkout; inside a bare repository, its name. A gitfile whose target isn't a git directory names nothing. Else `default_group`. Every command applies it to its own working directory, except `serve --transport http` (one server for many directories) and `loci hook`, which uses the `cwd` field of the hook input (Claude Code sends it; the opencode and pi adapters send the project directory), falling back to its own working directory. An explicit `group` parameter or `--group` still wins. The stdio MCP server, which Claude Code, opencode and pi start in the project directory, therefore stores and reads in the same group the hooks push from. Empty `group_paths` keys or values are rejected at load.
 
 ### Environment Variables
 
@@ -1023,7 +1025,7 @@ The binary serves dual purpose: MCP server and management CLI.
 
 ```
 loci serve                     # Start MCP server (transport from config, default stdio)
-loci serve --transport sse     # Streamable HTTP at http://<host>:<port>/mcp
+loci serve --transport http    # Streamable HTTP at http://<host>:<port>/mcp (--host, --port, --allowed-ip, --token)
 loci serve --transport stdio   # Force stdio
 
 loci model download            # Download model.onnx + tokenizer.json to embedding.cache_dir
@@ -1086,7 +1088,7 @@ The report gives Recall@k and MRR over answerable queries, the correct-state rat
 | `tokenizers` | HuggingFace tokenizer for MiniLM input processing |
 | `rmcp` | MCP protocol implementation (stdio and Streamable HTTP server) |
 | `schemars` | JSON Schema for tool parameters |
-| `axum` | HTTP server for the SSE / Streamable HTTP transport |
+| `axum` | HTTP server for the Streamable HTTP transport |
 | `uuid` | UUID v7 generation |
 | `chrono` | Timestamps (RFC 3339) |
 | `serde` / `serde_json` | Serialization |
@@ -1279,7 +1281,7 @@ Production hardening. After this milestone, the tool is reliable enough for dail
 - Graceful handling of corrupt/missing DB (quick check on open, recovery hints, `loci doctor`)
 - Concurrent access safety: SQLite WAL mode and a 5 s `busy_timeout`; the server shares one connection behind a mutex (no connection pool)
 - Embedding model version tracking (`schema_meta.embedding_model`, mismatch warning, `loci re-embed`)
-- SSE transport option (rmcp Streamable HTTP at `/mcp`)
+- HTTP transport option (rmcp Streamable HTTP at `/mcp`)
 - Integration tests in `tests/`
 - README, installation docs (`docs/`), server instructions for agents (see [Client Integration](#client-integration))
 
@@ -1387,4 +1389,4 @@ brew install loci
 
 1. **Compaction without LLM:** Resolved. `loci compact` still concatenates and truncates, and the agent can write a real summary itself and commit it with `consolidate_memories` (option a). An LLM call inside Loci (option b) stays out: it conflicts with the no-LLM principle.
 
-2. **Group identity in non-Claude-Code contexts:** Partly resolved in 0.9.0: the group follows the working directory (`storage.group_paths`, `storage.group_from_git`), for hooks through their input's `cwd`. A shared SSE server and clients that start Loci outside the project still need the group set explicitly. A memory still belongs to exactly one group; since 0.10.0 `about` links place it by the entities it concerns across groups, and `rank` visibility lets those links reach across non-isolated groups.
+2. **Group identity in non-Claude-Code contexts:** Partly resolved in 0.9.0: the group follows the working directory (`storage.group_paths`, `storage.group_from_git`), for hooks through their input's `cwd`. A shared HTTP server and clients that start Loci outside the project still need the group set explicitly. A memory still belongs to exactly one group; since 0.10.0 `about` links place it by the entities it concerns across groups, and `rank` visibility lets those links reach across non-isolated groups.
