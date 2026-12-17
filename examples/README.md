@@ -86,14 +86,19 @@ For a Loci server on another machine, run `loci serve --transport http` there (s
 `LOCI_TOKEN` bearer token) and point the clients at it. The configs in [`http/`](http/):
 
 - [`server.toml`](http/server.toml): the server's `[server]` section.
+- [`client.toml`](http/client.toml): a client's `[server] remote`, for push.
 - [`mcp.json`](http/mcp.json): Claude Code (`claude mcp add-json loci '<json>'`, or a
   project `.mcp.json`).
 - [`opencode.json`](http/opencode.json): opencode (`type: remote`).
 - [`pi-mcp.json`](http/pi-mcp.json): pi's `~/.pi/agent/mcp.json`.
 
-Each reads the token from `LOCI_TOKEN` in the client's environment. Over HTTP only pull
-works: the push hooks and adapters run `loci hook`, which opens the database on the
-local machine.
+Each reads the token from `LOCI_TOKEN` in the client's environment.
+
+For push, set `LOCI_REMOTE=http://loci.internal:8080` (and `LOCI_TOKEN`) in the same
+environment, or `remote` in the client's `~/.loci/config.toml`. The Claude Code hooks, the
+opencode plugin and the pi extension all run `loci hook`, which then asks the server
+instead of opening a database, so they need no other change and the machine needs no
+database or model. Without `LOCI_REMOTE` they push from a local database.
 
 ## Tuning and checking
 

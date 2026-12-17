@@ -8,7 +8,8 @@ use crate::db;
 use crate::embedding;
 use crate::tools::LociTools;
 use anyhow::Result;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -120,6 +121,71 @@ async fn admit(
     next.run(req).await
 }
 
+/// What the hook route serves from: the same database, model and config as the tools.
+#[derive(Clone)]
+struct HookState {
+    db: Arc<Mutex<rusqlite::Connection>>,
+    embedding: Arc<dyn embedding::EmbeddingProvider>,
+    config: Arc<LociConfig>,
+}
+
+/// `POST /hook/<event>`: `loci hook` for a client on another machine. The body is a
+/// [`HookRequest`](crate::cli::hook::HookRequest) the client resolved against its own
+/// filesystem; the answer is the computed outcome, which the client formats itself.
+async fn hook_route(
+    State(state): State<HookState>,
+    Path(event): Path<String>,
+    body: Bytes,
+) -> Response {
+    use crate::cli::hook::{Embedder, HookEvent, HookRequest, compute};
+    use clap::ValueEnum;
+
+    let Ok(event) = HookEvent::from_str(&event, true) else {
+        return (StatusCode::NOT_FOUND, "unknown hook event").into_response();
+    };
+    let req: HookRequest = if body.is_empty() {
+        HookRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid hook request: {e}"),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let group = req
+            .group
+            .clone()
+            .unwrap_or_else(|| state.config.storage.default_group.clone());
+        let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        compute(
+            &state.config,
+            &mut conn,
+            &Embedder::Shared(state.embedding.as_ref()),
+            event,
+            &req,
+            &group,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(outcome)) => axum::Json(outcome).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %format!("{e:#}"), event = ?event, "hook failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "hook failed").into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "hook task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "hook failed").into_response()
+        }
+    }
+}
+
 /// Resolve on SIGINT (ctrl-c) or, on unix, SIGTERM.
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -192,6 +258,11 @@ pub async fn serve_http_on(
     );
     let (db, embedding, config) = setup_shared_state(config)?;
 
+    let hook_state = HookState {
+        db: db.clone(),
+        embedding: embedding.clone(),
+        config: config.clone(),
+    };
     let service = StreamableHttpService::new(
         move || {
             Ok(LociTools::new(
@@ -205,9 +276,13 @@ pub async fn serve_http_on(
     );
     let router = axum::Router::new()
         .nest_service("/mcp", service)
+        .route(
+            "/hook/{event}",
+            axum::routing::post(hook_route).with_state(hook_state),
+        )
         .layer(middleware::from_fn_with_state(guard, admit));
 
-    tracing::info!("MCP server listening at http://{addr}/mcp");
+    tracing::info!("MCP server listening at http://{addr}/mcp (hooks at /hook/<event>)");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),

@@ -220,7 +220,7 @@ impl Default for PushConfig {
 }
 
 /// What a hook injects.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Push {
     /// Text for the model; empty when nothing qualifies.
     pub context: String,
@@ -228,7 +228,7 @@ pub struct Push {
     pub ids: Vec<String>,
     /// The workflow guide (with `loci hook --guide`), kept apart from `context` so
     /// adapters can put it in a stable system-prompt section.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
 }
 
@@ -975,7 +975,7 @@ pub fn stop_gate(conn: &Connection, session: &str, failures: u64) -> Result<Opti
 }
 
 /// Push follow-ups over the retained history (a usage proxy).
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PushStats {
     pub sessions: i64,
     pub pushed: i64,

@@ -8,6 +8,7 @@ host = "127.0.0.1"                        # HTTP bind address (http only)
 port = 8080                               # HTTP port (http only)
 allowed_ips = ["127.0.0.0/8", "::1/128"]  # Client IP ranges the HTTP server accepts (CIDR or single address)
 # token = "..."                           # Static bearer token HTTP clients must send; prefer LOCI_TOKEN
+# remote = "http://host:8080"             # Client: `loci hook` pushes from this Loci HTTP server, not a local database (LOCI_REMOTE)
 log_level = "info"                        # "error" | "warn" | "info" | "debug" | "trace"
 
 [storage]

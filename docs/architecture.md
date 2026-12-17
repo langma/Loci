@@ -324,7 +324,7 @@ Pull (the MCP tools) depends on the model deciding to look; push doesn't. Client
 - `subagent-start`: both, with novelty of its own.
 - `stop`: once per new tool failure since the last store, a request to record a procedural lesson.
 
-Pushing never touches access stats or emits ops. `push_log` (schema v8, local, never replicated) records what was pushed; hydrating a pushed memory marks a follow-up, and `loci hook stats` reports the rate. Errors never reach the client: the hook prints nothing and exits 0. Supported adapters for Claude Code, opencode and pi live in `examples/`.
+Pushing never touches access stats or emits ops. `push_log` (schema v8, local, never replicated) records what was pushed; hydrating a pushed memory marks a follow-up, and `loci hook stats` reports the rate. Errors never reach the client: the hook prints nothing and exits 0. With `server.remote` (`LOCI_REMOTE`, `--remote`) the hook is a thin client: it resolves the group, the place (anchor prefixes and git checkout, `memory::map::Place`) and the tool-failure count on its own machine, POSTs a `HookRequest` to `/hook/<event>` of a Loci HTTP server (same admission and bearer token as `/mcp`), and formats the returned outcome; the server runs the same `compute` against its database and shared model and records the push there. Supported adapters for Claude Code, opencode and pi live in `examples/`.
 
 ## Configuration
 
@@ -340,7 +340,7 @@ TOML config at `~/.loci/config.toml` with seven sections:
 | `[sync]` | Sync directory, machine ID override |
 | `[push]` | What `loci hook` pushes: per-prompt results and budget, session-start budget, minimum prompt words, relevance floor |
 
-Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`, `LOCI_TOKEN`.
+Environment variable overrides: `LOCI_DB`, `LOCI_GROUP`, `LOCI_LOG_LEVEL`, `LOCI_TOKEN`, `LOCI_REMOTE`.
 
 ---
 

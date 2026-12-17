@@ -157,6 +157,11 @@ enum Command {
         /// Keyword recall only: no embedding model, ~50 ms instead of ~1 s
         #[arg(long)]
         lexical: bool,
+        /// Call this Loci HTTP server (`http://host:port`) instead of the local database;
+        /// sends LOCI_TOKEN / server.token as the bearer token. Default: server.remote,
+        /// LOCI_REMOTE
+        #[arg(long)]
+        remote: Option<String>,
         /// With `stats`: print JSON
         #[arg(long)]
         json: bool,
@@ -383,10 +388,19 @@ async fn main() -> Result<()> {
             group,
             guide,
             lexical,
+            remote,
             json,
         } => {
+            let mut config = config;
+            if remote.is_some() {
+                config.server.remote = remote;
+            }
             if event == cli::hook::HookEvent::Stats {
-                cli::hook::stats(&config, json)?;
+                config.validate()?;
+                cli::hook::stats(&config, json).await?;
+            } else if let Err(e) = config.validate() {
+                // A hook never fails its client, a bad --remote included.
+                eprintln!("loci hook: {e:#}");
             } else {
                 cli::hook::hook(
                     &config,
@@ -398,7 +412,8 @@ async fn main() -> Result<()> {
                         guide,
                         lexical,
                     },
-                );
+                )
+                .await;
             }
         }
         Command::Pin { action } => {

@@ -870,6 +870,7 @@ host = "127.0.0.1"                              # HTTP bind address
 port = 8080                                     # HTTP port
 allowed_ips = ["127.0.0.0/8", "::1/128"]        # HTTP: client IP ranges (CIDR or single address); peers outside get 403
 # token = "..."                                 # HTTP: required `Authorization: Bearer`; LOCI_TOKEN overrides; 401 without
+# remote = "http://host:8080"                   # Client: `loci hook` calls this server's /hook/<event> (sends the token); LOCI_REMOTE overrides
 
 [storage]
 db_path = "~/.loci/memory.db"
@@ -1055,7 +1056,7 @@ loci context [--group G] [--budget N] [--json]  # Working-set block: pins, then 
 loci review [QUEUE] [--cursor C] [--group G] [--json]  # memory_review queues: counts, or one page of structure|unlinked|mentions|orphaned|duplicates|misfiled|recurring
 loci map seed <snapshot.json>... [--dry-run]  # Catalog rows from source snapshots, one transaction; JSON report
 loci pin add|rm <id>, pin ls   # Local pins for the context block (never replicated)
-loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop
+loci hook <event>              # Push for client hooks: session-start, prompt, subagent-start, stop (--remote URL: from a Loci HTTP server)
                                #   --format claude|json, --input JSON (else stdin), --guide, --lexical,
                                #   --group G (default: [storage] default_group)
 loci hook stats [--json]       # Follow-up rate (usage proxy): pushed vs later opened

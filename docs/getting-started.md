@@ -113,6 +113,7 @@ sequenceDiagram
 | Command | Description |
 |---------|-------------|
 | `loci serve [--transport] [--host] [--port] [--allowed-ip] [--token]` | Start MCP server (stdio or http) |
+| `loci hook <event> [--remote URL]` | Push for client hooks, from the local database or a remote server |
 | `loci model download` | Pre-download the embedding model |
 | `loci search <query>` | Search memories from terminal (`--explain` shows ranks and cut reasons) |
 | `loci stats [--group GROUP]` | Memory statistics |
@@ -139,7 +140,8 @@ log_level = "info"
 host = "127.0.0.1"   # only used with http transport
 port = 8080           # only used with http transport
 allowed_ips = ["127.0.0.0/8", "::1/128"]  # http: client IP ranges
-# token = "..."      # http: required bearer token (prefer LOCI_TOKEN)
+# token = "..."      # http: required bearer token (prefer LOCI_TOKEN); a client sends it to `remote`
+# remote = "http://loci.internal:8080"   # client: `loci hook` calls this server
 
 [storage]
 db_path = "~/.loci/memory.db"
@@ -172,7 +174,8 @@ cleanup_no_access_days = 90
 | `LOCI_DB` | `storage.db_path` | `LOCI_DB=/tmp/test.db loci serve` |
 | `LOCI_GROUP` | `storage.default_group` | `LOCI_GROUP=my-project loci serve` |
 | `LOCI_LOG_LEVEL` | `server.log_level` | `LOCI_LOG_LEVEL=debug loci serve` |
-| `LOCI_TOKEN` | `server.token` | `LOCI_TOKEN=... loci serve --transport http` |
+| `LOCI_TOKEN` | `server.token` | `LOCI_TOKEN=... loci serve --transport http` (a client sends it to `remote`) |
+| `LOCI_REMOTE` | `server.remote` | `LOCI_REMOTE=http://loci.internal:8080 loci hook prompt` |
 
 ---
 
@@ -266,6 +269,41 @@ without a token logs a warning.
 One HTTP server serves clients in many directories, so it doesn't map its own working
 directory to a group; clients pass `group` or the server's `default_group` applies.
 Client configs are in [`examples/http`](../examples/http).
+
+### Push from a remote server
+
+`loci hook` normally reads the local database. On a machine that shares a server, point
+it at the server instead and the push comes from there:
+
+```bash
+export LOCI_REMOTE=http://loci.internal:8080    # or [server] remote = "..." in config.toml
+export LOCI_TOKEN=...                           # the server's token, if it has one
+echo '{"session_id":"s","prompt":"how do we deploy staging"}' | loci hook prompt
+# one-off: loci hook prompt --remote http://loci.internal:8080
+```
+
+With `remote` set, the hook opens no local database and loads no model; the client
+configs, adapters and `settings.json` hooks need no other change, since they call
+`loci hook`. The client POSTs to `/hook/<event>` on the same port and passes the same
+admission as the MCP endpoint (`allowed_ips`, then the bearer token).
+
+What runs where:
+
+- **The client** resolves what depends on its own machine and sends the result: the
+  group (`--group`, `LOCI_GROUP`, or its `group_paths` and `group_from_git`), where the
+  session works (its `[map.anchors]` prefixes and git checkout, for the session-start
+  map) and, for `stop`, the tool-failure count from its transcript. The server never
+  reads a path a client names. A client's `[map] anchor_from_git` and `[map.anchors]`
+  therefore apply, but the entities they name must exist on the server.
+- **The server** scores, records and formats nothing for a particular client: it uses its
+  own database, embedding model and `[push]`/`[retrieval]` settings, so push tuning is
+  the server's. What it pushed to a session is recorded there, so novelty (never twice
+  per session) and `loci hook stats` are the server's too. A session id shared by two
+  machines shares its history.
+- **No group from the client** means the server's `default_group`, as for its tools.
+
+A hook never fails its client: an unreachable server, a wrong token or a timeout (3 s to
+connect, 10 s in all) prints nothing, writes the reason to stderr and exits 0.
 
 ---
 

@@ -1,0 +1,14 @@
+# ~/.loci/config.toml on a machine that uses the server instead of its own database.
+# The MCP tools come from the client configs next to this file; this section makes
+# `loci hook` (Claude Code hooks, the opencode plugin, the pi extension) push from the
+# same server. Put the token in LOCI_TOKEN, not here.
+
+[server]
+remote = "http://loci.internal:8080"
+
+# Optional, resolved on this machine and sent to the server:
+# [storage]
+# group_from_git = true        # group = this checkout's repository name
+# [map]
+# anchor_from_git = true       # session-start map anchored from this checkout (the
+#                              # entities must exist on the server)

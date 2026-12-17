@@ -231,8 +231,12 @@ pub struct ServerConfig {
     /// (default: loopback only). Checked against the peer address of the connection.
     pub allowed_ips: Vec<String>,
     /// Static bearer token the HTTP transport requires (`Authorization: Bearer <token>`).
-    /// Unset means no token check. `LOCI_TOKEN` overrides it.
+    /// Unset means no token check. `LOCI_TOKEN` overrides it. A client sends the same
+    /// token to a `remote` server.
     pub token: Option<String>,
+    /// On a client: the Loci HTTP server `loci hook` calls instead of opening a local
+    /// database, as `http://host:port`. `LOCI_REMOTE` overrides it.
+    pub remote: Option<String>,
 }
 
 impl ServerConfig {
@@ -370,6 +374,7 @@ impl Default for ServerConfig {
             port: 8080,
             allowed_ips: vec!["127.0.0.0/8".into(), "::1/128".into()],
             token: None,
+            remote: None,
         }
     }
 }
@@ -482,6 +487,13 @@ impl LociConfig {
     /// zero or negative half-lives). The error names the key.
     pub fn validate(&self) -> Result<()> {
         self.server.parsed_allowed_ips()?;
+        if let Some(url) = &self.server.remote
+            && !(url.starts_with("http://") || url.starts_with("https://"))
+        {
+            anyhow::bail!(
+                "invalid config: server.remote must be an http:// or https:// URL (got {url:?})"
+            );
+        }
         if self
             .server
             .token
@@ -691,7 +703,7 @@ impl LociConfig {
         crate::memory::decay::HalfLives::from(&self.maintenance)
     }
 
-    /// Apply environment variable overrides (LOCI_DB, LOCI_GROUP, LOCI_LOG_LEVEL, LOCI_TOKEN).
+    /// Apply environment variable overrides (LOCI_DB, LOCI_GROUP, LOCI_LOG_LEVEL, LOCI_TOKEN, LOCI_REMOTE).
     fn apply_env_overrides(&mut self) {
         self.apply_env_overrides_with(|key| std::env::var(key));
     }
@@ -713,6 +725,9 @@ impl LociConfig {
         }
         if let Ok(val) = env("LOCI_TOKEN") {
             self.server.token = Some(val);
+        }
+        if let Ok(val) = env("LOCI_REMOTE") {
+            self.server.remote = Some(val).filter(|v| !v.trim().is_empty());
         }
     }
 

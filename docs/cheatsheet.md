@@ -313,6 +313,7 @@ loci hook stop                      # After new tool failures, once: "store a le
                                     #   --group G, --guide (add the workflow guide), --lexical (no model)
 echo '{"session_id":"s","prompt":"how do we deploy staging"}' | loci hook prompt   # Try it
 loci hook stats                     # Follow-up rate (usage proxy): pushed vs later opened
+loci hook prompt --remote http://host:8080   # Push from a Loci HTTP server (or LOCI_REMOTE; LOCI_TOKEN is the bearer token)
 
 # Data management
 loci export > backup.json           # Export (no embeddings)
@@ -374,7 +375,8 @@ transport = "stdio"            # or "http" (Streamable HTTP)
 host = "127.0.0.1"             # HTTP only
 port = 8080
 allowed_ips = ["127.0.0.0/8", "::1/128"]   # HTTP only: client ranges (CIDR or single address)
-# token = "..."                # HTTP only: required bearer token; LOCI_TOKEN overrides
+# token = "..."                # HTTP only: required bearer token; LOCI_TOKEN overrides; clients send it to `remote`
+# remote = "http://host:8080"   # Client: `loci hook` pushes from this server, not the local database; LOCI_REMOTE overrides
 log_level = "info"
 
 [storage]
@@ -442,7 +444,8 @@ episodic = "double"            # Fused: episodes need "backed" (one signal), "do
 LOCI_DB=/path/to/memory.db      # Override database path
 LOCI_GROUP=my-project           # Override default group
 LOCI_LOG_LEVEL=debug            # Override log level
-LOCI_TOKEN=...                  # Override server.token: the bearer token the HTTP transport requires
+LOCI_TOKEN=...                  # Override server.token: the bearer token the HTTP transport requires (and a client sends)
+LOCI_REMOTE=http://host:8080    # Override server.remote: `loci hook` calls this Loci server
 LOCI_BIN=~/.cargo/bin/loci      # opencode plugin and pi extension: the loci binary (default: loci on PATH)
 LOCI_HOOK_TIMEOUT_MS=15000      # opencode plugin and pi extension: longest wait for a hook
 LOCI_PUSH_DEBUG=1               # loci hook: print each prompt segment's candidates and scores to stderr

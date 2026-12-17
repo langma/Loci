@@ -274,9 +274,31 @@ async fn with_a_token_any_host_header_is_accepted() {
 }
 
 #[test]
-fn the_shipped_server_example_loads_and_validates() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/http/server.toml");
-    let c = LociConfig::load_from(&path).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(c.server.transport, "http");
-    assert_eq!(c.server.parsed_allowed_ips().unwrap().len(), 2);
+fn the_shipped_http_examples_load_and_validate() {
+    for (file, check) in [
+        ("examples/http/server.toml", "server"),
+        ("examples/http/client.toml", "client"),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let c = LociConfig::load_from(&path).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+        match check {
+            "server" => {
+                assert_eq!(c.server.transport, "http");
+                assert_eq!(c.server.parsed_allowed_ips().unwrap().len(), 2);
+            }
+            _ => assert_eq!(
+                c.server.remote.as_deref(),
+                Some("http://loci.internal:8080")
+            ),
+        }
+    }
+}
+
+#[test]
+fn remote_must_be_an_http_url() {
+    let mut c = LociConfig::default();
+    c.server.remote = Some("loci.internal:8080".into());
+    assert!(c.validate().is_err());
+    c.server.remote = Some("https://loci.internal".into());
+    assert!(c.validate().is_ok());
 }
