@@ -157,6 +157,12 @@ pub enum Embedder<'a> {
 }
 
 impl Embedder<'_> {
+    /// Whether this runs inside a server shared by many clients (a remote hook), as
+    /// opposed to a one-shot CLI call in the client's own project.
+    fn on_shared_server(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
     /// Run `f` with the provider, or `None` (lexical push) when the model is unavailable.
     fn with<R>(&self, f: impl FnOnce(Option<&dyn EmbeddingProvider>) -> R) -> R {
         match self {
@@ -416,6 +422,17 @@ pub fn compute(
             map.as_ref(),
         )?;
         push::record(&tx, &session, event.name(), &out.ids)?;
+        // A shared server can't tell a client's project from its tool calls, so the
+        // client's own answer travels once, with the session block, where the agent
+        // reads it. Only a group the client resolved: the server's default is no news.
+        if embedder.on_shared_server()
+            && let Some(g) = &req.group
+        {
+            out.context = format!(
+                "## Loci group: this project is {g:?}; pass it as `group` on Loci tool calls\n{}",
+                out.context
+            );
+        }
     }
     if prepared.is_some() {
         let p = push::select(&tx, &ranked, &session, &cfg)?;
@@ -430,7 +447,7 @@ pub fn compute(
     }
     tx.commit()?;
     if req.guide {
-        out.guide = Some(crate::tools::SERVER_INSTRUCTIONS.to_string());
+        out.guide = Some(crate::tools::instructions(embedder.on_shared_server()));
     }
     Ok(Outcome::Push(out))
 }

@@ -288,7 +288,7 @@ fn a_real_mcp_session_serves_lexical_recall_without_the_model() {
     assert_eq!(init["result"]["serverInfo"]["name"], "loci");
     assert_eq!(
         init["result"]["instructions"],
-        loci::tools::SERVER_INSTRUCTIONS,
+        loci::tools::instructions(false),
         "the workflow guide is sent at connect time"
     );
     assert_eq!(
@@ -373,7 +373,18 @@ async fn an_invalid_mode_is_rejected_in_either_mode() {
 
 #[test]
 fn the_server_instructions_only_name_real_tools_and_stay_short() {
-    let text = loci::tools::SERVER_INSTRUCTIONS;
+    for shared in [false, true] {
+        instructions_are_sound(&loci::tools::instructions(shared));
+    }
+    // Only a shared server tells the agent to pass the group; stdio never sees it.
+    let own = loci::tools::instructions(false);
+    let shared = loci::tools::instructions(true);
+    assert!(!own.contains("repo name") && own.contains("default: the configured one"));
+    assert!(shared.contains("pass group (the repo name)") && !shared.contains("{{"));
+    assert!(!own.contains("{{"));
+}
+
+fn instructions_are_sound(text: &str) {
     let tools = loci::tools::LociTools::tool_names();
     // Every snake_case word ending in a known tool suffix must be a real tool.
     for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {

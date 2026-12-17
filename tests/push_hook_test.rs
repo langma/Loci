@@ -319,7 +319,7 @@ fn an_adapter_gets_the_session_block_and_the_prompt_push_in_one_call() {
         v["context"].as_str().unwrap().contains(&id),
         "session block despite assent"
     );
-    assert_eq!(v["guide"], loci::tools::SERVER_INSTRUCTIONS);
+    assert_eq!(v["guide"], loci::tools::instructions(false));
     // --guide alone pushes and records nothing.
     let g = env.json(
         &["prompt", "--format", "json", "--guide"],
@@ -454,7 +454,7 @@ fn session_start_pushes_the_context_block_and_the_guide_on_request() {
         &json!({"session_id": "s"}),
     );
     assert!(v["context"].as_str().unwrap().contains(&id));
-    assert_eq!(v["guide"], loci::tools::SERVER_INSTRUCTIONS);
+    assert_eq!(v["guide"], loci::tools::instructions(false));
     // Claude format merges the guide into the one context string.
     let out = env.hook(&["session-start", "--guide"], &json!({"session_id": "t"}));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();

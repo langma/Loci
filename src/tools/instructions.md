@@ -16,4 +16,4 @@ Keep it current
 - If store_memory reports a similar memory it replaces, call consolidate_memories with both IDs and supersede_sources true.
 - forget_memory hides a wrong memory (hard_delete deletes its content). memory_review lists maintenance items.
 
-Scope: episodic defaults to group, the rest to global; use scope "group" for project-only knowledge; group (default: the configured one) selects the project.
+Scope: episodic defaults to group, the rest to global; use scope "group" for project-only knowledge; {{group}}

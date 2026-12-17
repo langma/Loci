@@ -267,7 +267,11 @@ without a token logs a warning.
 `SIGINT` and `SIGTERM` shut it down: open sessions are closed and the process exits 0.
 
 One HTTP server serves clients in many directories, so it doesn't map its own working
-directory to a group; clients pass `group` or the server's `default_group` applies.
+directory to a group; clients pass `group` or the server's `default_group` applies. The
+server instructions tell an agent on an HTTP server to pass `group` (the repo name) on
+every call; stdio users don't see that sentence, since their server maps the project
+itself. Remote hooks (below) add the group the client resolved to the session block, so
+the agent is told its project name once.
 Client configs are in [`examples/http`](../examples/http).
 
 ### Push from a remote server

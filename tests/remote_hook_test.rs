@@ -662,3 +662,39 @@ async fn the_shipped_claude_code_hooks_run_against_a_remote_server() {
     assert_eq!(stop["decision"], "block", "{stop}");
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_block_tells_the_agent_the_group_the_client_resolved() {
+    let server = Remote::start(|_| {}).await;
+    server.put(
+        "zephyr deploys need the staging flag",
+        MemoryType::Procedural,
+        1,
+    );
+    let url = server.url.clone();
+    let (explicit, none, guide) = blocking(move || {
+        let c = Client::new();
+        let start = |extra: &[&str], session: &str| {
+            let mut args = vec!["session-start", "--format", "json"];
+            args.extend_from_slice(extra);
+            let out = c.hook(&url, None, &args, &json!({"session_id": session}));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        (
+            start(&["--group", "quokka-repo"], "g1"),
+            start(&[], "g2"),
+            start(&["--guide"], "g3"),
+        )
+    })
+    .await;
+    let ctx = explicit["context"].as_str().unwrap();
+    assert!(
+        ctx.starts_with("## Loci group: this project is \"quokka-repo\""),
+        "{ctx}"
+    );
+    // No group resolved on the client: the server's default is no news, so no line.
+    assert!(!none["context"].as_str().unwrap().contains("## Loci group"));
+    // The guide a remote hook returns is the shared-server one; a local hook's is not.
+    assert!(guide["guide"].as_str().unwrap().contains("the repo name"));
+    server.shutdown().await;
+}

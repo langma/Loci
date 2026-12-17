@@ -45,6 +45,9 @@ pub struct LociTools {
     db: Arc<Mutex<Connection>>,
     embedding: Arc<dyn EmbeddingProvider>,
     config: Arc<LociConfig>,
+    /// Served to many clients in many directories (HTTP): the instructions tell the
+    /// agent to pass `group`, since the server can't map a client's directory.
+    shared: bool,
 }
 
 #[tool_router]
@@ -59,7 +62,15 @@ impl LociTools {
             db,
             embedding,
             config,
+            shared: false,
         }
+    }
+
+    /// Mark this handler as serving many clients (the HTTP transport), which changes
+    /// the group sentence of the server instructions. See [`instructions`].
+    pub fn shared(mut self) -> Self {
+        self.shared = true;
+        self
     }
 
     /// Store a new memory in the cognitive memory system.
@@ -1003,8 +1014,24 @@ impl LociTools {
     }
 }
 
-/// Server-level instructions sent in the `initialize` result.
-pub const SERVER_INSTRUCTIONS: &str = include_str!("instructions.md");
+/// The instructions template (`instructions.md`), with one `{{group}}` slot.
+const INSTRUCTIONS: &str = include_str!("instructions.md");
+
+/// The group sentence for a server started in its client's project directory (stdio):
+/// the server maps that directory to a group itself, so the agent can leave `group` out.
+const GROUP_OWN: &str = "group (default: the configured one) selects the project.";
+
+/// The group sentence for a server shared by many clients (HTTP). It knows no client's
+/// directory, so without `group` a call lands in its one default group.
+const GROUP_SHARED: &str =
+    "pass group (the repo name) on every call: this server can't tell your project.";
+
+/// Server-level instructions sent in the `initialize` result and by `loci hook --guide`:
+/// the workflow guide. `shared` is true when one server serves clients in many
+/// directories (HTTP), so stdio users never see the shared-server sentence.
+pub fn instructions(shared: bool) -> String {
+    INSTRUCTIONS.replace("{{group}}", if shared { GROUP_SHARED } else { GROUP_OWN })
+}
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for LociTools {
@@ -1021,6 +1048,6 @@ impl ServerHandler for LociTools {
         ))
         // The workflow guide every MCP client gets at connect time, so agents need no
         // CLAUDE.md snippet or skill. Per-tool detail lives in the tool descriptions.
-        .with_instructions(SERVER_INSTRUCTIONS)
+        .with_instructions(instructions(self.shared))
     }
 }

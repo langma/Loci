@@ -264,13 +264,7 @@ pub async fn serve_http_on(
         config: config.clone(),
     };
     let service = StreamableHttpService::new(
-        move || {
-            Ok(LociTools::new(
-                db.clone(),
-                embedding.clone(),
-                config.clone(),
-            ))
-        },
+        move || Ok(LociTools::new(db.clone(), embedding.clone(), config.clone()).shared()),
         LocalSessionManager::default().into(),
         http_config,
     );

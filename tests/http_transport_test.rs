@@ -302,3 +302,13 @@ fn remote_must_be_an_http_url() {
     c.server.remote = Some("https://loci.internal".into());
     assert!(c.validate().is_ok());
 }
+
+#[tokio::test]
+async fn a_shared_server_tells_the_agent_to_pass_the_group() {
+    let server = Server::start(|_| {}).await;
+    let resp = server.post(initialize()).send().await.unwrap();
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("pass group (the repo name)"), "{body}");
+    assert!(!body.contains("default: the configured one"), "{body}");
+    server.shutdown().await;
+}
