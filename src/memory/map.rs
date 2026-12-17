@@ -40,34 +40,81 @@ enum Rule {
     Path,
 }
 
-/// Anchor entity IDs for `cwd`, deepest first. Every candidate is resolved to its
-/// current visible head and deduplicated at its deepest before ties count; two path
-/// entries naming different entities at one depth are ambiguous and both dropped. A
-/// config list keeps its order. Unresolved handles are logged and skipped.
+/// Where a session works, reduced to what anchoring needs. A client resolves it from its
+/// own filesystem (its `[map.anchors]` prefixes, its git checkout), so a server that
+/// can't see that filesystem can anchor the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Place {
+    /// `[map.anchors]` entries whose prefix contains the directory: (depth, handles).
+    #[serde(default)]
+    pub config: Vec<(usize, Vec<String>)>,
+    /// The git checkout containing it, with `map.anchor_from_git`.
+    #[serde(default)]
+    pub repo: Option<RepoPlace>,
+}
+
+/// A git checkout as anchoring sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct RepoPlace {
+    /// The repository's name (a linked worktree names its main repository).
+    pub identity: String,
+    /// Path components of the working tree's top level.
+    pub root_depth: usize,
+    /// The directory's path below that top level, when it lies inside it.
+    pub rel: Option<Vec<String>>,
+}
+
+impl Place {
+    /// The place of `cwd` on this machine.
+    pub fn from_cwd(cwd: &Path, cfg: &AnchorConfig<'_>) -> Self {
+        let config = crate::config::prefixes_containing(cwd, cfg.anchors)
+            .into_iter()
+            .map(|(depth, handles)| (depth, handles.clone()))
+            .collect();
+        let repo = cfg
+            .from_git
+            .then(|| crate::config::git_repo(cwd))
+            .flatten()
+            .map(|repo| RepoPlace {
+                root_depth: repo.root.components().count(),
+                rel: repo.relative(cwd),
+                identity: repo.identity,
+            });
+        Self { config, repo }
+    }
+}
+
+/// Anchor entity IDs for `cwd`, deepest first. See [`anchors_at`].
 pub fn anchors(
     conn: &Connection,
     cfg: &AnchorConfig<'_>,
     cwd: &Path,
     vis: &Visibility,
 ) -> Result<Vec<String>> {
+    anchors_at(conn, &Place::from_cwd(cwd, cfg), vis)
+}
+
+/// Anchor entity IDs for a place, deepest first. Every candidate is resolved to its
+/// current visible head and deduplicated at its deepest before ties count; two path
+/// entries naming different entities at one depth are ambiguous and both dropped. A
+/// config list keeps its order. Unresolved handles are logged and skipped.
+pub fn anchors_at(conn: &Connection, place: &Place, vis: &Visibility) -> Result<Vec<String>> {
     // (depth, rule, order within the rule, head id)
     let mut cands: Vec<(usize, Rule, usize, String)> = Vec::new();
     let mut suppress = None::<usize>;
-    for (depth, handles) in crate::config::prefixes_containing(cwd, cfg.anchors) {
+    for (depth, handles) in &place.config {
         if handles.is_empty() {
-            suppress = suppress.max(Some(depth));
+            suppress = suppress.max(Some(*depth));
         }
         for (i, h) in handles.iter().enumerate() {
             match entities::resolve(conn, h, vis)? {
-                Resolution::Resolved { id } => cands.push((depth, Rule::Config, i, id)),
+                Resolution::Resolved { id } => cands.push((*depth, Rule::Config, i, id)),
                 other => tracing::warn!(handle = %h, ?other, "map anchor skipped"),
             }
         }
     }
-    if cfg.from_git
-        && let Some(repo) = crate::config::git_repo(cwd)
-    {
-        git_anchors(conn, &repo, cwd, vis, &mut cands)?;
+    if let Some(repo) = &place.repo {
+        git_anchors(conn, repo, vis, &mut cands)?;
     }
     if let Some(s) = suppress {
         cands.retain(|c| c.0 > s);
@@ -109,8 +156,7 @@ pub fn anchors(
 
 fn git_anchors(
     conn: &Connection,
-    repo: &crate::config::Repo,
-    cwd: &Path,
+    repo: &RepoPlace,
     vis: &Visibility,
     cands: &mut Vec<(usize, Rule, usize, String)>,
 ) -> Result<()> {
@@ -118,9 +164,9 @@ fn git_anchors(
         tracing::warn!(repo = %repo.identity, "repository does not resolve to one entity");
         return Ok(());
     };
-    let root_depth = repo.root.components().count();
+    let root_depth = repo.root_depth;
     cands.push((root_depth, Rule::Repo, 0, r.clone()));
-    let Some(rel) = repo.relative(cwd) else {
+    let Some(rel) = &repo.rel else {
         return Ok(());
     };
     // Path entries match through the repo entity, so an aliased checkout still matches.
@@ -154,7 +200,7 @@ fn git_anchors(
                 continue;
             }
             let rest = &p[1..];
-            if rest.len() <= rel.len() && rest.iter().zip(&rel).all(|(a, b)| a == b) {
+            if rest.len() <= rel.len() && rest.iter().zip(rel).all(|(a, b)| a == b) {
                 deepest = deepest.max(Some(root_depth + rest.len()));
             }
         }
@@ -671,7 +717,17 @@ pub fn session_map(
     cwd: &Path,
     vis: &Visibility,
 ) -> Result<Option<super::push::SessionMap>> {
-    let ids = anchors(conn, cfg, cwd, vis)?;
+    session_map_at(conn, share, &Place::from_cwd(cwd, cfg), vis)
+}
+
+/// As [`session_map`], for a place a client resolved on its own machine.
+pub fn session_map_at(
+    conn: &Connection,
+    share: f64,
+    place: &Place,
+    vis: &Visibility,
+) -> Result<Option<super::push::SessionMap>> {
+    let ids = anchors_at(conn, place, vis)?;
     if ids.is_empty() {
         return Ok(None);
     }

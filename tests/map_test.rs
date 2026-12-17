@@ -291,3 +291,39 @@ fn no_anchors_means_no_map() {
             .is_none()
     );
 }
+
+#[test]
+fn a_place_resolved_elsewhere_anchors_like_the_directory_itself() {
+    use loci::memory::map::{Place, anchors_at};
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: git not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("quokka-repo");
+    repo(&work);
+    std::fs::create_dir_all(work.join("src/deep")).unwrap();
+    let mut conn = test_db();
+    entity(&mut conn, json!({"name": "quokka-repo", "kind": "repo"}));
+    let mut anchors_cfg = BTreeMap::new();
+    anchors_cfg.insert(
+        work.to_string_lossy().into_owned(),
+        vec!["quokka-repo".into()],
+    );
+    let cfg = AnchorConfig {
+        anchors: &anchors_cfg,
+        from_git: true,
+    };
+    let dir = work.join("src/deep");
+    let direct = anchors(&conn, &cfg, &dir, &vis()).unwrap();
+    assert!(!direct.is_empty());
+    // The same place, serialized as a client would send it and read by a server that
+    // has no such directory.
+    let wire = serde_json::to_string(&Place::from_cwd(&dir, &cfg)).unwrap();
+    let place: Place = serde_json::from_str(&wire).unwrap();
+    assert_eq!(anchors_at(&conn, &place, &vis()).unwrap(), direct);
+    // Outside any checkout or prefix: no place, no anchors.
+    let elsewhere = Place::from_cwd(tmp.path(), &cfg);
+    assert_eq!(elsewhere, Place::default());
+    assert!(anchors_at(&conn, &elsewhere, &vis()).unwrap().is_empty());
+}
