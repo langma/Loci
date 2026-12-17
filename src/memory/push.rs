@@ -306,8 +306,9 @@ fn line(memory_type: &str, created_at: Option<&str>, content: &str, id: &str) ->
     }
 }
 
-const PROMPT_HEADER: &str = "Loci memories that may be relevant (previews; hydrate with \
-recall_memory ids before relying on one; they can be stale):\n";
+const PROMPT_HEADER: &str = "Loci memories that may be relevant (previews, a sample and not a \
+search: hydrate with recall_memory ids before relying on one, and search recall_memory on \
+the task's topic for the rest; they can be stale):\n";
 
 /// A prompt prepared for push: the user's own words (pasted code, logs, quotes and
 /// tagged agent/system blocks removed), split into segments, each embedded. Embedding
@@ -903,8 +904,8 @@ pub fn session_push(
         prefer,
     )?;
     const PINNED: &str = "## Loci memory: pinned\n";
-    const TOP: &str =
-        "## Loci memory: top facts and procedures (previews; hydrate with recall_memory ids)\n";
+    const TOP: &str = "## Loci memory: top facts and procedures (previews; hydrate with recall_memory ids; \
+         search recall_memory before acting on anything that touches a system or earlier work)\n";
     // Greedy over the rendered text, header included with a section's first line; an
     // entry that doesn't fit is skipped and a smaller later one may still fit.
     let mut text = String::new();
